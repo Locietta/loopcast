@@ -114,10 +114,25 @@ fn create_item(target: CaptureTarget) -> Result<GraphicsCaptureItem> {
     }
 }
 
+fn pool_size(size: SizeInt32) -> SizeInt32 {
+    SizeInt32 {
+        Width: size.Width.max(2),
+        Height: size.Height.max(2),
+    }
+}
+
+// windows-core represents S_OK with a null interface as Error::empty().
+fn optional_frame<T>(result: windows::core::Result<T>) -> windows::core::Result<Option<T>> {
+    match result {
+        Err(err) if err.code().is_ok() => Ok(None),
+        frame => frame.map(Some),
+    }
+}
+
 /// Current size of a capture target, used to pick the encoder resolution up front.
 pub fn target_size(target: CaptureTarget) -> Result<(u32, u32)> {
-    let s = create_item(target)?.Size()?;
-    Ok((s.Width.max(2) as u32, s.Height.max(2) as u32))
+    let s = pool_size(create_item(target)?.Size()?);
+    Ok((s.Width as u32, s.Height as u32))
 }
 
 impl Capture {
@@ -127,7 +142,7 @@ impl Capture {
         let inspectable: IInspectable = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi)? };
         let device: IDirect3DDevice = inspectable.cast()?;
 
-        let size = item.Size()?;
+        let size = pool_size(item.Size()?);
         let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&device, PIXEL_FORMAT, POOL_BUFFERS, size)?;
         let session = pool.CreateCaptureSession(&item)?;
         let _ = session.SetIsCursorCaptureEnabled(cursor);
@@ -156,26 +171,24 @@ impl Capture {
                 move |pool, _| {
                     let result: windows::core::Result<()> = (|| {
                         let Some(pool) = pool.as_ref() else { return Ok(()) };
-                        let frame = pool.TryGetNextFrame()?;
-                        let content = frame.ContentSize()?;
+                        let Some(frame) = optional_frame(pool.TryGetNextFrame())? else {
+                            return Ok(());
+                        };
+                        let content = pool_size(frame.ContentSize()?);
                         {
                             let mut last = last_size.lock().unwrap();
                             if content.Width != last.Width || content.Height != last.Height {
                                 // Resize: rebuild the buffers; this frame is still usable.
+                                pool.Recreate(device.get(), PIXEL_FORMAT, POOL_BUFFERS, content)?;
                                 *last = content;
-                                let s = SizeInt32 {
-                                    Width: content.Width.max(2),
-                                    Height: content.Height.max(2),
-                                };
-                                pool.Recreate(device.get(), PIXEL_FORMAT, POOL_BUFFERS, s)?;
                             }
                         }
                         let access: IDirect3DDxgiInterfaceAccess = frame.Surface()?.cast()?;
                         let texture: ID3D11Texture2D = unsafe { access.GetInterface()? };
                         slot.put(Frame {
                             texture,
-                            content_width: content.Width.max(2) as u32,
-                            content_height: content.Height.max(2) as u32,
+                            content_width: content.Width as u32,
+                            content_height: content.Height as u32,
                             arrived: Instant::now(),
                             _frame: frame,
                         });
@@ -221,5 +234,32 @@ impl Drop for Capture {
     fn drop(&mut self) {
         let _ = self.session.Close();
         let _ = self.pool.Close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Foundation::E_FAIL;
+    use windows::core::Error;
+
+    #[test]
+    fn empty_arrival_can_be_followed_by_a_frame() {
+        assert_eq!(optional_frame::<u8>(Err(Error::empty())).unwrap(), None);
+        assert_eq!(optional_frame(Ok(42)).unwrap(), Some(42));
+        assert_eq!(
+            optional_frame::<u8>(Err(Error::from_hresult(E_FAIL)))
+                .unwrap_err()
+                .code(),
+            E_FAIL
+        );
+    }
+
+    #[test]
+    fn pool_dimensions_have_independent_minimums() {
+        for (w, h, expected) in [(0, 0, (2, 2)), (1, 300, (2, 300)), (640, 480, (640, 480))] {
+            let size = pool_size(SizeInt32 { Width: w, Height: h });
+            assert_eq!((size.Width, size.Height), expected);
+        }
     }
 }
