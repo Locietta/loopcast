@@ -209,7 +209,15 @@ impl SharePicker {
                 }
                 cx.notify();
             }))
-            .child(div().w_full().h(px(118.)).rounded_sm().overflow_hidden().bg(black()).child(thumb))
+            .child(
+                div()
+                    .w_full()
+                    .h(px(118.))
+                    .rounded_sm()
+                    .overflow_hidden()
+                    .bg(black())
+                    .child(thumb),
+            )
             .child(
                 div()
                     .text_sm()

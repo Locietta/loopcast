@@ -104,7 +104,10 @@ pub fn share_options(
     cursor: bool,
     audio: ShareAudio,
 ) -> ShareOptions {
-    let mbps = bitrate_mbps.filter(|m| *m > 0.1).unwrap_or(preset.mbps).clamp(0.5, 50.0);
+    let mbps = bitrate_mbps
+        .filter(|m| *m > 0.1)
+        .unwrap_or(preset.mbps)
+        .clamp(0.5, 50.0);
     let max = (mbps * 1_000_000.0) as u32;
     ShareOptions {
         video: VideoOptions {
@@ -136,16 +139,28 @@ mod tests {
             target: CaptureTarget::Monitor(1),
             pid: None,
         };
-        assert_eq!(audio_target(ShareAudio::App, &window, 7), Some(AudioTarget::IncludeTree(42)));
-        assert_eq!(audio_target(ShareAudio::App, &monitor, 7), Some(AudioTarget::ExcludeTree(7)));
-        assert_eq!(audio_target(ShareAudio::System, &window, 7), Some(AudioTarget::ExcludeTree(7)));
+        assert_eq!(
+            audio_target(ShareAudio::App, &window, 7),
+            Some(AudioTarget::IncludeTree(42))
+        );
+        assert_eq!(
+            audio_target(ShareAudio::App, &monitor, 7),
+            Some(AudioTarget::ExcludeTree(7))
+        );
+        assert_eq!(
+            audio_target(ShareAudio::System, &window, 7),
+            Some(AudioTarget::ExcludeTree(7))
+        );
         assert_eq!(audio_target(ShareAudio::None, &window, 7), None);
         // Sharing one of our own windows must not loop our playback back.
         let own = PickedSource {
             target: CaptureTarget::Window(2),
             pid: Some(7),
         };
-        assert_eq!(audio_target(ShareAudio::App, &own, 7), Some(AudioTarget::ExcludeTree(7)));
+        assert_eq!(
+            audio_target(ShareAudio::App, &own, 7),
+            Some(AudioTarget::ExcludeTree(7))
+        );
     }
 
     #[test]

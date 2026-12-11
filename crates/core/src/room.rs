@@ -14,9 +14,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result};
+use livekit::DisconnectReason;
 use livekit::data_stream::api::{SendTextOptions, StreamReader as _};
 use livekit::options::{AudioEncoding, TrackPublishOptions};
-use livekit::DisconnectReason;
 use livekit::prelude::*;
 use log::{info, warn};
 use tokio::runtime::Handle;
@@ -911,7 +911,7 @@ impl Actor {
                 match result {
                     Ok(j) => self.on_joined(j),
                     Err(e) => {
-                        let msg = format!("{e:#}");
+                        let msg = describe_error(&e);
                         warn!("join failed: {msg}");
                         if self.rejoin_attempt > 0 {
                             // Keep trying while the user stays in the room.
@@ -948,7 +948,9 @@ impl Actor {
                 if !self.attributes_denied {
                     self.attributes_denied = true;
                     warn!("set_attributes rejected ({e}); deafened state is not broadcast");
-                    self.emit(Event::Notice("服务器不允许更新参与者属性，其他人看不到你的闭麦状态".into()));
+                    self.emit(Event::Notice(
+                        "服务器不允许更新参与者属性，其他人看不到你的闭麦状态".into(),
+                    ));
                 }
             }
         }
@@ -989,6 +991,35 @@ impl Actor {
         });
     }
 
+    /// Re-reads the room after an SDK reconnect: participants that left while we
+    /// were away, and microphones published meanwhile.
+    fn resync(&mut self) {
+        let Some(s) = &self.session else { return };
+        let remotes = s.room.remote_participants();
+        let present: HashSet<String> = remotes.keys().map(|k| k.to_string()).collect();
+        let gone: Vec<String> = self
+            .participants
+            .keys()
+            .filter(|id| **id != self.local_identity && !present.contains(*id))
+            .cloned()
+            .collect();
+        for identity in gone {
+            self.participants.remove(&identity);
+            if self.watching.contains_key(&identity) {
+                self.unwatch(&identity, false);
+            }
+        }
+        for p in remotes.values() {
+            for publication in p.track_publications().values() {
+                if is_mic(publication.source(), publication.kind()) && !publication.is_subscribed() {
+                    publication.set_subscribed(true);
+                }
+            }
+            self.refresh_remote(p);
+        }
+        self.refresh_local();
+    }
+
     fn schedule_rejoin(&mut self) {
         self.rejoin_attempt += 1;
         self.connection = Connection::Reconnecting {
@@ -1003,8 +1034,12 @@ impl Actor {
     fn on_room_event(&mut self, e: RoomEvent) {
         match e {
             RoomEvent::ParticipantConnected(p) => {
+                let known = self.participants.contains_key(p.identity().as_str());
                 self.refresh_remote(&p);
-                self.cue(Cue::PeerJoin);
+                // The SDK replays participants after a full reconnect: no cue.
+                if !known && self.connection == Connection::Connected {
+                    self.cue(Cue::PeerJoin);
+                }
             }
             RoomEvent::ParticipantDisconnected(p) => {
                 let identity = p.identity().to_string();
@@ -1017,7 +1052,9 @@ impl Actor {
                 if self.watching.remove(&identity).is_some() {
                     self.emit(Event::WatchEnded { identity });
                 }
-                self.cue(Cue::PeerLeave);
+                if self.connection == Connection::Connected {
+                    self.cue(Cue::PeerLeave);
+                }
                 self.dirty = true;
             }
             RoomEvent::TrackPublished {
@@ -1127,6 +1164,7 @@ impl Actor {
             RoomEvent::Reconnected => {
                 info!("reconnected");
                 self.connection = Connection::Connected;
+                self.resync();
                 self.dirty = true;
             }
             RoomEvent::Disconnected { reason } => self.on_disconnected(reason),
@@ -1498,6 +1536,20 @@ fn is_mic(source: TrackSource, kind: TrackKind) -> bool {
 
 fn join_error_message(detail: &str) -> String {
     format!("加入房间失败：{detail}")
+}
+
+/// Top-level context plus the root cause, without the long middle of the chain
+/// (reqwest errors repeat the whole URL).
+fn describe_error(e: &anyhow::Error) -> String {
+    let root = e.root_cause().to_string();
+    let top = e.to_string();
+    if top == root {
+        top
+    } else if root.contains("timed out") {
+        format!("{top}（连接超时）")
+    } else {
+        format!("{top}（{root}）")
+    }
 }
 
 /// Fetches a token, connects and publishes the microphone.

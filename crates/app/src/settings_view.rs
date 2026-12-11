@@ -164,21 +164,36 @@ impl SettingsView {
         let name = cx.new(|cx| InputState::new(window, cx).default_value(settings.display_name.clone()));
 
         let mut subs = Vec::new();
-        subs.push(cx.subscribe_in(&input_select, window, |this, _, _: &SelectEvent<Vec<SharedString>>, _, cx| {
-            let ix = selected(&this.input_select, cx);
-            this.settings.voice.input_device = ix.checked_sub(1).and_then(|i| this.inputs.get(i)).map(|d| d.id.clone());
-            this.changed(true, cx);
-        }));
-        subs.push(cx.subscribe_in(&output_select, window, |this, _, _: &SelectEvent<Vec<SharedString>>, _, cx| {
-            let ix = selected(&this.output_select, cx);
-            this.settings.voice.output_device =
-                ix.checked_sub(1).and_then(|i| this.outputs.get(i)).map(|d| d.id.clone());
-            this.changed(true, cx);
-        }));
-        subs.push(cx.subscribe_in(&mode_select, window, |this, _, _: &SelectEvent<Vec<SharedString>>, _, cx| {
-            this.settings.voice.mode = MODES[selected(&this.mode_select, cx).min(MODES.len() - 1)].0;
-            this.changed(true, cx);
-        }));
+        subs.push(cx.subscribe_in(
+            &input_select,
+            window,
+            |this, _, _: &SelectEvent<Vec<SharedString>>, _, cx| {
+                let ix = selected(&this.input_select, cx);
+                this.settings.voice.input_device =
+                    ix.checked_sub(1).and_then(|i| this.inputs.get(i)).map(|d| d.id.clone());
+                this.changed(true, cx);
+            },
+        ));
+        subs.push(cx.subscribe_in(
+            &output_select,
+            window,
+            |this, _, _: &SelectEvent<Vec<SharedString>>, _, cx| {
+                let ix = selected(&this.output_select, cx);
+                this.settings.voice.output_device = ix
+                    .checked_sub(1)
+                    .and_then(|i| this.outputs.get(i))
+                    .map(|d| d.id.clone());
+                this.changed(true, cx);
+            },
+        ));
+        subs.push(cx.subscribe_in(
+            &mode_select,
+            window,
+            |this, _, _: &SelectEvent<Vec<SharedString>>, _, cx| {
+                this.settings.voice.mode = MODES[selected(&this.mode_select, cx).min(MODES.len() - 1)].0;
+                this.changed(true, cx);
+            },
+        ));
         subs.push(cx.subscribe(&gain, |this, _, ev: &SliderEvent, cx| {
             let (v, persist) = slider_value(ev);
             this.settings.voice.input_gain = v / 100.0;
@@ -189,24 +204,33 @@ impl SettingsView {
             this.settings.voice.vad_threshold_db = v;
             this.changed(persist, cx);
         }));
-        subs.push(cx.subscribe_in(&preset_select, window, |this, _, _: &SelectEvent<Vec<SharedString>>, _, cx| {
-            let ix = selected(&this.preset_select, cx).min(PRESETS.len() - 1);
-            this.settings.share.profile = PRESETS[ix].key.to_string();
-            this.changed(true, cx);
-        }));
-        subs.push(cx.subscribe_in(&encoder_select, window, |this, _, _: &SelectEvent<Vec<SharedString>>, _, cx| {
-            let ix = selected(&this.encoder_select, cx);
-            this.settings.share.encoder = ix.checked_sub(1).and_then(|i| this.encoders.get(i)).cloned();
-            this.changed(true, cx);
-        }));
-        subs.push(cx.subscribe_in(&bitrate, window, |this, input, ev: &InputEvent, _, cx| {
-            if matches!(ev, InputEvent::Blur | InputEvent::PressEnter { .. }) {
-                let text = input.read(cx).value().trim().to_string();
-                this.settings.share.bitrate_mbps =
-                    text.parse::<f32>().ok().filter(|v| (0.5..=50.0).contains(v));
+        subs.push(cx.subscribe_in(
+            &preset_select,
+            window,
+            |this, _, _: &SelectEvent<Vec<SharedString>>, _, cx| {
+                let ix = selected(&this.preset_select, cx).min(PRESETS.len() - 1);
+                this.settings.share.profile = PRESETS[ix].key.to_string();
                 this.changed(true, cx);
-            }
-        }));
+            },
+        ));
+        subs.push(cx.subscribe_in(
+            &encoder_select,
+            window,
+            |this, _, _: &SelectEvent<Vec<SharedString>>, _, cx| {
+                let ix = selected(&this.encoder_select, cx);
+                this.settings.share.encoder = ix.checked_sub(1).and_then(|i| this.encoders.get(i)).cloned();
+                this.changed(true, cx);
+            },
+        ));
+        subs.push(
+            cx.subscribe_in(&bitrate, window, |this, input, ev: &InputEvent, _, cx| {
+                if matches!(ev, InputEvent::Blur | InputEvent::PressEnter { .. }) {
+                    let text = input.read(cx).value().trim().to_string();
+                    this.settings.share.bitrate_mbps = text.parse::<f32>().ok().filter(|v| (0.5..=50.0).contains(v));
+                    this.changed(true, cx);
+                }
+            }),
+        );
         subs.push(cx.subscribe_in(&meet, window, |this, input, ev: &InputEvent, _, cx| {
             if matches!(ev, InputEvent::Blur | InputEvent::PressEnter { .. }) {
                 this.settings.meet_url = input.read(cx).value().trim().trim_end_matches('/').to_string();
@@ -277,7 +301,10 @@ impl SettingsView {
                             cx: &mut App| {
                     let mut labels = vec![SharedString::from(first)];
                     labels.extend(list.iter().map(|s| SharedString::from(s.clone())));
-                    let ix = current.and_then(|c| list.iter().position(|s| s == c)).map(|i| i + 1).unwrap_or(0);
+                    let ix = current
+                        .and_then(|c| list.iter().position(|s| s == c))
+                        .map(|i| i + 1)
+                        .unwrap_or(0);
                     sel.update(cx, |s, cx| {
                         s.set_items(labels, window, cx);
                         s.set_selected_index(Some(IndexPath::new(ix)), window, cx);
@@ -285,7 +312,13 @@ impl SettingsView {
                 };
                 let names = |d: &[AudioDevice]| -> Vec<String> {
                     d.iter()
-                        .map(|d| if d.is_default { format!("{}（默认）", d.name) } else { d.name.clone() })
+                        .map(|d| {
+                            if d.is_default {
+                                format!("{}（默认）", d.name)
+                            } else {
+                                d.name.clone()
+                            }
+                        })
                         .collect()
                 };
                 let id_name = |d: &[AudioDevice], id: &Option<String>| -> Option<String> {
@@ -295,8 +328,22 @@ impl SettingsView {
                 };
                 let cur_in = id_name(&inputs, &this.settings.voice.input_device);
                 let cur_out = id_name(&outputs, &this.settings.voice.output_device);
-                fill("系统默认", &names(&inputs), cur_in.as_deref(), &this.input_select, window, cx);
-                fill("系统默认", &names(&outputs), cur_out.as_deref(), &this.output_select, window, cx);
+                fill(
+                    "系统默认",
+                    &names(&inputs),
+                    cur_in.as_deref(),
+                    &this.input_select,
+                    window,
+                    cx,
+                );
+                fill(
+                    "系统默认",
+                    &names(&outputs),
+                    cur_out.as_deref(),
+                    &this.output_select,
+                    window,
+                    cx,
+                );
                 let cur_enc = this.settings.share.encoder.clone();
                 fill("自动", &encoders, cur_enc.as_deref(), &this.encoder_select, window, cx);
                 this.inputs = inputs;
@@ -366,7 +413,7 @@ impl SettingsView {
             .items_center()
             .child(
                 div()
-                    .w(px(120.))
+                    .w(px(136.))
                     .flex_none()
                     .text_sm()
                     .text_color(cx.theme().muted_foreground)
@@ -409,13 +456,11 @@ impl SettingsView {
             .h(px(8.))
             .rounded_full()
             .bg(t.muted)
-            .child(
-                div()
-                    .h_full()
-                    .rounded_full()
-                    .w(px(meter_w * to_pos(db)))
-                    .bg(if over { t.success } else { t.muted_foreground }),
-            )
+            .child(div().h_full().rounded_full().w(px(meter_w * to_pos(db))).bg(if over {
+                t.success
+            } else {
+                t.muted_foreground
+            }))
             .when(v.mode == VoiceMode::VoiceActivity, |d| {
                 d.child(
                     div()
@@ -437,7 +482,12 @@ impl SettingsView {
                 h_flex()
                     .gap_2()
                     .child(div().flex_1().child(Slider::new(&self.gain)))
-                    .child(div().w(px(48.)).text_sm().child(format!("{:.0}%", v.input_gain * 100.0))),
+                    .child(
+                        div()
+                            .w(px(48.))
+                            .text_sm()
+                            .child(format!("{:.0}%", v.input_gain * 100.0)),
+                    ),
                 cx,
             ))
             .child(Self::row("发言模式", Select::new(&self.mode_select), cx))
@@ -447,7 +497,12 @@ impl SettingsView {
                     h_flex()
                         .gap_2()
                         .child(div().flex_1().child(Slider::new(&self.threshold)))
-                        .child(div().w(px(64.)).text_sm().child(format!("{:.0} dB", v.vad_threshold_db))),
+                        .child(
+                            div()
+                                .w(px(64.))
+                                .text_sm()
+                                .child(format!("{:.0} dB", v.vad_threshold_db)),
+                        ),
                     cx,
                 ))
             })
@@ -507,7 +562,7 @@ impl SettingsView {
             .gap_3()
             .child(Self::row("默认画质", Select::new(&self.preset_select), cx))
             .child(Self::row(
-                "码率上限（Mbps）",
+                "码率上限 Mbps",
                 h_flex()
                     .gap_2()
                     .child(div().w(px(160.)).child(Input::new(&self.bitrate)))
@@ -522,7 +577,9 @@ impl SettingsView {
             .child(Self::row("编码器", Select::new(&self.encoder_select), cx))
             .child(Self::row(
                 "鼠标指针",
-                Self::switch("cursor", "直播画面中显示鼠标", cursor, cx, |s, v| s.share.cursor = v),
+                Self::switch("cursor", "直播画面中显示鼠标", cursor, cx, |s, v| {
+                    s.share.cursor = v
+                }),
                 cx,
             ))
     }
@@ -594,9 +651,13 @@ impl SettingsView {
             .child(Self::row("昵称", Input::new(&self.name), cx))
             .child(Self::row(
                 "关闭窗口",
-                Self::switch("tray", "在房间中时最小化到托盘", ui.close_to_tray, cx, |s, v| {
-                    s.ui.close_to_tray = v
-                }),
+                Self::switch(
+                    "tray",
+                    "在房间中时最小化到托盘",
+                    ui.close_to_tray,
+                    cx,
+                    |s, v| s.ui.close_to_tray = v,
+                ),
                 cx,
             ))
             .child(Self::row(
@@ -612,10 +673,12 @@ impl SettingsView {
             ))
             .child(Self::row(
                 "日志",
-                Button::new("logs")
-                    .small()
-                    .label("打开日志目录")
-                    .on_click(|_, _, cx| cx.open_with_system(&shell::log_dir())),
+                h_flex().child(
+                    Button::new("logs")
+                        .small()
+                        .label("打开日志目录")
+                        .on_click(|_, _, cx| cx.open_with_system(&shell::log_dir())),
+                ),
                 cx,
             ))
     }

@@ -48,7 +48,11 @@ fn main() {
         gpui_kit::init(cx);
         Theme::change(ThemeMode::Dark, None, cx);
         let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(1200.), px(760.)), cx))),
+            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                None,
+                size(px(1200.), px(760.)),
+                cx,
+            ))),
             window_min_size: Some(size(px(760.), px(520.))),
             titlebar: Some(TitlebarOptions {
                 title: Some("loopcast".into()),
@@ -63,7 +67,7 @@ fn main() {
             Ok((handle, _)) => {
                 // Closing the main window (not hidden to the tray) quits the app,
                 // also closing any pop-out video windows.
-                let _ = cx.update(|cx| {
+                cx.update(|cx| {
                     cx.on_window_closed(move |cx, closed| {
                         if closed == handle.window_id() {
                             cx.quit();

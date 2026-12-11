@@ -20,7 +20,11 @@ pub fn video_view(mailbox: FrameMailbox, window: &mut Window, cx: &mut App) -> A
 /// Opens `mailbox` in its own resizable window.
 pub fn open_popout(title: String, mailbox: FrameMailbox, cx: &mut App) {
     let options = WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(960.), px(570.)), cx))),
+        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+            None,
+            size(px(960.), px(570.)),
+            cx,
+        ))),
         titlebar: Some(TitlebarOptions {
             title: Some(title.into()),
             ..Default::default()

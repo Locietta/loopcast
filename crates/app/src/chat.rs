@@ -212,7 +212,10 @@ mod tests {
     #[test]
     fn detects_links() {
         assert_eq!(links("看 https://a.b/c?d=1 这个"), ["https://a.b/c?d=1"]);
-        assert_eq!(links("x http://x.y/z, and https://q.r."), ["http://x.y/z", "https://q.r"]);
+        assert_eq!(
+            links("x http://x.y/z, and https://q.r."),
+            ["http://x.y/z", "https://q.r"]
+        );
         assert_eq!(links("链接：https://例子"), Vec::<&str>::new());
         assert_eq!(links("no links here"), Vec::<&str>::new());
         assert_eq!(links("https://a.b/中文"), ["https://a.b/"]);
