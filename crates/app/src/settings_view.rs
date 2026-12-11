@@ -58,31 +58,111 @@ impl HotkeyField {
     }
 }
 
-/// Accelerator string such as `Ctrl+Shift+M` from a gpui keystroke; `None`
-/// for a lone modifier.
-pub fn accelerator(k: &Keystroke) -> Option<String> {
-    let key = k.key.as_str();
-    if matches!(key, "control" | "shift" | "alt" | "platform" | "function" | "") {
-        return None;
+/// gpui reports these keys without modifiers.
+fn is_modifier_key(key: &str) -> bool {
+    matches!(key, "control" | "shift" | "alt" | "platform" | "function" | "")
+}
+
+/// Shifted US-layout punctuation (gpui reports shift+` as `~` without the
+/// shift modifier) and the key it is on.
+const SHIFTED: [(char, char); 21] = [
+    ('~', '`'),
+    ('!', '1'),
+    ('@', '2'),
+    ('#', '3'),
+    ('$', '4'),
+    ('%', '5'),
+    ('^', '6'),
+    ('&', '7'),
+    ('*', '8'),
+    ('(', '9'),
+    (')', '0'),
+    ('_', '-'),
+    ('+', '='),
+    ('{', '['),
+    ('}', ']'),
+    ('|', '\\'),
+    (':', ';'),
+    ('"', '\''),
+    ('<', ','),
+    ('>', '.'),
+    ('?', '/'),
+];
+
+/// Shell accelerator name of a gpui key, and whether it implies Shift.
+fn key_name(key: &str) -> Option<(String, bool)> {
+    let named = match key {
+        "space" => "Space",
+        "tab" => "Tab",
+        "enter" => "Enter",
+        "escape" => "Esc",
+        "backspace" => "Backspace",
+        "insert" => "Insert",
+        "delete" => "Delete",
+        "home" => "Home",
+        "end" => "End",
+        "pageup" => "PageUp",
+        "pagedown" => "PageDown",
+        "left" => "Left",
+        "right" => "Right",
+        "up" => "Up",
+        "down" => "Down",
+        "capslock" => "CapsLock",
+        _ => "",
+    };
+    if !named.is_empty() {
+        return Some((named.into(), false));
     }
-    let mut parts: Vec<String> = Vec::new();
-    let m = &k.modifiers;
-    if m.control {
-        parts.push("Ctrl".into());
-    }
-    if m.alt {
-        parts.push("Alt".into());
-    }
-    if m.shift {
-        parts.push("Shift".into());
-    }
-    if m.platform {
-        parts.push("Win".into());
+    if let Some(n) = key.strip_prefix('f').and_then(|n| n.parse::<u8>().ok())
+        && (1..=24).contains(&n)
+    {
+        return Some((format!("F{n}"), false));
     }
     let mut chars = key.chars();
-    let first = chars.next()?;
-    parts.push(first.to_uppercase().chain(chars).collect());
-    Some(parts.join("+"))
+    let c = chars.next()?;
+    if chars.next().is_some() {
+        return None;
+    }
+    if c.is_ascii_alphanumeric() {
+        return Some((c.to_ascii_uppercase().to_string(), false));
+    }
+    if "`;,./[]\\'-=".contains(c) {
+        return Some((c.to_string(), false));
+    }
+    SHIFTED
+        .iter()
+        .find(|(shifted, _)| *shifted == c)
+        .map(|(_, base)| (base.to_string(), true))
+}
+
+/// `Ctrl+Alt+Shift+Win+<key>` in the shell's canonical modifier order.
+fn with_modifiers(m: &Modifiers, shift: bool, key: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    if m.control {
+        parts.push("Ctrl");
+    }
+    if m.alt {
+        parts.push("Alt");
+    }
+    if m.shift || shift {
+        parts.push("Shift");
+    }
+    if m.platform {
+        parts.push("Win");
+    }
+    parts.push(key);
+    parts.join("+")
+}
+
+/// Accelerator string such as `Ctrl+Shift+M` or ``Alt+` `` from a gpui
+/// keystroke, using the key names the shell's parser accepts; `None` for a
+/// lone modifier or a key it cannot bind.
+pub fn accelerator(k: &Keystroke) -> Option<String> {
+    if is_modifier_key(&k.key) {
+        return None;
+    }
+    let (key, shift) = key_name(&k.key)?;
+    Some(with_modifiers(&k.modifiers, shift, &key))
 }
 
 pub struct SettingsView {
@@ -98,6 +178,8 @@ pub struct SettingsView {
     gain: Entity<SliderState>,
     threshold: Entity<SliderState>,
     level: f32,
+    /// Last seen mic-test state, so the button follows the client.
+    mic_test: bool,
 
     preset_select: Choice,
     encoder_select: Choice,
@@ -107,6 +189,8 @@ pub struct SettingsView {
     capturing: Option<HotkeyField>,
     hotkey_error: Option<SharedString>,
     capture_focus: FocusHandle,
+    /// CapsLock state when capturing started (CapsLock only toggles it).
+    capture_capslock: bool,
 
     meet: Entity<InputState>,
     name: Entity<InputState>,
@@ -260,6 +344,7 @@ impl SettingsView {
             gain,
             threshold,
             level: 0.0,
+            mic_test: false,
             preset_select,
             encoder_select,
             encoders: Vec::new(),
@@ -267,6 +352,7 @@ impl SettingsView {
             capturing: None,
             hotkey_error: None,
             capture_focus: cx.focus_handle(),
+            capture_capslock: false,
             meet,
             name,
             _subs: subs,
@@ -359,9 +445,11 @@ impl SettingsView {
             loop {
                 cx.background_executor().timer(Duration::from_millis(50)).await;
                 let ok = this.update(cx, |this, cx| {
-                    let level = this.client.voice().map(|v| v.input_level()).unwrap_or(0.0);
-                    if (level - this.level).abs() > 0.005 {
+                    let level = this.client.input_level();
+                    let mic_test = this.client.state().mic_test;
+                    if (level - this.level).abs() > 0.005 || mic_test != this.mic_test {
                         this.level = level;
+                        this.mic_test = mic_test;
                         if this.tab == 0 {
                             cx.notify();
                         }
@@ -382,6 +470,14 @@ impl SettingsView {
         cx.notify();
     }
 
+    /// The app rejected the hotkeys (e.g. already taken by another program)
+    /// and kept `hotkeys`.
+    pub fn hotkeys_rejected(&mut self, hotkeys: HotkeySettings, error: String, cx: &mut Context<Self>) {
+        self.settings.hotkeys = hotkeys;
+        self.hotkey_error = Some(error.into());
+        cx.notify();
+    }
+
     fn on_capture_key(&mut self, ev: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         let Some(field) = self.capturing else { return };
         cx.stop_propagation();
@@ -390,7 +486,40 @@ impl SettingsView {
             cx.notify();
             return;
         }
-        let Some(acc) = accelerator(&ev.keystroke) else { return };
+        if is_modifier_key(&ev.keystroke.key) {
+            return;
+        }
+        match accelerator(&ev.keystroke) {
+            Some(acc) => self.capture(field, acc, cx),
+            None => {
+                self.hotkey_error = Some(format!("不支持这个按键：{}", ev.keystroke.key).into());
+                cx.notify();
+            }
+        }
+    }
+
+    /// Mouse side buttons (push-to-talk only; the shell rejects them for toggles).
+    fn on_capture_mouse(&mut self, ev: &MouseDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        let Some(field) = self.capturing else { return };
+        let key = match ev.button {
+            MouseButton::Navigate(NavigationDirection::Back) => "Mouse4",
+            MouseButton::Navigate(NavigationDirection::Forward) => "Mouse5",
+            _ => return,
+        };
+        cx.stop_propagation();
+        self.capture(field, with_modifiers(&ev.modifiers, false, key), cx);
+    }
+
+    /// CapsLock produces no key event in gpui, only a capslock state change.
+    fn on_capture_modifiers(&mut self, ev: &ModifiersChangedEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        let Some(field) = self.capturing else { return };
+        if ev.capslock.on != self.capture_capslock {
+            self.capture_capslock = ev.capslock.on;
+            self.capture(field, with_modifiers(&ev.modifiers, false, "CapsLock"), cx);
+        }
+    }
+
+    fn capture(&mut self, field: HotkeyField, acc: String, cx: &mut Context<Self>) {
         match shell::normalize_accelerator(&acc) {
             Ok(acc) => {
                 field.set(&mut self.settings.hotkeys, Some(acc));
@@ -603,6 +732,7 @@ impl SettingsView {
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.capturing = Some(f);
                             this.hotkey_error = None;
+                            this.capture_capslock = window.capslock().on;
                             window.focus(&this.capture_focus, cx);
                             cx.notify();
                         })),
@@ -627,6 +757,15 @@ impl SettingsView {
             .gap_3()
             .track_focus(&self.capture_focus)
             .on_key_down(cx.listener(Self::on_capture_key))
+            .on_modifiers_changed(cx.listener(Self::on_capture_modifiers))
+            .on_mouse_down(
+                MouseButton::Navigate(NavigationDirection::Back),
+                cx.listener(Self::on_capture_mouse),
+            )
+            .on_mouse_down(
+                MouseButton::Navigate(NavigationDirection::Forward),
+                cx.listener(Self::on_capture_mouse),
+            )
             .child(Self::row("静音 / 取消静音", mute, cx))
             .child(Self::row("闭麦 / 取消闭麦", deafen, cx))
             .child(Self::row("按键说话", ptt, cx))
@@ -639,7 +778,7 @@ impl SettingsView {
                 div()
                     .text_xs()
                     .text_color(t.muted_foreground)
-                    .child("快捷键在全局生效（其他程序在前台时也能用）。"),
+                    .child("快捷键在全局生效（其他程序在前台时也能用）。鼠标侧键只能用于按键说话。"),
             )
     }
 
@@ -732,5 +871,40 @@ mod tests {
         assert_eq!(accelerator(&k).as_deref(), Some("F13"));
         let k = Keystroke::parse("alt-`").unwrap();
         assert_eq!(accelerator(&k).as_deref(), Some("Alt+`"));
+    }
+
+    #[test]
+    fn accelerator_key_names() {
+        // Built directly: `Keystroke::parse` treats some punctuation specially.
+        let acc = |s: &str| {
+            let (mods, key) = s.rsplit_once('-').filter(|(_, k)| !k.is_empty()).unwrap_or(("", s));
+            let modifiers = gpui_kit::Modifiers {
+                control: mods.contains("ctrl"),
+                alt: mods.contains("alt"),
+                shift: mods.contains("shift"),
+                platform: mods.contains("platform"),
+                function: false,
+            };
+            accelerator(&Keystroke {
+                modifiers,
+                key: key.into(),
+                key_char: None,
+            })
+        };
+        assert_eq!(acc("ctrl-escape").as_deref(), Some("Ctrl+Esc"));
+        assert_eq!(acc("pageup").as_deref(), Some("PageUp"));
+        assert_eq!(acc("space").as_deref(), Some("Space"));
+        assert_eq!(acc("f").as_deref(), Some("F"));
+        assert_eq!(acc("f24").as_deref(), Some("F24"));
+        assert_eq!(acc("ctrl-;").as_deref(), Some("Ctrl+;"));
+        assert_eq!(acc("ctrl-\\").as_deref(), Some("Ctrl+\\"));
+        // gpui reports shift+` as `~` without the shift modifier.
+        assert_eq!(acc("~").as_deref(), Some("Shift+`"));
+        assert_eq!(acc("ctrl-?").as_deref(), Some("Ctrl+Shift+/"));
+        assert_eq!(acc("shift-+").as_deref(), Some("Shift+="));
+        assert_eq!(acc("platform-alt-m").as_deref(), Some("Alt+Win+M"));
+        // Lone modifiers and unbindable keys.
+        assert_eq!(acc("shift"), None);
+        assert_eq!(acc("menu"), None);
     }
 }
