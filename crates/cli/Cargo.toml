@@ -18,3 +18,4 @@ env_logger.workspace = true
 clap.workspace = true
 tokio.workspace = true
 futures-util = "0.3"
+png = "0.18"
