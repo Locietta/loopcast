@@ -146,11 +146,7 @@ impl LoopcastApp {
         focus: &str,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        let (_, h) = self
-            .stage_size
-            .get()
-            .map(|s| (f32::from(s.width), f32::from(s.height)))
-            .unwrap_or((800., 600.));
+        let h = self.stage_size.get().map_or(600., |s| f32::from(s.height));
         let strip_h: f32 = if h > 520. { 104. } else { 76. };
         let main = tiles.iter().find(|p| p.identity == focus).cloned();
         let others: Vec<ParticipantInfo> = tiles.iter().filter(|p| p.identity != focus).cloned().collect();
