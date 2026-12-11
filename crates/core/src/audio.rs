@@ -7,7 +7,9 @@ use std::thread::JoinHandle;
 
 use anyhow::{Context, Result, anyhow};
 use log::{info, warn};
-use wasapi::{AudioClient, Direction, SampleType, StreamMode, WaveFormat, initialize_mta};
+use wasapi::{AudioClient, Direction, SampleType, StreamMode, WaveFormat};
+
+use crate::com::Apartment;
 
 pub const SAMPLE_RATE: u32 = 48_000;
 pub const CHANNELS: u32 = 2;
@@ -62,7 +64,7 @@ impl AudioCapture {
                 .name("loopcast-audio".into())
                 .spawn(move || {
                     let r = (|| -> Result<()> {
-                        initialize_mta().ok().map_err(|e| anyhow!("CoInitializeEx: {e}"))?;
+                        let _com = Apartment::enter().context("CoInitializeEx")?;
                         let (pid, include) = match target {
                             AudioTarget::IncludeTree(p) => (p, true),
                             AudioTarget::ExcludeTree(p) => (p, false),

@@ -5,23 +5,9 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow, ensure};
 use wasapi::{AudioClient, DeviceEnumerator, Direction, Handle, Role, SampleType, StreamMode, WaveFormat};
 
+use crate::com::Apartment;
+
 use super::{AudioDevice, Shared, VoiceConfig};
-
-struct Apartment;
-
-impl Apartment {
-    fn enter() -> Result<Self> {
-        wasapi::initialize_mta().ok()?;
-        Ok(Self)
-    }
-}
-
-impl Drop for Apartment {
-    fn drop(&mut self) {
-        // SAFETY: one successful initialization on this thread. WASAPI objects are scoped inside it.
-        unsafe { wasapi::deinitialize() }
-    }
-}
 
 pub(super) fn enumerate(direction: Direction) -> Result<Vec<AudioDevice>> {
     // UI callers may already be in an STA.
