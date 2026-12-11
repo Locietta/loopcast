@@ -19,8 +19,7 @@ use crate::gpu::Gpu;
 use crate::sources::CaptureTarget;
 use crate::view::FrameMailbox;
 
-/// Screen-share presets. The legacy standalone publisher still uses its
-/// three-variant root Profile until its UI is migrated.
+/// Screen-share presets (the app's `presets.rs` mirrors these; a test checks it).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Profile {
     P720_30,
@@ -57,9 +56,9 @@ impl Profile {
     pub fn params(self) -> (u32, u32, u32, u32) {
         match self {
             Self::P720_30 => (1280, 720, 30, 3_000_000),
-            Self::P720_60 => crate::Profile::P720_60.params(),
-            Self::P1080_30 => crate::Profile::P1080_30.params(),
-            Self::P1080_60 => crate::Profile::P1080_60.params(),
+            Self::P720_60 => (1280, 720, 60, 6_000_000),
+            Self::P1080_30 => (1920, 1080, 30, 6_000_000),
+            Self::P1080_60 => (1920, 1080, 60, 8_000_000),
             Self::Source => (2560, 1440, 60, 14_000_000),
         }
     }

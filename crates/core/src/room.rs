@@ -497,7 +497,7 @@ struct Session {
 enum Share {
     Off,
     Starting,
-    Live(ScreenShare),
+    Live(Box<ScreenShare>),
 }
 
 enum Input {
@@ -1431,7 +1431,7 @@ impl Actor {
                     info: share.info().clone(),
                     preview: share.preview(),
                 });
-                self.share = Share::Live(share);
+                self.share = Share::Live(Box::new(share));
                 self.cue(Cue::StreamStart);
                 self.refresh_local();
             }
@@ -1457,7 +1457,7 @@ impl Actor {
             Share::Off => return,
             Share::Starting => {}
             Share::Live(share) => {
-                self.stop_screen_share(share);
+                self.stop_screen_share(*share);
                 self.cue(Cue::StreamStop);
             }
         }

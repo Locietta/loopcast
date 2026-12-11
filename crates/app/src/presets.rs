@@ -32,7 +32,7 @@ pub const PRESETS: [Preset; 5] = [
         max_width: 1280,
         max_height: 720,
         fps: 60,
-        mbps: 5.0,
+        mbps: 6.0,
     },
     Preset {
         key: "1080p30",
@@ -52,11 +52,11 @@ pub const PRESETS: [Preset; 5] = [
     },
     Preset {
         key: "source",
-        title: "原始分辨率 30 帧",
-        max_width: 3840,
-        max_height: 2160,
-        fps: 30,
-        mbps: 10.0,
+        title: "原始分辨率（最高 1440p 60 帧）",
+        max_width: 2560,
+        max_height: 1440,
+        fps: 60,
+        mbps: 14.0,
     },
 ];
 
@@ -178,5 +178,21 @@ mod tests {
         let o = share_options(&src, p, Some(12.0), None, true, ShareAudio::System);
         assert_eq!(o.video.max_bitrate_bps, 12_000_000);
         assert_eq!(preset_index("bogus"), preset_index("1080p30"));
+    }
+}
+
+#[cfg(test)]
+mod preset_tests {
+    use super::PRESETS;
+    use loopcast_core::video::Profile;
+
+    #[test]
+    fn presets_match_core_profiles() {
+        for p in PRESETS {
+            let profile = Profile::parse(p.key).expect("preset key is a core profile label");
+            let (w, h, fps, bps) = profile.params();
+            assert_eq!((p.max_width, p.max_height, p.fps), (w, h, fps), "{}", p.key);
+            assert_eq!((p.mbps * 1_000_000.0) as u32, bps, "{}", p.key);
+        }
     }
 }

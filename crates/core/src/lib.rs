@@ -12,7 +12,6 @@ pub mod encoder;
 pub mod gpu;
 pub mod h264;
 pub mod room;
-pub mod session;
 pub mod settings;
 pub mod share;
 pub mod sources;
@@ -39,43 +38,5 @@ pub unsafe fn clear_proxy_env() {
         "all_proxy",
     ] {
         unsafe { std::env::remove_var(k) };
-    }
-}
-
-/// Encoding presets offered to users.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Profile {
-    P1080_30,
-    P1080_60,
-    P720_60,
-}
-
-impl Profile {
-    pub const ALL: [Profile; 3] = [Profile::P1080_30, Profile::P720_60, Profile::P1080_60];
-
-    pub fn parse(s: &str) -> Option<Self> {
-        match s {
-            "1080p30" => Some(Self::P1080_30),
-            "1080p60" => Some(Self::P1080_60),
-            "720p60" => Some(Self::P720_60),
-            _ => None,
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::P1080_30 => "1080p30",
-            Self::P1080_60 => "1080p60",
-            Self::P720_60 => "720p60",
-        }
-    }
-
-    /// (max width, max height, fps, default bitrate in bit/s)
-    pub fn params(self) -> (u32, u32, u32, u32) {
-        match self {
-            Self::P1080_30 => (1920, 1080, 30, 6_000_000),
-            Self::P1080_60 => (1920, 1080, 60, 8_000_000),
-            Self::P720_60 => (1280, 720, 60, 6_000_000),
-        }
     }
 }
