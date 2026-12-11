@@ -183,13 +183,31 @@ impl Default for UiSettings {
     }
 }
 
+/// Debug builds only: `LOOPCAST_DEV_PROFILE=<name>` (ASCII alphanumerics,
+/// `-`, `_`) isolates settings and the single-instance lock, so several dev
+/// copies of the app can run side by side without touching the real profile.
+pub fn dev_profile() -> Option<String> {
+    if !cfg!(debug_assertions) {
+        return None;
+    }
+    std::env::var("LOOPCAST_DEV_PROFILE")
+        .ok()
+        .filter(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+}
+
 impl Settings {
-    /// `%APPDATA%\loopcast\config.toml`.
+    /// `%APPDATA%\loopcast\config.toml` (debug builds with
+    /// `LOOPCAST_DEV_PROFILE=<p>`: `%APPDATA%\loopcast-dev-<p>\config.toml`).
     pub fn path() -> PathBuf {
+        let dir = match dev_profile() {
+            Some(p) => format!("loopcast-dev-{p}"),
+            None => "loopcast".to_owned(),
+        };
         dirs::config_dir()
             .or_else(|| std::env::var_os("APPDATA").map(PathBuf::from))
             .unwrap_or_else(std::env::temp_dir)
-            .join("loopcast/config.toml")
+            .join(dir)
+            .join("config.toml")
     }
 
     pub fn load() -> Self {

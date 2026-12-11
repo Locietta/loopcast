@@ -6,7 +6,6 @@ use anyhow::{Context, Result, bail};
 use futures::channel::mpsc;
 use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows_sys::Win32::System::Threading::{CreateMutexW, CreateSemaphoreW, ReleaseSemaphore, WaitForSingleObject};
-use windows_sys::w;
 
 use super::Instance;
 
@@ -22,9 +21,14 @@ fn own(handle: HANDLE) -> io::Result<OwnedHandle> {
 pub fn single_instance() -> Result<Instance> {
     // Open the counting semaphore first: even simultaneous launches can signal
     // before the primary starts waiting, and rapid activations do not coalesce.
-    let semaphore = own(unsafe { CreateSemaphoreW(null(), 0, i32::MAX, w!("Local\\loopcast-activation")) })
+    let suffix = loopcast_core::settings::dev_profile()
+        .map(|p| format!("-dev-{p}"))
+        .unwrap_or_default();
+    let wide = |name: &str| -> Vec<u16> { format!("Local\\{name}{suffix}").encode_utf16().chain([0]).collect() };
+    let (semaphore_name, mutex_name) = (wide("loopcast-activation"), wide("loopcast-desktop"));
+    let semaphore = own(unsafe { CreateSemaphoreW(null(), 0, i32::MAX, semaphore_name.as_ptr()) })
         .context("无法创建窗口唤醒信号")?;
-    let raw = unsafe { CreateMutexW(null(), 0, w!("Local\\loopcast-desktop")) };
+    let raw = unsafe { CreateMutexW(null(), 0, mutex_name.as_ptr()) };
     let existed = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
     let guard = own(raw).context("无法创建单实例互斥体")?;
     if existed {
