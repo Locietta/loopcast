@@ -1,0 +1,543 @@
+//! The stage: one tile per person (a streaming person's tile *is* their
+//! stream), laid out as large 16:9 tiles that fill the available space, or
+//! one focused stream with a strip of the others.
+
+use gpui_kit::assets::IconName as Lucide;
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::{ActiveTheme, Icon, IconName, Sizable, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use loopcast_core::room::{Command, Connection, ParticipantInfo, ShareState, invite_url};
+
+use super::LoopcastApp;
+use super::widgets::{avatar, live_badge, small_icon, speaking_color, status_icons};
+
+const GAP: f32 = 12.;
+const PAD: f32 = 12.;
+/// Below this the grid scrolls instead of shrinking further.
+const MIN_TILE_W: f32 = 176.;
+
+/// Columns and tile size (w, h) that make `n` 16:9 tiles as large as possible
+/// in a `w`×`h` area with `gap` between tiles.
+pub fn grid_layout(n: usize, w: f32, h: f32, gap: f32) -> (usize, f32, f32) {
+    let n = n.max(1);
+    let mut best = (1, 0.0_f32);
+    for cols in 1..=n {
+        let rows = n.div_ceil(cols);
+        let cell_w = (w - gap * (cols - 1) as f32) / cols as f32;
+        let cell_h = (h - gap * (rows - 1) as f32) / rows as f32;
+        let tile_w = cell_w.min(cell_h * 16.0 / 9.0).floor();
+        if tile_w > best.1 {
+            best = (cols, tile_w);
+        }
+    }
+    let (cols, tile_w) = best;
+    (cols, tile_w.max(0.0), (tile_w * 9.0 / 16.0).floor().max(0.0))
+}
+
+impl LoopcastApp {
+    /// Stage tiles in display order: streams first, then everyone else.
+    fn stage_tiles(&self) -> Vec<ParticipantInfo> {
+        let (mut streams, mut people): (Vec<_>, Vec<_>) = self
+            .state
+            .participants
+            .iter()
+            .cloned()
+            .partition(|p| self.is_stream_tile(&p.identity));
+        streams.append(&mut people);
+        streams
+    }
+
+    pub(super) fn render_stage(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let t = cx.theme().clone();
+        let s = self.state.clone();
+
+        // Measure the stage; a change re-renders with the new tile size.
+        let cell = self.stage_size.clone();
+        let measure = canvas(
+            move |bounds, window, _| {
+                if cell.get() != Some(bounds.size) {
+                    cell.set(Some(bounds.size));
+                    window.on_next_frame(|window, _| window.refresh());
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .size_full();
+
+        let lost = match s.connection {
+            Connection::Reconnecting { attempt } => attempt > 0 || s.participants.is_empty(),
+            _ => false,
+        };
+        let content = if lost {
+            self.render_reconnecting(cx).into_any_element()
+        } else if s.participants.len() <= 1 && s.share.is_off() {
+            self.render_alone(cx).into_any_element()
+        } else {
+            let tiles = self.stage_tiles();
+            match self.focus.clone().filter(|f| tiles.iter().any(|p| &p.identity == f)) {
+                Some(focus) => self.render_focus(&tiles, &focus, cx).into_any_element(),
+                None => self.render_grid(&tiles, window, cx).into_any_element(),
+            }
+        };
+        div()
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .bg(t.background)
+            .child(measure)
+            .child(content)
+    }
+
+    fn stage_area(&self, window: &Window) -> (f32, f32) {
+        let size = self.stage_size.get().unwrap_or_else(|| {
+            // First frame: a rough estimate from the window size.
+            let v = window.viewport_size();
+            size(v.width - px(560.), v.height - px(110.))
+        });
+        (
+            (f32::from(size.width) - 2. * PAD).max(1.),
+            (f32::from(size.height) - 2. * PAD).max(1.),
+        )
+    }
+
+    fn render_grid(
+        &mut self,
+        tiles: &[ParticipantInfo],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let (w, h) = self.stage_area(window);
+        let (cols, tw, th) = grid_layout(tiles.len(), w, h, GAP);
+        let (tw, th) = if tw < MIN_TILE_W {
+            (MIN_TILE_W, (MIN_TILE_W * 9. / 16.).floor())
+        } else {
+            (tw, th)
+        };
+        let cols = if tw <= MIN_TILE_W {
+            (((w + GAP) / (tw + GAP)).floor() as usize).max(1)
+        } else {
+            cols
+        };
+        let mut rows = v_flex().gap(px(GAP)).items_center();
+        for chunk in tiles.chunks(cols) {
+            let mut row = h_flex().gap(px(GAP)).justify_center();
+            for p in chunk {
+                row = row.child(self.tile(p, th, false, cx).w(px(tw)).h(px(th)).flex_none());
+            }
+            rows = rows.child(row);
+        }
+        div().id("grid").size_full().overflow_y_scroll().child(
+            v_flex()
+                .min_h_full()
+                .w_full()
+                .p(px(PAD))
+                .justify_center()
+                .items_center()
+                .child(rows),
+        )
+    }
+
+    fn render_focus(
+        &mut self,
+        tiles: &[ParticipantInfo],
+        focus: &str,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let (_, h) = self
+            .stage_size
+            .get()
+            .map(|s| (f32::from(s.width), f32::from(s.height)))
+            .unwrap_or((800., 600.));
+        let strip_h: f32 = if h > 520. { 104. } else { 76. };
+        let main = tiles.iter().find(|p| p.identity == focus).cloned();
+        let others: Vec<ParticipantInfo> = tiles.iter().filter(|p| p.identity != focus).cloned().collect();
+        let mut strip = h_flex().h_full().gap_2().justify_center().min_w_full();
+        for p in &others {
+            strip = strip.child(
+                self.tile(p, strip_h, false, cx)
+                    .w(px((strip_h * 16. / 9.).floor()))
+                    .h_full()
+                    .flex_none(),
+            );
+        }
+        v_flex()
+            .size_full()
+            .p(px(PAD))
+            .gap_2()
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .children(main.map(|p| self.tile(&p, 1000., true, cx).size_full())),
+            )
+            .when(!others.is_empty(), |d| {
+                d.child(
+                    div()
+                        .id("strip")
+                        .flex_none()
+                        .h(px(strip_h))
+                        .overflow_x_scroll()
+                        .child(strip),
+                )
+            })
+    }
+
+    /// Tile for `p` (its stream if streaming), `h` px tall.
+    fn tile(&self, p: &ParticipantInfo, h: f32, focused: bool, cx: &mut Context<Self>) -> Stateful<Div> {
+        let t = cx.theme().clone();
+        let id = SharedString::from(format!("tile-{}", p.identity));
+        let frame = div()
+            .id(id.clone())
+            .group(id.clone())
+            .relative()
+            .rounded_lg()
+            .overflow_hidden();
+        let mut el = if self.is_stream_tile(&p.identity) {
+            self.stream_tile(frame, p, h, focused, &id, cx)
+        } else {
+            let avatar_size = (h * 0.32).clamp(28., 120.);
+            frame.bg(t.secondary).child(
+                v_flex()
+                    .size_full()
+                    .items_center()
+                    .justify_center()
+                    .pb(px(if h < 130. { 18. } else { 0. }))
+                    .child(avatar(p, px(avatar_size), cx)),
+            )
+        };
+        let name = if p.is_local {
+            format!("{}（我）", p.name)
+        } else {
+            p.name.clone()
+        };
+        el = el.child(self.caption(p, name, h, focused, cx));
+        // Discord-style ring, drawn over the content so video does not hide it.
+        if p.speaking {
+            el = el.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .rounded_lg()
+                    .border(px(if h < 130. { 2. } else { 3. }))
+                    .border_color(speaking_color()),
+            );
+        }
+        el
+    }
+
+    fn caption(&self, p: &ParticipantInfo, name: String, h: f32, focused: bool, cx: &App) -> Div {
+        let stream = self.is_stream_tile(&p.identity);
+        let compact = h < 130.;
+        let mut stats = None;
+        if stream && (focused || h >= 240.) {
+            if p.is_local {
+                if let ShareState::Live { info, stats: st } = &self.state.share {
+                    stats = Some(format!(
+                        "{}×{} · {:.0} 帧/秒 · {:.1} Mbps",
+                        info.width,
+                        info.height,
+                        st.fps,
+                        st.video_kbps / 1000.0
+                    ));
+                }
+            } else if let Some(w) = self.watched.get(&p.identity) {
+                let s = w.video.stats();
+                if s.width > 0 {
+                    stats = Some(format!("{}×{} · {:.0} 帧/秒", s.width, s.height, s.fps));
+                }
+            }
+        }
+        h_flex()
+            .absolute()
+            .bottom(px(if compact { 4. } else { 8. }))
+            .left(px(if compact { 4. } else { 8. }))
+            .max_w(relative(0.9))
+            .gap_1p5()
+            .px_2()
+            .py_0p5()
+            .items_center()
+            .rounded_md()
+            .bg(hsla(0., 0., 0., 0.6))
+            .text_color(white())
+            .when(compact, |d| d.text_xs())
+            .when(!compact, |d| d.text_sm())
+            .when(stream && !compact, |d| d.child(live_badge(cx)))
+            .child(
+                div()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .whitespace_nowrap()
+                    .child(name),
+            )
+            .when(stream && p.stream_audio && !p.is_local, |d| {
+                d.child(small_icon(Lucide::Volume2, white()).xsmall())
+            })
+            .child(status_icons(p, false, cx))
+            .children(stats.map(|s| div().flex_none().text_xs().opacity(0.8).child(s)))
+    }
+
+    fn stream_tile(
+        &self,
+        frame: Stateful<Div>,
+        p: &ParticipantInfo,
+        h: f32,
+        focused: bool,
+        group: &SharedString,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let t = cx.theme().clone();
+        let identity = p.identity.clone();
+        let compact = h < 130.;
+        let popped = self.popouts.contains_key(&identity);
+        let centered = || v_flex().size_full().items_center().justify_center().gap_2();
+
+        // Not watching yet: the whole tile is the "watch" button.
+        if !p.is_local && !p.watched {
+            let id = identity.clone();
+            return frame
+                .bg(t.secondary)
+                .border_1()
+                .border_color(t.border)
+                .cursor_pointer()
+                .hover(|s| s.bg(t.secondary_hover))
+                .on_click(cx.listener(move |this, _, _, cx| this.watch(&id, cx)))
+                .child(
+                    centered()
+                        .pb(px(if compact { 18. } else { 0. }))
+                        .when(!compact, |d| d.child(avatar(p, px((h * 0.24).clamp(32., 96.)), cx)))
+                        .child({
+                            let id = identity.clone();
+                            Button::new(SharedString::from(format!("watch-{identity}")))
+                                .primary()
+                                .when(compact, |b| b.xsmall())
+                                .when(!compact, |b| b.small())
+                                .icon(Lucide::ScreenShare)
+                                .label("观看直播")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.watch(&id, cx);
+                                }))
+                        }),
+                );
+        }
+
+        let mut el = frame.bg(black());
+        let popped_card = |cx: &mut Context<Self>| {
+            let id = identity.clone();
+            centered()
+                .bg(t.secondary)
+                .text_color(t.muted_foreground)
+                .when(!compact, |d| d.text_sm().child("正在独立窗口中播放"))
+                .child(
+                    Button::new(SharedString::from(format!("popin-{id}")))
+                        .xsmall()
+                        .icon(Lucide::PictureInPicture2)
+                        .label("在这里显示")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.close_popout(&id, cx);
+                            cx.notify();
+                        })),
+                )
+        };
+        let status_card = |text: &'static str| centered().text_sm().text_color(t.muted_foreground).child(text);
+        if p.is_local {
+            el = match (&self.preview, popped) {
+                (Some(_), true) => el.child(popped_card(cx)),
+                (Some(pv), false) => el.child(pv.view.clone()),
+                (None, _) => el.child(status_card("正在开始直播…")),
+            };
+        } else if let Some(w) = self.watched.get(&identity) {
+            el = if popped {
+                el.child(popped_card(cx))
+            } else {
+                el.child(w.view.clone())
+            };
+        } else {
+            el = el.child(status_card("正在连接直播…"));
+        }
+
+        // A click focuses the stream; leaving focus is an explicit control
+        // (or Esc), so clicking the video does not collapse it by accident.
+        if !focused {
+            let id = identity.clone();
+            el = el
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, _, cx| this.set_focus(Some(id.clone()), cx)));
+        }
+
+        let action = |name: String, icon: Icon, tip: &'static str| {
+            Button::new(SharedString::from(format!("{name}-{identity}")))
+                .xsmall()
+                .icon(icon)
+                .tooltip(tip)
+        };
+        let mut actions = h_flex()
+            .absolute()
+            .top(px(if compact { 4. } else { 8. }))
+            .right(px(if compact { 4. } else { 8. }))
+            .gap_1()
+            .opacity(0.)
+            .group_hover(group.clone(), |s| s.opacity(1.));
+        let has_video = if p.is_local {
+            self.preview.is_some()
+        } else {
+            self.watched.contains_key(&identity)
+        };
+        if has_video && !popped && !compact {
+            let id = identity.clone();
+            actions = actions.child(
+                action("popout".into(), Icon::new(Lucide::PictureInPicture2), "在新窗口中打开").on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.pop_out_stream(&id, cx);
+                    },
+                )),
+            );
+        }
+        if !compact {
+            let id = identity.clone();
+            actions = actions.child(if focused {
+                action("unfocus".into(), Icon::new(Lucide::Minimize2), "退出聚焦（Esc）").on_click(cx.listener(
+                    |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.set_focus(None, cx);
+                    },
+                ))
+            } else {
+                action("focus".into(), Icon::new(Lucide::Maximize2), "聚焦").on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.set_focus(Some(id.clone()), cx);
+                    },
+                ))
+            });
+        }
+        if !p.is_local {
+            let id = identity.clone();
+            actions = actions.child(
+                action("unwatch".into(), Icon::new(IconName::Close), "停止观看").on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.unwatch(&id, cx);
+                    },
+                )),
+            );
+        }
+        el.child(actions)
+    }
+
+    /// Alone in the room: invite people instead of an empty stage.
+    fn render_alone(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let t = cx.theme().clone();
+        let me = self.state.participant(&self.state.local_identity).cloned();
+        let url = invite_url(&self.settings.meet_url, &self.state.room);
+        let copied = self.invite_copied.is_some();
+        div().id("alone").size_full().overflow_y_scroll().child(
+            v_flex()
+                .min_h_full()
+                .items_center()
+                .justify_center()
+                .gap_4()
+                .p_6()
+                .children(me.map(|p| avatar(&p, px(88.), cx)))
+                .child(div().text_xl().font_weight(FontWeight::SEMIBOLD).child("房间里目前只有你"))
+                .child(
+                    div()
+                        .max_w(px(420.))
+                        .text_sm()
+                        .text_center()
+                        .text_color(t.muted_foreground)
+                        .child("把邀请链接发给朋友：用 loopcast 的朋友把链接粘贴到“房间”一栏即可加入，也可以直接在浏览器中打开。"),
+                )
+                .child(
+                    Button::new("alone-invite")
+                        .primary()
+                        .icon(if copied {
+                            Icon::from(Lucide::Check)
+                        } else {
+                            Icon::from(Lucide::Copy)
+                        })
+                        .label(if copied { "已复制" } else { "复制邀请链接" })
+                        .on_click(cx.listener(|this, _, window, cx| this.copy_invite(window, cx))),
+                )
+                .child(
+                    div()
+                        .max_w(px(420.))
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .whitespace_nowrap()
+                        .text_xs()
+                        .text_color(t.muted_foreground)
+                        .child(url),
+                ),
+        )
+    }
+
+    fn render_reconnecting(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let t = cx.theme().clone();
+        let attempt = match self.state.connection {
+            Connection::Reconnecting { attempt } => attempt,
+            _ => 0,
+        };
+        v_flex()
+            .size_full()
+            .items_center()
+            .justify_center()
+            .gap_3()
+            .p_6()
+            .child(Icon::new(Lucide::RefreshCw).large().text_color(t.warning))
+            .child(
+                div()
+                    .text_lg()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("连接中断，正在重新连接…"),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(t.muted_foreground)
+                    .text_center()
+                    .child(if attempt > 0 {
+                        format!("第 {attempt} 次尝试重新加入。恢复后语音会自动继续。")
+                    } else {
+                        "恢复后语音会自动继续。".to_string()
+                    }),
+            )
+            .child(
+                Button::new("reconnect-leave")
+                    .small()
+                    .icon(Lucide::PhoneOff)
+                    .label("离开房间")
+                    .on_click(cx.listener(|this, _, _, _| this.client.send(Command::Leave))),
+            )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::grid_layout;
+
+    #[test]
+    fn grid_fills_the_area() {
+        // One tile: as wide as the height allows.
+        assert_eq!(grid_layout(1, 1600., 900., 12.), (1, 1600., 900.));
+        assert_eq!(grid_layout(1, 1000., 450., 12.), (1, 800., 450.));
+        // Two tiles side by side in a wide area, stacked in a tall one.
+        assert_eq!(grid_layout(2, 1600., 450., 12.).0, 2);
+        assert_eq!(grid_layout(2, 400., 900., 12.).0, 1);
+        // Four in a 16:9 area: 2×2.
+        assert_eq!(grid_layout(4, 1600., 900., 12.).0, 2);
+        // Never overflows.
+        for n in 1..12 {
+            let (cols, w, h) = grid_layout(n, 430., 300., 12.);
+            let rows = n.div_ceil(cols) as f32;
+            assert!(cols as f32 * w + (cols - 1) as f32 * 12. <= 430.);
+            assert!(rows * h + (rows - 1.) * 12. <= 300.);
+        }
+    }
+}

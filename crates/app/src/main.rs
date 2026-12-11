@@ -54,16 +54,15 @@ fn main() {
         gpui_kit::init(cx);
         Theme::change(ThemeMode::Dark, None, cx);
         let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-                None,
-                size(px(1200.), px(760.)),
-                cx,
-            ))),
+            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, initial_size(), cx))),
             window_min_size: Some(size(px(760.), px(520.))),
             // Video tiles must not drop to ~30 fps while another app has focus.
             inactive_frame_interval: None,
+            // Self-drawn title bar (app/title_bar.rs). The title still names
+            // the taskbar / Alt-Tab entry, so it must not be `None`.
             titlebar: Some(TitlebarOptions {
-                title: Some("loopcast".into()),
+                title: Some(app::window_title(None).into()),
+                appears_transparent: true,
                 ..Default::default()
             }),
             ..Default::default()
@@ -98,4 +97,17 @@ fn main() {
         warn!("leaving the room timed out");
     }
     runtime.shutdown_timeout(Duration::from_secs(1));
+}
+
+/// Initial window size; debug builds take `LOOPCAST_DEV_SIZE=<w>x<h>` (UI
+/// testing at small sizes).
+fn initial_size() -> Size<Pixels> {
+    let dev = cfg!(debug_assertions)
+        .then(|| std::env::var("LOOPCAST_DEV_SIZE").ok())
+        .flatten()
+        .and_then(|v| {
+            let (w, h) = v.split_once('x')?;
+            Some(size(px(w.trim().parse().ok()?), px(h.trim().parse().ok()?)))
+        });
+    dev.unwrap_or(size(px(1200.), px(760.)))
 }

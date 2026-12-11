@@ -171,6 +171,8 @@ pub struct UiSettings {
     /// Closing the main window hides it to the tray while in a room.
     pub close_to_tray: bool,
     pub notification_sounds: bool,
+    /// The one-time "still connected in the tray" explanation was shown.
+    pub tray_notice_shown: bool,
 }
 
 impl Default for UiSettings {
@@ -179,6 +181,7 @@ impl Default for UiSettings {
             chat_open: true,
             close_to_tray: true,
             notification_sounds: true,
+            tray_notice_shown: false,
         }
     }
 }
