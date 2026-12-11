@@ -5,9 +5,12 @@
 //! renaming/removing needs orchestrator approval.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::fs;
+use std::io::{ErrorKind, Write};
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::voice::{InputMode, VoiceConfig};
@@ -183,22 +186,114 @@ impl Default for UiSettings {
 impl Settings {
     /// `%APPDATA%\loopcast\config.toml`.
     pub fn path() -> PathBuf {
-        todo!("work package: shell")
+        dirs::config_dir()
+            .or_else(|| std::env::var_os("APPDATA").map(PathBuf::from))
+            .unwrap_or_else(std::env::temp_dir)
+            .join("loopcast/config.toml")
     }
 
-    /// Loads settings; a missing file yields defaults, a corrupt file is backed
-    /// up next to it and defaults are returned (never fails the app start).
     pub fn load() -> Self {
-        todo!("work package: shell")
+        Self::load_from(&Self::path())
     }
 
-    /// Atomic write (temp file + rename).
+    fn load_from(path: &Path) -> Self {
+        let bytes = match fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                if e.kind() != ErrorKind::NotFound {
+                    log::warn!("无法读取配置 {}：{e}", path.display());
+                }
+                return Self::default();
+            }
+        };
+        if let Ok(text) = std::str::from_utf8(&bytes)
+            && let Ok(config) = toml::from_str(text)
+        {
+            return config;
+        }
+        let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+        let backup = path.with_extension(format!("toml.bad-{stamp}"));
+        match fs::rename(path, &backup) {
+            Ok(()) => log::warn!("配置损坏，原文件已保存至 {}", backup.display()),
+            Err(e) => log::warn!("无法备份损坏的配置 {}：{e}", path.display()),
+        }
+        Self::default()
+    }
+
     pub fn save(&self) -> Result<()> {
-        todo!("work package: shell")
+        self.save_to(&Self::path())
     }
 
-    /// Moves `room` to the front of `recent_rooms` and sets `last_room`.
-    pub fn remember_room(&mut self, _room: &str) {
-        todo!("work package: shell")
+    fn save_to(&self, path: &Path) -> Result<()> {
+        let text = toml::to_string_pretty(self).context("无法序列化配置")?;
+        let dir = path.parent().context("配置目录无效")?;
+        fs::create_dir_all(dir).context("无法创建配置目录")?;
+        let mut file = tempfile::NamedTempFile::new_in(dir).context("无法创建临时配置文件")?;
+        file.write_all(text.as_bytes()).context("无法写入配置")?;
+        file.as_file().sync_all().context("无法同步配置")?;
+        file.persist(path).context("无法替换配置文件")?;
+        Ok(())
+    }
+
+    pub fn remember_room(&mut self, room: &str) {
+        self.last_room = room.to_owned();
+        self.recent_rooms.retain(|old| old != room);
+        self.recent_rooms.insert(0, room.to_owned());
+        self.recent_rooms.truncate(10);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round_trip_and_replace() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings/config.toml");
+        let mut settings = Settings::load_from(&path);
+        assert_eq!(settings, Settings::default());
+        settings.remember_room("周末");
+        settings.voice.input_device = Some("麦克风 A".into());
+        settings.save_to(&path).unwrap();
+        assert_eq!(Settings::load_from(&path), settings);
+        settings.voice.input_device = None;
+        settings.save_to(&path).unwrap();
+        assert_eq!(Settings::load_from(&path), settings);
+    }
+
+    #[test]
+    fn tolerates_unknown_and_missing_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, "future = 7\n[voice]\nnew_option = true\ninput_gain = 1.5\n").unwrap();
+        let mut expected = Settings::default();
+        expected.voice.input_gain = 1.5;
+        assert_eq!(Settings::load_from(&path), expected);
+    }
+
+    #[test]
+    fn backs_up_corrupt_files_verbatim() {
+        for bytes in [b"[broken".as_slice(), &[0xff]] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("config.toml");
+            fs::write(&path, bytes).unwrap();
+            assert_eq!(Settings::load_from(&path), Settings::default());
+            assert!(!path.exists());
+            let backup = dir.path().read_dir().unwrap().next().unwrap().unwrap();
+            assert!(backup.file_name().to_string_lossy().starts_with("config.toml.bad-"));
+            assert_eq!(fs::read(backup.path()).unwrap(), bytes);
+        }
+    }
+
+    #[test]
+    fn recent_rooms_move_to_front_and_expire() {
+        let mut settings = Settings::default();
+        for i in 0..12 {
+            settings.remember_room(&i.to_string());
+        }
+        settings.remember_room("5");
+        assert_eq!(settings.last_room, "5");
+        assert_eq!(settings.recent_rooms, ["5", "11", "10", "9", "8", "7", "6", "4", "3", "2"]);
     }
 }

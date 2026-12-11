@@ -15,3 +15,6 @@ reqwest.workspace = true
 livekit.workspace = true
 wasapi.workspace = true
 windows.workspace = true
+dirs = "6"
+tempfile = "3"
+toml = "1"
