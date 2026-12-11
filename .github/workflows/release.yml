@@ -19,6 +19,10 @@ jobs:
         run: |
           $archive = "loopcast-$env:GITHUB_REF_NAME-windows-x64.zip"
           $files = 'target/release/loopcast.exe', 'target/release/loopcast-cli.exe', 'README.md', 'LICENSE-MIT', 'LICENSE-APACHE'
+          $sdkLicense = Get-ChildItem target/release/build -Filter LICENSE.md -Recurse |
+            Where-Object { $_.Directory.Name -eq 'win-x64-release' } | Select-Object -First 1
+          if (!$sdkLicense) { throw "Missing license from the WebRTC prebuilt" }
+          $files += $sdkLicense.FullName
           Compress-Archive -LiteralPath $files -DestinationPath $archive
           "ARCHIVE=$archive" >> $env:GITHUB_ENV
       - name: Publish archive

@@ -258,7 +258,7 @@ impl Hotkeys {
                     }
                     match msg.message {
                         REBIND => {
-                            if let Ok((bindings, reply)) = commands.try_recv() {
+                            if let Ok((bindings, reply)) = commands.recv() {
                                 let _ = reply.send(registered.update(bindings, &tx));
                             }
                         }
@@ -290,14 +290,14 @@ impl Hotkeys {
     pub fn update(&mut self, settings: &HotkeySettings) -> Result<()> {
         let bindings = Bindings::parse(settings)?;
         let (reply, result) = sync::channel();
-        self.updates
-            .send((bindings, reply))
-            .map_err(|_| anyhow::anyhow!("快捷键线程已退出"))?;
         ensure!(
             unsafe { PostThreadMessageW(self.thread_id, REBIND, 0, 0) } != 0,
             "无法更新快捷键：{}",
             io::Error::last_os_error()
         );
+        self.updates
+            .send((bindings, reply))
+            .map_err(|_| anyhow::anyhow!("快捷键线程已退出"))?;
         result.recv().context("快捷键线程已退出")?
     }
 }

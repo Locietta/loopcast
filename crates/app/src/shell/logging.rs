@@ -1,5 +1,6 @@
 use std::fs::{self, File};
 use std::io::{self, Write};
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::sync::Once;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -19,7 +20,13 @@ fn new_log() -> io::Result<File> {
         .unwrap_or_default()
         .as_nanos();
     let path = dir.join(format!("loopcast-{stamp:020}-{}.log", std::process::id()));
-    let file = File::options().create_new(true).append(true).open(path)?;
+    // Other launches may prune old runs while this process is still logging.
+    const FILE_SHARE_READ: u32 = 1;
+    let file = File::options()
+        .create_new(true)
+        .append(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(path)?;
     let mut logs: Vec<_> = fs::read_dir(dir)?
         .flatten()
         .filter_map(|entry| {
