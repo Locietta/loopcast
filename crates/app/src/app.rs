@@ -33,6 +33,7 @@ use crate::share_picker::{PickerEvent, SharePicker};
 use crate::shell::{HotkeyEvent, Hotkeys, Tray, TrayEvent, TrayState};
 use crate::video_adapter::{open_popout, video_view};
 use crate::video_view::VideoView;
+use crate::win32::{set_window_visible, window_hwnd};
 
 const SIDEBAR_W: f32 = 248.;
 const CHAT_W: f32 = 300.;
@@ -1533,39 +1534,6 @@ impl Render for LoopcastApp {
             )
             .child(self.render_bottom_bar(cx))
             .into_any_element()
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Win32 window visibility (gpui has no hide/show for a single window)
-// ---------------------------------------------------------------------------
-
-fn window_hwnd(window: &Window) -> Option<isize> {
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    match HasWindowHandle::window_handle(window).ok()?.as_raw() {
-        RawWindowHandle::Win32(h) => Some(h.hwnd.get()),
-        _ => None,
-    }
-}
-
-/// Shows or hides the window without re-entering gpui: `ShowWindow` sends
-/// `WM_SHOWWINDOW`/paint messages synchronously, and gpui handles those by
-/// borrowing the app, which the caller (an `update`) already holds. The async
-/// variant only posts the request to our message queue.
-fn set_window_visible(hwnd: isize, visible: bool) {
-    use windows::Win32::Foundation::HWND;
-    use windows::Win32::UI::WindowsAndMessaging::{IsIconic, SW_HIDE, SW_RESTORE, SW_SHOW, ShowWindowAsync};
-    let hwnd = HWND(hwnd as *mut std::ffi::c_void);
-    // SAFETY: plain Win32 calls on our own top-level window handle.
-    unsafe {
-        let cmd = if !visible {
-            SW_HIDE
-        } else if IsIconic(hwnd).as_bool() {
-            SW_RESTORE
-        } else {
-            SW_SHOW
-        };
-        let _ = ShowWindowAsync(hwnd, cmd);
     }
 }
 

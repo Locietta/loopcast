@@ -26,7 +26,19 @@ gpui_kit::assets::icon_assets!(
         PictureInPicture2,
         AppWindow,
         Monitor,
-        LogOut
+        LogOut,
+        Pin,
+        PinOff,
+        Maximize2,
+        Minimize2,
+        TriangleAlert,
+        Copy,
+        Keyboard,
+        VolumeX,
+        RefreshCw,
+        ChartNoAxesColumn,
+        Info,
+        Check
     ]
 );
 

@@ -9,6 +9,7 @@ mod share_picker;
 mod shell;
 mod video_adapter;
 mod video_view;
+mod win32;
 
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::*;
