@@ -2,7 +2,7 @@
 //! Quick Sync all ship one), fed with NV12 D3D11 textures.
 
 use std::mem::ManuallyDrop;
-use std::sync::Once;
+use std::sync::{Arc, Once};
 
 use anyhow::{Context, Result, bail};
 use log::{debug, info, warn};
@@ -12,6 +12,7 @@ use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::Variant::VARIANT;
 use windows::core::{GUID, Interface, PWSTR};
 
+use crate::com::MtaUsage;
 use crate::gpu::Gpu;
 use crate::h264::AnnexBFixer;
 
@@ -28,6 +29,8 @@ pub struct EncoderInfo {
     pub name: String,
     pub adapter_luid: Option<u64>,
     activate: IMFActivate,
+    // Drop the COM activation object before releasing the implicit MTA.
+    _mta: Arc<MtaUsage>,
 }
 
 // SAFETY: IMFActivate objects returned by MFTEnumEx are free-threaded.
@@ -35,6 +38,7 @@ unsafe impl Send for EncoderInfo {}
 
 /// Hardware H.264 encoder MFTs taking NV12, best first.
 pub fn hardware_h264_encoders() -> Result<Vec<EncoderInfo>> {
+    let mta = Arc::new(MtaUsage::acquire()?);
     mf_startup();
     let input = MFT_REGISTER_TYPE_INFO {
         guidMajorType: MFMediaType_Video,
@@ -77,6 +81,7 @@ pub fn hardware_h264_encoders() -> Result<Vec<EncoderInfo>> {
                     name,
                     adapter_luid,
                     activate,
+                    _mta: mta.clone(),
                 });
             }
             CoTaskMemFree(Some(list as _));

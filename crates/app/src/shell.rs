@@ -4,6 +4,13 @@
 //! owns the rest of the app) and WP-shell (implementation). Everything here is
 //! independent of gpui; events are delivered over `futures` channels that the
 //! UI drains with `cx.spawn`.
+//!
+//! Hotkeys contract:
+//! - `Hotkeys::new(&bindings)` returns the worker and event receiver once the thread starts.
+//!   Only a thread startup failure returns `Err`. Call `take_errors()` to drain startup binding errors.
+//! - `update(&bindings)` applies every valid binding and disables failed or unset bindings.
+//!   It returns `Err` naming all failed bindings in Chinese, or if the worker is unavailable.
+//! - Save settings only on `Ok(())`. To revert a partial update, call `update(&previous_bindings)`.
 #![allow(dead_code, unused_imports)]
 
 #[path = "shell/accelerator.rs"]

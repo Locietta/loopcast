@@ -100,7 +100,15 @@ impl Mixer {
 
 pub(super) struct Reference {
     pub samples: Stereo,
-    pub delay_ms: u32,
+    padding_at: Instant,
+    delay_ms: u32,
+}
+
+impl Reference {
+    pub(super) fn delay_at(&self, analysis: Instant) -> i64 {
+        // WebRTC measures render delay from reverse analysis, which happens on the mic thread.
+        i64::from(self.delay_ms) - analysis.duration_since(self.padding_at).as_millis() as i64
+    }
 }
 
 pub(super) fn render(state: &Shared, device: &mut Endpoint, reverse: &mut Producer<Reference>) -> Result<()> {
@@ -110,8 +118,6 @@ pub(super) fn render(state: &Shared, device: &mut Endpoint, reverse: &mut Produc
     let mut bytes = Vec::with_capacity(FRAMES * stride);
     let mut offset = 0;
     let mut resampler = AudioResampler::default();
-    let mut reference = [0; FRAMES * 2];
-    let mut delay_ms = 0;
     client.write_to_device(&vec![0; capacity as usize * stride], None)?;
     device.client.start_stream()?;
     let mut last_event = Instant::now();
@@ -125,37 +131,44 @@ pub(super) fn render(state: &Shared, device: &mut Endpoint, reverse: &mut Produc
         last_event = Instant::now();
         let mut queued = device.client.get_current_padding()?;
         while queued < capacity {
-            if offset == bytes.len() {
-                reference = state
+            let reference = if offset == bytes.len() {
+                let mut samples = state
                     .mixer
                     .lock()
                     .block(state.deafened.load(Relaxed), state.monitor.load(Relaxed));
                 bytes.clear();
-                for sample in dsp::output_pcm(&mut resampler, &reference, device.channels, device.rate) {
+                for sample in dsp::output_pcm(&mut resampler, &samples, device.channels, device.rate) {
                     bytes.extend_from_slice(&sample.to_le_bytes());
                 }
                 // On a mono speaker AEC must see the same downmix as the physical output.
                 if device.channels == 1 {
-                    for frame in reference.as_chunks_mut::<2>().0 {
+                    for frame in samples.as_chunks_mut::<2>().0 {
                         let mono = ((i32::from(frame[0]) + i32::from(frame[1])) / 2) as i16;
                         *frame = [mono; 2];
                     }
                 }
                 offset = 0;
-                delay_ms = device.latency_ms + queued * 1000 / device.rate;
-            }
+                // queued counts device frames ahead of the block's first sample.
+                Some(Reference {
+                    samples,
+                    padding_at: last_event,
+                    delay_ms: device.latency_ms + queued * 1000 / device.rate,
+                })
+            } else {
+                None
+            };
             let frames = (capacity - queued).min(((bytes.len() - offset) / stride) as u32);
             ensure!(frames > 0, "扬声器重采样没有产生数据");
             let end = offset + frames as usize * stride;
             client.write_to_device(&bytes[offset..end], None)?;
+            // Publish on the first successful write, even when the tail needs another event.
+            if let Some(reference) = reference {
+                let _ = reverse.push(reference);
+            }
             queued += frames;
             offset = end;
             if offset == bytes.len() {
                 state.rendered.fetch_add(1, Relaxed);
-                let _ = reverse.push(Reference {
-                    samples: reference,
-                    delay_ms,
-                });
             }
         }
     }
@@ -166,6 +179,18 @@ pub(super) fn render(state: &Shared, device: &mut Endpoint, reverse: &mut Produc
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reference_delay_tracks_the_first_sample_even_if_analysis_is_late() {
+        let padding_at = Instant::now();
+        let reference = Reference {
+            samples: [0; FRAMES * 2],
+            padding_at,
+            delay_ms: 12,
+        };
+        assert_eq!(reference.delay_at(padding_at + Duration::from_millis(4)), 8);
+        assert_eq!(reference.delay_at(padding_at + Duration::from_millis(15)), -3);
+    }
 
     #[test]
     fn deafen_drains_the_monitor_and_preserves_cues() {

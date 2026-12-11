@@ -4,7 +4,7 @@ use std::ptr::{null, null_mut};
 use std::sync::mpsc as sync;
 use std::thread::{self, JoinHandle};
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use futures::channel::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use loopcast_core::settings::HotkeySettings;
 use windows_sys::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
@@ -15,34 +15,6 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use super::HotkeyEvent;
 use super::accelerator::Accelerator;
-
-#[derive(Default)]
-struct Bindings {
-    toggles: Vec<(Accelerator, HotkeyEvent)>,
-    ptt: Option<Accelerator>,
-}
-
-impl Bindings {
-    fn parse(settings: &HotkeySettings) -> Result<Self> {
-        let parse = |s: &Option<String>| s.as_deref().map(Accelerator::parse).transpose();
-        let ptt = parse(&settings.push_to_talk)?;
-        let mut toggles = Vec::new();
-        for (setting, event) in [
-            (&settings.toggle_mute, HotkeyEvent::ToggleMute),
-            (&settings.toggle_deafen, HotkeyEvent::ToggleDeafen),
-        ] {
-            if let Some(key) = parse(setting)? {
-                ensure!(!key.mouse(), "鼠标侧键仅支持按键说话");
-                ensure!(
-                    Some(key) != ptt && !toggles.iter().any(|(other, _)| key == *other),
-                    "多个操作使用了相同的快捷键"
-                );
-                toggles.push((key, event));
-            }
-        }
-        Ok(Self { toggles, ptt })
-    }
-}
 
 struct Press {
     binding: Accelerator,
@@ -88,16 +60,48 @@ impl Press {
             self.held = false;
             self.release();
         } else if !self.held {
-            self.held = true;
             let modifiers = MOD_KEYS
                 .iter()
                 .filter(|&&(_, l, r)| down(l) || down(r))
                 .fold(0, |bits, (m, _, _)| bits | m);
-            if self.binding.modifiers == modifiers {
-                self.speaking = true;
-                let _ = self.tx.unbounded_send(HotkeyEvent::PushToTalk(true));
-            }
+            self.press(modifiers);
         }
+    }
+
+    fn press(&mut self, modifiers: u32) {
+        self.held = true;
+        if modifiers & self.binding.modifiers == self.binding.modifiers {
+            self.speaking = true;
+            let _ = self.tx.unbounded_send(HotkeyEvent::PushToTalk(true));
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn ptt_allows_unrelated_modifiers_but_requires_the_configured_chord() {
+    for (binding, modifiers, active) in [
+        ("F13", MOD_SHIFT, true),
+        ("Mouse4", MOD_CONTROL | MOD_SHIFT, true),
+        ("Alt+Mouse5", MOD_ALT | MOD_SHIFT, true),
+        ("Alt+Mouse5", MOD_SHIFT, false),
+    ] {
+        let (tx, mut events) = mpsc::unbounded();
+        let mut press = Press {
+            binding: Accelerator::parse(binding).unwrap(),
+            held: false,
+            speaking: false,
+            tx,
+        };
+        press.press(modifiers);
+        assert_eq!(press.speaking, active);
+        press.input(press.binding.key, false);
+        assert!(!press.held && !press.speaking);
+        if active {
+            assert_eq!(events.try_recv().unwrap(), HotkeyEvent::PushToTalk(true));
+            assert_eq!(events.try_recv().unwrap(), HotkeyEvent::PushToTalk(false));
+        }
+        assert!(events.try_recv().is_err());
     }
 }
 
@@ -151,6 +155,7 @@ impl Drop for Hook {
 }
 
 struct Shortcut {
+    event: HotkeyEvent,
     key: Accelerator,
     id: i32,
 }
@@ -165,69 +170,106 @@ impl Drop for Shortcut {
 struct Registered {
     shortcuts: Vec<Shortcut>,
     hooks: Vec<Hook>,
-    bindings: Bindings,
+    ptt: Option<Accelerator>,
 }
 
 impl Registered {
-    fn update(&mut self, bindings: Bindings, tx: &UnboundedSender<HotkeyEvent>) -> Result<()> {
-        // Stage additions first. RAII unwinds only the additions on conflict,
-        // preserving all previous bindings, including an active PTT press.
-        let mut additions: Vec<Shortcut> = Vec::new();
-        for &(key, _) in &bindings.toggles {
-            if self.shortcuts.iter().any(|s| s.key == key) {
-                continue;
-            }
-            let id = (1..=4)
-                .find(|id| !self.shortcuts.iter().chain(&additions).any(|s| s.id == *id))
-                .context("快捷键注册数量已达上限")?;
-            if unsafe { RegisterHotKey(null_mut(), id, key.modifiers | MOD_NOREPEAT, u32::from(key.key)) } == 0 {
-                bail!("无法注册快捷键，可能已被占用：{}", io::Error::last_os_error());
-            }
-            additions.push(Shortcut { key, id });
+    fn set_ptt(&mut self, binding: Option<Accelerator>, tx: &UnboundedSender<HotkeyEvent>) -> Result<()> {
+        if self.ptt == binding {
+            return Ok(());
         }
-        if bindings.ptt != self.bindings.ptt {
+        PRESS.with_borrow_mut(|state| {
+            if let Some(mut old) = state.take() {
+                old.release();
+            }
+        });
+        self.ptt = None;
+        self.hooks.clear();
+        if let Some(key) = binding {
             let mut hooks = Vec::new();
-            if let Some(key) = bindings.ptt {
-                if !key.mouse() || key.modifiers != 0 {
-                    hooks.push(Hook::new(WH_KEYBOARD_LL, Some(keyboard))?);
-                }
-                if key.mouse() {
-                    hooks.push(Hook::new(WH_MOUSE_LL, Some(mouse))?);
-                }
+            if !key.mouse() || key.modifiers != 0 {
+                hooks.push(Hook::new(WH_KEYBOARD_LL, Some(keyboard))?);
             }
-            PRESS.with_borrow_mut(|state| {
-                if let Some(old) = state {
-                    old.release();
-                }
-                *state = bindings.ptt.map(|binding| Press {
-                    binding,
-                    tx: tx.clone(),
-                    held: false,
-                    speaking: false,
-                });
-            });
+            if key.mouse() {
+                hooks.push(Hook::new(WH_MOUSE_LL, Some(mouse))?);
+            }
+            PRESS.set(Some(Press {
+                binding: key,
+                tx: tx.clone(),
+                held: false,
+                speaking: false,
+            }));
             self.hooks = hooks;
+            self.ptt = Some(key);
         }
-        self.shortcuts
-            .retain(|s| bindings.toggles.iter().any(|(k, _)| *k == s.key));
-        self.shortcuts.extend(additions);
-        self.bindings = bindings;
         Ok(())
     }
 
+    fn update(&mut self, settings: &HotkeySettings, tx: &UnboundedSender<HotkeyEvent>) -> Vec<String> {
+        let mut errors = Vec::new();
+        let ptt = settings.push_to_talk.as_deref();
+        let key = ptt.and_then(|raw| match Accelerator::parse(raw) {
+            Ok(key) => Some(key),
+            Err(err) => {
+                errors.push(format!("按键说话（{raw}）：{err}"));
+                None
+            }
+        });
+        if let Err(err) = self.set_ptt(key, tx) {
+            errors.push(format!("按键说话（{}）：{err}", ptt.unwrap_or_default()));
+        }
+
+        let mut wanted = Vec::new();
+        for (id, event, label, raw) in [
+            (1, HotkeyEvent::ToggleMute, "静音", settings.toggle_mute.as_deref()),
+            (2, HotkeyEvent::ToggleDeafen, "闭麦", settings.toggle_deafen.as_deref()),
+        ] {
+            let Some(raw) = raw else { continue };
+            let key = Accelerator::parse(raw).and_then(|key| {
+                ensure!(!key.mouse(), "鼠标侧键仅支持按键说话");
+                ensure!(
+                    self.ptt != Some(key) && !wanted.iter().any(|&(_, other, _, _, _)| other == key),
+                    "多个操作使用了相同的快捷键"
+                );
+                Ok(key)
+            });
+            match key {
+                Ok(key) => wanted.push((id, key, event, label, raw)),
+                Err(err) => errors.push(format!("{label}（{raw}）：{err}")),
+            }
+        }
+
+        // Release changed shortcuts before registering either replacement, including swaps.
+        self.shortcuts
+            .retain(|s| wanted.iter().any(|&(id, key, _, _, _)| s.id == id && s.key == key));
+        for (id, key, event, label, raw) in wanted {
+            if self.shortcuts.iter().any(|s| s.id == id) {
+                continue;
+            }
+            if unsafe { RegisterHotKey(null_mut(), id, key.modifiers | MOD_NOREPEAT, u32::from(key.key)) } == 0 {
+                errors.push(format!(
+                    "{label}（{raw}）：无法注册快捷键，可能已被占用（{}）",
+                    io::Error::last_os_error()
+                ));
+            } else {
+                self.shortcuts.push(Shortcut { id, key, event });
+            }
+        }
+        errors
+    }
+
     fn toggle(&self, id: i32, tx: &UnboundedSender<HotkeyEvent>) {
-        if let Some(shortcut) = self.shortcuts.iter().find(|s| s.id == id)
-            && let Some((_, event)) = self.bindings.toggles.iter().find(|(key, _)| *key == shortcut.key)
-        {
-            let _ = tx.unbounded_send(*event);
+        if let Some(shortcut) = self.shortcuts.iter().find(|s| s.id == id) {
+            let _ = tx.unbounded_send(shortcut.event);
         }
     }
 }
 
 const REBIND: u32 = WM_APP + 1;
-type Update = (Bindings, sync::Sender<Result<()>>);
+type Update = (HotkeySettings, sync::Sender<Vec<String>>);
 
 pub struct Hotkeys {
+    startup_errors: Vec<String>,
     worker: Option<JoinHandle<()>>,
     thread_id: u32,
     updates: sync::Sender<Update>,
@@ -235,7 +277,7 @@ pub struct Hotkeys {
 
 impl Hotkeys {
     pub fn new(settings: &HotkeySettings) -> Result<(Self, UnboundedReceiver<HotkeyEvent>)> {
-        let bindings = Bindings::parse(settings)?;
+        let bindings = settings.clone();
         let (tx, events) = mpsc::unbounded();
         let (updates, commands) = sync::channel::<Update>();
         let (ready, started) = sync::channel();
@@ -246,9 +288,8 @@ impl Hotkeys {
                 // Create a thread message queue before publishing its ID.
                 unsafe { PeekMessageW(&mut msg, null_mut(), 0, 0, PM_NOREMOVE) };
                 let mut registered = Registered::default();
-                let result = registered.update(bindings, &tx);
-                let ok = result.is_ok();
-                if ready.send(result.map(|()| unsafe { GetCurrentThreadId() })).is_err() || !ok {
+                let errors = registered.update(&bindings, &tx);
+                if ready.send((unsafe { GetCurrentThreadId() }, errors)).is_err() {
                     return;
                 }
                 loop {
@@ -259,7 +300,7 @@ impl Hotkeys {
                     match msg.message {
                         REBIND => {
                             if let Ok((bindings, reply)) = commands.recv() {
-                                let _ = reply.send(registered.update(bindings, &tx));
+                                let _ = reply.send(registered.update(&bindings, &tx));
                             }
                         }
                         WM_HOTKEY => registered.toggle(msg.wParam as i32, &tx),
@@ -276,9 +317,10 @@ impl Hotkeys {
                 });
             })
             .context("无法启动快捷键线程")?;
-        let thread_id = started.recv().context("快捷键线程已退出")??;
+        let (thread_id, startup_errors) = started.recv().context("快捷键线程已退出")?;
         Ok((
             Self {
+                startup_errors,
                 worker: Some(worker),
                 thread_id,
                 updates,
@@ -287,8 +329,11 @@ impl Hotkeys {
         ))
     }
 
+    pub fn take_errors(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.startup_errors)
+    }
+
     pub fn update(&mut self, settings: &HotkeySettings) -> Result<()> {
-        let bindings = Bindings::parse(settings)?;
         let (reply, result) = sync::channel();
         ensure!(
             unsafe { PostThreadMessageW(self.thread_id, REBIND, 0, 0) } != 0,
@@ -296,9 +341,11 @@ impl Hotkeys {
             io::Error::last_os_error()
         );
         self.updates
-            .send((bindings, reply))
+            .send((settings.clone(), reply))
             .map_err(|_| anyhow::anyhow!("快捷键线程已退出"))?;
-        result.recv().context("快捷键线程已退出")?
+        let errors = result.recv().context("快捷键线程已退出")?;
+        ensure!(errors.is_empty(), "{}", errors.join("；"));
+        Ok(())
     }
 }
 
@@ -309,5 +356,53 @@ impl Drop for Hotkeys {
         {
             let _ = worker.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn conflicts_and_parse_errors_leave_other_bindings_active() {
+        let (mut owner, _) = Hotkeys::new(&HotkeySettings::default()).unwrap();
+        // Pick two unused shortcuts without assuming the user's desktop bindings.
+        let mut available = (13..=24).map(|n| format!("Ctrl+Shift+Alt+F{n}")).filter(|key| {
+            owner
+                .update(&HotkeySettings {
+                    toggle_mute: Some(key.clone()),
+                    ..Default::default()
+                })
+                .is_ok()
+        });
+        let free = available.next().unwrap();
+        let occupied = available.next().unwrap();
+
+        let mixed = HotkeySettings {
+            toggle_mute: Some(occupied.clone()),
+            toggle_deafen: Some(free.clone()),
+            push_to_talk: Some("invalid".into()),
+        };
+        let (mut worker, _) = Hotkeys::new(&mixed).unwrap();
+        let startup = worker.take_errors();
+        assert_eq!(startup.len(), 2);
+        assert!(startup.iter().any(|s| s.contains("静音") && s.contains(&occupied)));
+        assert!(startup.iter().any(|s| s.contains("按键说话") && s.contains("invalid")));
+        assert!(worker.take_errors().is_empty());
+
+        let probe = HotkeySettings {
+            toggle_mute: Some(occupied.clone()),
+            toggle_deafen: Some(free.clone()),
+            ..Default::default()
+        };
+        assert!(owner.update(&probe).unwrap_err().to_string().contains(&free));
+
+        let previous = HotkeySettings::default();
+        worker.update(&previous).unwrap();
+        let error = worker.update(&mixed).unwrap_err().to_string();
+        assert!(error.contains(&occupied) && error.contains("invalid"));
+        assert!(owner.update(&probe).unwrap_err().to_string().contains(&free));
+        worker.update(&previous).unwrap();
+        owner.update(&probe).unwrap();
     }
 }

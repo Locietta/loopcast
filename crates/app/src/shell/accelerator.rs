@@ -14,6 +14,17 @@ const MODIFIERS: [(u32, &str); 4] = [
     (MOD_WIN, "Win"),
 ];
 const NAMED: &[(u16, &str)] = &[
+    (VK_OEM_1, ";"),
+    (VK_OEM_PLUS, "="),
+    (VK_OEM_COMMA, ","),
+    (VK_OEM_MINUS, "-"),
+    (VK_OEM_PERIOD, "."),
+    (VK_OEM_2, "/"),
+    (VK_OEM_3, "`"),
+    (VK_OEM_4, "["),
+    (VK_OEM_5, "\\"),
+    (VK_OEM_6, "]"),
+    (VK_OEM_7, "'"),
     (VK_SPACE, "Space"),
     (VK_TAB, "Tab"),
     (VK_RETURN, "Enter"),
@@ -114,6 +125,29 @@ mod tests {
         ] {
             assert_eq!(normalize_accelerator(input).unwrap(), canonical);
             assert_eq!(normalize_accelerator(canonical).unwrap(), canonical);
+        }
+    }
+
+    #[test]
+    fn oem_punctuation_round_trips_with_modifiers() {
+        for (symbol, key) in [
+            ("`", VK_OEM_3),
+            (";", VK_OEM_1),
+            (",", VK_OEM_COMMA),
+            (".", VK_OEM_PERIOD),
+            ("/", VK_OEM_2),
+            ("[", VK_OEM_4),
+            ("]", VK_OEM_6),
+            ("\\", VK_OEM_5),
+            ("'", VK_OEM_7),
+            ("-", VK_OEM_MINUS),
+            ("=", VK_OEM_PLUS),
+        ] {
+            assert_eq!(Accelerator::parse(symbol).unwrap().key, key);
+            assert_eq!(
+                normalize_accelerator(&format!("alt + {symbol}")).unwrap(),
+                format!("Alt+{symbol}")
+            );
         }
     }
 

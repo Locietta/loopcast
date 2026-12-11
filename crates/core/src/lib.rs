@@ -7,6 +7,7 @@ pub use livekit;
 
 pub mod audio;
 pub mod capture;
+mod com;
 pub mod convert;
 pub mod encoder;
 pub mod gpu;

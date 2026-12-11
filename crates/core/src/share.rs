@@ -15,11 +15,11 @@ use livekit::webrtc::video_frame::{EncodedFrameType, EncodedVideoCodec, EncodedV
 use livekit::webrtc::video_source::{RtcVideoSource, VideoResolution, native::NativeVideoSource};
 use tokio::sync::watch;
 use windows::Win32::Foundation::HWND;
-use windows::Win32::System::Com::{CO_MTA_USAGE_COOKIE, CoDecrementMTAUsage, CoIncrementMTAUsage};
 use windows::Win32::UI::WindowsAndMessaging::IsIconic;
 
 use crate::audio::{AudioCapture, AudioTarget, CHANNELS, CHUNK_SAMPLES, SAMPLE_RATE};
 use crate::capture::{Capture, SourceClosed};
+use crate::com::MtaUsage;
 use crate::convert::{BgraReadback, fit_bgra};
 use crate::encoder::EncodedFrame;
 use crate::gpu::Gpu;
@@ -299,17 +299,6 @@ async fn unpublish(participant: &LocalParticipant, tracks: &[LocalTrack]) -> Res
     first_error.map_or(Ok(()), |e| Err(e).context("unpublishing screen share"))
 }
 
-struct MtaUsage(CO_MTA_USAGE_COOKIE);
-
-// SAFETY: COM explicitly allows increment and decrement on different threads.
-unsafe impl Send for MtaUsage {}
-unsafe impl Sync for MtaUsage {}
-impl Drop for MtaUsage {
-    fn drop(&mut self) {
-        let _ = unsafe { CoDecrementMTAUsage(self.0) };
-    }
-}
-
 /// Owns a reusable D3D11 device. Run captures on a blocking worker.
 pub struct Thumbnailer {
     gpu: Gpu,
@@ -319,7 +308,7 @@ pub struct Thumbnailer {
 impl Thumbnailer {
     pub fn new() -> Result<Self> {
         // Keep WinRT and its compositor connection warm between targets.
-        let mta = MtaUsage(unsafe { CoIncrementMTAUsage() }?);
+        let mta = MtaUsage::acquire()?;
         Ok(Self {
             gpu: Gpu::new(None)?,
             _mta: mta,

@@ -5,23 +5,9 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow, ensure};
 use wasapi::{AudioClient, DeviceEnumerator, Direction, Handle, Role, SampleType, StreamMode, WaveFormat};
 
+use crate::com::Apartment;
+
 use super::{AudioDevice, Shared, VoiceConfig};
-
-struct Apartment;
-
-impl Apartment {
-    fn enter() -> Result<Self> {
-        wasapi::initialize_mta().ok()?;
-        Ok(Self)
-    }
-}
-
-impl Drop for Apartment {
-    fn drop(&mut self) {
-        // SAFETY: one successful initialization on this thread. WASAPI objects are scoped inside it.
-        unsafe { wasapi::deinitialize() }
-    }
-}
 
 pub(super) fn enumerate(direction: Direction) -> Result<Vec<AudioDevice>> {
     // UI callers may already be in an STA.
@@ -71,6 +57,28 @@ pub(super) struct Endpoint {
     checked: Instant,
 }
 
+fn stream_format(direction: Direction, mix: &WaveFormat) -> Result<WaveFormat> {
+    let channels = match direction {
+        Direction::Capture => u32::from(mix.get_nchannels()),
+        Direction::Render => u32::from(mix.get_nchannels()).min(2),
+    };
+    ensure!(channels > 0, "音频设备没有可用声道");
+    let rate = if direction == Direction::Render && mix.get_samplespersec() == 44_100 {
+        44_100
+    } else {
+        super::dsp::RATE
+    };
+    let mask = (direction == Direction::Capture && channels > 2).then(|| mix.get_dwchannelmask());
+    Ok(WaveFormat::new(
+        16,
+        16,
+        SampleType::Int,
+        rate as usize,
+        channels as usize,
+        mask,
+    ))
+}
+
 impl Endpoint {
     fn open(direction: Direction, config: &VoiceConfig) -> Result<Self> {
         let enumerator = DeviceEnumerator::new()?;
@@ -83,17 +91,9 @@ impl Endpoint {
         let id = device.get_id()?;
         let mut client = device.get_iaudioclient()?;
         let mix = client.get_mixformat()?;
-        let channels = match direction {
-            Direction::Capture => u32::from(mix.get_nchannels()),
-            Direction::Render => u32::from(mix.get_nchannels()).min(2),
-        };
-        ensure!(channels > 0, "音频设备没有可用声道");
-        let rate = if direction == Direction::Render && mix.get_samplespersec() == 44_100 {
-            44_100
-        } else {
-            super::dsp::RATE
-        };
-        let format = WaveFormat::new(16, 16, SampleType::Int, rate as usize, channels as usize, None);
+        let format = stream_format(direction, &mix)?;
+        let channels = u32::from(format.get_nchannels());
+        let rate = format.get_samplespersec();
         client.initialize_client(
             &format,
             direction,
@@ -190,6 +190,24 @@ pub(super) fn supervise(state: &Shared, direction: Direction, mut stream: impl F
             }
         } else {
             attempts = 0;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn microphone_format_preserves_noncontiguous_and_unspecified_channel_positions() {
+        for mask in [0x60f, 0] {
+            let mix = WaveFormat::new(32, 32, SampleType::Float, 48_000, 6, Some(mask));
+            let capture = stream_format(Direction::Capture, &mix).unwrap();
+            assert_eq!(capture.get_nchannels(), 6);
+            assert_eq!(capture.get_dwchannelmask(), mask);
+            let render = stream_format(Direction::Render, &mix).unwrap();
+            assert_eq!(render.get_nchannels(), 2);
+            assert_eq!(render.get_dwchannelmask(), 3);
         }
     }
 }
