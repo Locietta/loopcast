@@ -11,6 +11,7 @@ use livekit::options::{
 use livekit::prelude::*;
 use livekit::webrtc::audio_frame::AudioFrame;
 use livekit::webrtc::audio_source::{AudioSourceOptions, native::NativeAudioSource};
+use livekit::webrtc::stats::{QualityLimitationReason, RtcStats};
 use livekit::webrtc::video_frame::{EncodedFrameType, EncodedVideoCodec, EncodedVideoFrame};
 use livekit::webrtc::video_source::{RtcVideoSource, VideoResolution, native::NativeVideoSource};
 use tokio::sync::watch;
@@ -40,9 +41,24 @@ pub struct ShareOptions {
 pub struct ShareStats {
     pub fps: f64,
     pub video_kbps: f64,
+    /// Latest feedback target, including zero when the sender is paused.
     pub target_kbps: u32,
+    pub encoder_kbps: u32,
     pub keyframes: u64,
+    pub last_keyframe_bytes: u64,
     pub audio: bool,
+}
+
+/// Cumulative counters for the single outbound screen-video SSRC.
+#[derive(Debug, Clone)]
+pub struct OutboundVideoStats {
+    pub ssrc: u32,
+    pub codec: Option<String>,
+    pub frames_sent: u32,
+    pub keyframes_encoded: u32,
+    pub bytes_sent: u64,
+    pub target_bps: f64,
+    pub quality_limitation: QualityLimitationReason,
 }
 
 /// Why a running share stopped by itself.
@@ -81,7 +97,6 @@ impl VideoSink for LiveKitSink {
     fn target_bitrate(&mut self) -> Option<u32> {
         self.source
             .take_rate_control_request()
-            .filter(|r| r.target_bitrate_bps > 0)
             .map(|r| r.target_bitrate_bps.min(u32::MAX as u64) as u32)
     }
 }
@@ -252,12 +267,53 @@ impl ScreenShare {
         let result = ShareStats {
             fps: (frames - previous.1) as f64 / dt,
             video_kbps: (bytes - previous.2) as f64 * 0.008 / dt,
-            target_kbps: (stats.bitrate_bps.load(Relaxed) / 1000) as u32,
+            target_kbps: (stats.target_bps.load(Relaxed) / 1000) as u32,
+            encoder_kbps: (stats.bitrate_bps.load(Relaxed) / 1000) as u32,
             keyframes: stats.keyframes.load(Relaxed),
+            last_keyframe_bytes: stats.last_keyframe_bytes.load(Relaxed),
             audio: self.workers.audio.is_some(),
         };
         *previous = (now, frames, bytes);
         result
+    }
+
+    /// A sender may have no outbound report yet while its publication is negotiating.
+    pub async fn outbound_video_stats(&self) -> Result<Option<OutboundVideoStats>> {
+        let track = self
+            .tracks
+            .iter()
+            .find(|t| matches!(t, LocalTrack::Video(_)))
+            .context("missing screen video track")?;
+        let report = track.get_stats().await?;
+        for entry in &report {
+            let RtcStats::OutboundRtp(rtp) = entry else { continue };
+            if rtp.stream.kind != "video" {
+                continue;
+            }
+            let codec = report.iter().find_map(|entry| match entry {
+                RtcStats::Codec(c) if c.rtc.id == rtp.stream.codec_id => Some(c.codec.mime_type.clone()),
+                _ => None,
+            });
+            // Retransmission/FEC SSRCs can carry bytes without encoding frames.
+            if codec.as_ref().is_some_and(|mime| {
+                matches!(
+                    mime.to_ascii_lowercase().as_str(),
+                    "video/rtx" | "video/red" | "video/ulpfec" | "video/flexfec-03"
+                )
+            }) {
+                continue;
+            }
+            return Ok(Some(OutboundVideoStats {
+                ssrc: rtp.stream.ssrc,
+                codec,
+                frames_sent: rtp.outbound.frames_sent,
+                keyframes_encoded: rtp.outbound.key_frames_encoded,
+                bytes_sent: rtp.sent.bytes_sent,
+                target_bps: rtp.outbound.target_bitrate,
+                quality_limitation: rtp.outbound.quality_limitation_reason,
+            }));
+        }
+        Ok(None)
     }
 
     pub fn preview(&self) -> FrameMailbox {

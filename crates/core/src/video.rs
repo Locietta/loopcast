@@ -105,7 +105,9 @@ pub struct VideoStats {
     /// Encoder inputs reusing the previous texture (jitter or idle keepalive).
     pub repeated: AtomicU64,
     pub keyframes: AtomicU64,
+    pub last_keyframe_bytes: AtomicU64,
     pub bitrate_bps: AtomicU64,
+    pub target_bps: AtomicU64,
 }
 
 pub struct VideoPipeline {
@@ -199,6 +201,54 @@ impl Drop for VideoPipeline {
     }
 }
 
+// The MFT and WebRTC both queue frames. Coalesce requests while a forced
+// frame is outstanding, and keep one pending request across the cooldown.
+#[derive(Default)]
+struct KeyframeGate {
+    pending: bool,
+    last_forced: Option<Instant>,
+    in_flight: Option<i64>,
+}
+
+impl KeyframeGate {
+    fn request(&mut self, now: Instant) {
+        // A transform may drop an input or ignore ForceKeyFrame. Allow a new
+        // request to retry after the output has been missing for two seconds.
+        if self.in_flight.is_none() || self.last_forced.is_some_and(|t| now - t >= Duration::from_secs(2)) {
+            self.pending = true;
+        }
+    }
+
+    fn due(&self, now: Instant, cooldown: Duration) -> bool {
+        self.pending && self.last_forced.is_none_or(|t| now - t >= cooldown)
+    }
+
+    fn submitted(&mut self, now: Instant, pts: i64) {
+        self.pending = false;
+        self.last_forced = Some(now);
+        self.in_flight = Some(pts);
+    }
+
+    fn acknowledge(&mut self, pts: i64) {
+        if self.in_flight.is_some_and(|forced| pts >= forced) {
+            self.in_flight = None;
+        }
+    }
+}
+
+fn submission_interval(fps: u32, target: u32, minimum: u32) -> Duration {
+    // SetRates is forwarded only inside passthrough Encode. A single probe
+    // per second lets the encoder discover a new allocation after a pause.
+    let fps = if target == 0 {
+        1
+    } else if target < minimum {
+        ((fps as u64 * target as u64) / minimum as u64).max(1) as u32
+    } else {
+        fps
+    };
+    Duration::from_secs_f64(1.0 / f64::from(fps))
+}
+
 fn run<S: VideoSink>(
     opts: VideoOptions,
     make_sink: impl FnOnce(&VideoInfo) -> S,
@@ -253,7 +303,9 @@ fn run<S: VideoSink>(
     let _ = ready.send(Ok(info));
     stats.bitrate_bps.store(encoder.bitrate() as u64, Ordering::Relaxed);
 
-    let interval = Duration::from_secs_f64(1.0 / opts.fps as f64);
+    let mut target_bps = opts.max_bitrate_bps;
+    stats.target_bps.store(u64::from(target_bps), Ordering::Relaxed);
+    let mut interval = submission_interval(opts.fps, target_bps, opts.min_bitrate_bps);
     let started = Instant::now();
     let unix_start_us = SystemTime::now().duration_since(UNIX_EPOCH)?.as_micros() as i64;
     let mut converter: Option<Converter> = None;
@@ -264,7 +316,10 @@ fn run<S: VideoSink>(
     let mut check_target = started;
     let mut next_preview = started;
     let mut readback: Option<BgraReadback> = None;
-    let mut want_key = true;
+    let mut keyframes = KeyframeGate {
+        pending: true,
+        ..Default::default()
+    };
     let mut out: Vec<EncodedFrame> = Vec::new();
 
     while !stop.load(Ordering::Relaxed) {
@@ -285,17 +340,35 @@ fn run<S: VideoSink>(
             stats.frames.fetch_add(1, Ordering::Relaxed);
             stats.bytes.fetch_add(f.data.len() as u64, Ordering::Relaxed);
             if f.keyframe {
+                stats.last_keyframe_bytes.store(f.data.len() as u64, Ordering::Relaxed);
+                keyframes.acknowledge(f.time_100ns);
                 stats.keyframes.fetch_add(1, Ordering::Relaxed);
             }
             sink.frame(&f, unix_start_us + f.time_100ns / 10, width, height);
         }
-        if sink.keyframe_requested() {
-            want_key = true;
-        }
+        let now = Instant::now();
         if let Some(target) = sink.target_bitrate() {
-            encoder.set_bitrate(target.clamp(opts.min_bitrate_bps, opts.max_bitrate_bps));
+            let resumed = target_bps == 0 && target > 0;
+            target_bps = target.min(opts.max_bitrate_bps);
+            stats.target_bps.store(u64::from(target_bps), Ordering::Relaxed);
+            interval = submission_interval(opts.fps, target_bps, opts.min_bitrate_bps);
+            next_due = next_due.min(now + interval);
+            encoder.set_bitrate(target_bps.max(opts.min_bitrate_bps).max(1));
             stats.bitrate_bps.store(encoder.bitrate() as u64, Ordering::Relaxed);
+            if resumed {
+                keyframes.request(now);
+                next_due = now;
+            }
         }
+        if sink.keyframe_requested() && target_bps > 0 {
+            keyframes.request(now);
+        }
+        let cooldown = if target_bps < opts.min_bitrate_bps {
+            Duration::from_secs(2)
+        } else {
+            Duration::from_millis(750)
+        };
+        let want_key = target_bps > 0 && keyframes.due(now, cooldown);
         if let (Some(mailbox), Some(reader)) = (&preview, &mut readback)
             && let Some(frame) = reader.finish(false)?
         {
@@ -369,8 +442,52 @@ fn run<S: VideoSink>(
         // encode latency. This keeps the advertised RTP cadence stable.
         let t = (frame_time - started).as_nanos() as i64 / 100;
         encoder.encode(&texture, t, want_key, &mut out)?;
-        want_key = false;
+        if want_key {
+            keyframes.submitted(now, t);
+        }
         last_encode = Instant::now();
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn asynchronous_idr_requests_are_coalesced() {
+        let start = Instant::now();
+        let cooldown = Duration::from_millis(750);
+        let mut gate = KeyframeGate::default();
+        gate.request(start);
+        assert!(gate.due(start, cooldown));
+        gate.submitted(start, 30);
+        gate.acknowledge(20); // Older MFT output is still draining.
+        gate.request(start + cooldown);
+        assert!(!gate.due(start + cooldown, cooldown));
+        gate.acknowledge(30);
+        gate.request(start + cooldown);
+        assert!(gate.due(start + cooldown, cooldown));
+        gate.submitted(start + cooldown, 40);
+        gate.acknowledge(40);
+        let early = start + cooldown + Duration::from_millis(10);
+        gate.request(early);
+        assert!(!gate.due(early, cooldown));
+        assert!(gate.due(start + cooldown * 2, cooldown));
+        gate.submitted(start + cooldown * 2, 50);
+        let retry = start + cooldown * 2 + Duration::from_secs(2);
+        gate.request(retry); // Ignored or dropped input.
+        assert!(gate.due(retry, cooldown));
+    }
+
+    #[test]
+    fn low_allocations_reduce_cadence_and_zero_leaves_a_resume_probe() {
+        assert_eq!(submission_interval(60, 0, 300_000), Duration::from_secs(1));
+        assert_eq!(submission_interval(60, 100_000, 300_000), Duration::from_millis(50));
+        assert_eq!(
+            submission_interval(60, 6_000_000, 300_000),
+            Duration::from_secs_f64(1.0 / 60.0)
+        );
+        assert_eq!(submission_interval(30, 1, 0), Duration::from_secs_f64(1.0 / 30.0));
+    }
 }

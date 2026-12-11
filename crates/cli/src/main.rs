@@ -353,8 +353,18 @@ async fn publish(
             _ = tick.tick() => {
                 let st = share.stats();
                 let (generation, width, height) = preview.latest().map_or((0, 0, 0), |(n, f)| (n, f.width, f.height));
-                eprintln!("{:5.1} fps {:6.0} kbit/s (target {} kbit/s) keyframes {} preview {}x{} #{}",
-                    st.fps, st.video_kbps, st.target_kbps, st.keyframes, width, height, generation);
+                eprintln!("MFT {:5.1} fps {:6.0} kbit/s (encoder {}, target {} kbit/s) keyframes {} lastIDR={} B preview {}x{} #{}",
+                    st.fps, st.video_kbps, st.encoder_kbps, st.target_kbps, st.keyframes, st.last_keyframe_bytes, width, height, generation);
+                match tokio::time::timeout(Duration::from_millis(500), share.outbound_video_stats()).await {
+                    Ok(Ok(Some(rtp))) => eprintln!(
+                        "RTP ssrc={} codec={} framesSent={} keyFramesEncoded={} bytesSent={} target={:.0} kbit/s qualityLimitationReason={:?}",
+                        rtp.ssrc, rtp.codec.as_deref().unwrap_or("unknown"), rtp.frames_sent,
+                        rtp.keyframes_encoded, rtp.bytes_sent, rtp.target_bps / 1000.0, rtp.quality_limitation,
+                    ),
+                    Ok(Ok(None)) => eprintln!("RTP awaiting outbound video report"),
+                    Ok(Err(e)) => eprintln!("RTP stats unavailable: {e}"),
+                    Err(_) => eprintln!("RTP stats timed out"),
+                }
             }
         }
     };

@@ -117,6 +117,7 @@ pub struct H264Encoder {
     output_size: u32,
     fixer: AnnexBFixer,
     bitrate: u32,
+    dynamic_buffer_size: bool,
 }
 
 // SAFETY: the encoder is created and used on a single dedicated thread; it is
@@ -159,6 +160,7 @@ impl H264Encoder {
                 .context("encoder rejected our D3D11 device (different GPU?)")?;
 
             let codec: Option<ICodecAPI> = transform.cast().ok();
+            let mut dynamic_buffer_size = false;
             if let Some(c) = &codec {
                 // Rate control mode must be set before the output type.
                 if let Err(e) = set_u32(
@@ -169,6 +171,20 @@ impl H264Encoder {
                     debug!("CBR not accepted: {e}");
                 }
                 let _ = set_u32(c, &CODECAPI_AVEncCommonMeanBitRate, config.bitrate_bps);
+                // For H.264 the HRD buffer is expressed in bytes. Budget
+                // 100 ms at the target rate; support varies by MFT and mode.
+                let buffer_bytes = (config.bitrate_bps / 80).max(1);
+                match set_u32(c, &CODECAPI_AVEncCommonBufferSize, buffer_bytes) {
+                    Ok(()) => {
+                        info!("encoder accepted HRD buffer {buffer_bytes} bytes");
+                        dynamic_buffer_size = true;
+                    }
+                    Err(e) => info!("encoder rejected HRD buffer: {e}"),
+                }
+                match set_u32(c, &CODECAPI_AVEncCommonMaxBitRate, config.bitrate_bps) {
+                    Ok(()) => info!("encoder accepted peak bitrate {} bps", config.bitrate_bps),
+                    Err(e) => info!("encoder rejected peak bitrate: {e}"),
+                }
                 let _ = set_bool(c, &CODECAPI_AVLowLatencyMode, true);
                 let _ = set_u32(c, &CODECAPI_AVEncMPVDefaultBPictureCount, 0);
                 // Long GOP: receivers ask for keyframes (PLI) when they need one.
@@ -183,6 +199,10 @@ impl H264Encoder {
             out.SetUINT64(&MF_MT_FRAME_RATE, pack(config.fps, 1))?;
             out.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack(1, 1))?;
             out.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
+            // The passthrough offer advertises 42e01f. The desktop decoder accepts
+            // High. On the RTX 4070 Laptop MFT, High gained 0.9 / 1.1 dB PSNR
+            // over Constrained Baseline on 720p60 testsrc2 at 1.1 / 6 Mbps
+            // (2026-12-12). Strict Baseline-only receivers need a compatible stream.
             out.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High.0 as u32)?;
             transform.SetOutputType(0, &out, 0).context("SetOutputType(H.264)")?;
 
@@ -235,6 +255,7 @@ impl H264Encoder {
                 output_size: stream_info.cbSize.max(config.width * config.height),
                 fixer,
                 bitrate: config.bitrate_bps,
+                dynamic_buffer_size,
             })
         }
     }
@@ -298,7 +319,9 @@ impl H264Encoder {
 
     /// Target bitrate from congestion control; applied without restarting.
     pub fn set_bitrate(&mut self, bps: u32) {
-        if bps == self.bitrate {
+        // Small fluctuations in the bandwidth estimate do not warrant a
+        // driver reconfiguration. Compare against the last accepted rate.
+        if bps == self.bitrate || bps.abs_diff(self.bitrate) < self.bitrate / 10 {
             return;
         }
         if let Some(c) = &self.codec {
@@ -306,6 +329,12 @@ impl H264Encoder {
                 Ok(()) => {
                     debug!("bitrate {} -> {} kbps", self.bitrate / 1000, bps / 1000);
                     self.bitrate = bps;
+                    if self.dynamic_buffer_size
+                        && let Err(e) = set_u32(c, &CODECAPI_AVEncCommonBufferSize, (bps / 80).max(1))
+                    {
+                        info!("encoder rejected runtime HRD buffer update: {e}");
+                        self.dynamic_buffer_size = false;
+                    }
                 }
                 Err(e) => warn!("bitrate change rejected: {e}"),
             }
