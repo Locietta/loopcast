@@ -4591,12 +4591,17 @@ name = "loopcast"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "chrono",
  "env_logger",
  "futures",
  "gpui-kit",
+ "image",
  "log",
  "loopcast-core",
+ "raw-window-handle",
+ "smallvec",
  "tokio",
+ "windows 0.62.2",
 ]
 
 [[package]]
