@@ -1,0 +1,20 @@
+[package]
+name = "loopcast"
+description = "Share a screen or window with its audio to a LiveKit room (desktop app)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "loopcast"
+path = "src/main.rs"
+
+[dependencies]
+loopcast-core.workspace = true
+anyhow.workspace = true
+log.workspace = true
+env_logger.workspace = true
+tokio.workspace = true
+futures = "0.3"
+gpui-kit = "0.13.0"

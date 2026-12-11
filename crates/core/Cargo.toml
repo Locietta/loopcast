@@ -1,0 +1,17 @@
+[package]
+name = "loopcast-core"
+description = "Windows screen/window + per-process audio capture, hardware H.264 encoding, and LiveKit publishing"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+log.workspace = true
+serde.workspace = true
+tokio.workspace = true
+reqwest.workspace = true
+livekit.workspace = true
+wasapi.workspace = true
+windows.workspace = true
