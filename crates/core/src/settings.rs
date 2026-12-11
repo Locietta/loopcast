@@ -211,7 +211,10 @@ impl Settings {
         {
             return config;
         }
-        let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
         let backup = path.with_extension(format!("toml.bad-{stamp}"));
         match fs::rename(path, &backup) {
             Ok(()) => log::warn!("配置损坏，原文件已保存至 {}", backup.display()),
@@ -294,6 +297,9 @@ mod tests {
         }
         settings.remember_room("5");
         assert_eq!(settings.last_room, "5");
-        assert_eq!(settings.recent_rooms, ["5", "11", "10", "9", "8", "7", "6", "4", "3", "2"]);
+        assert_eq!(
+            settings.recent_rooms,
+            ["5", "11", "10", "9", "8", "7", "6", "4", "3", "2"]
+        );
     }
 }

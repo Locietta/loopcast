@@ -4,23 +4,26 @@
 //! owns the rest of the app) and WP-shell (implementation). Everything here is
 //! independent of gpui; events are delivered over `futures` channels that the
 //! UI drains with `cx.spawn`.
-#![allow(dead_code)]
+#![allow(dead_code, unused_imports)]
 
-use anyhow::Result;
+#[path = "shell/accelerator.rs"]
+mod accelerator;
+#[path = "shell/hotkeys.rs"]
+mod hotkeys;
+#[path = "shell/instance.rs"]
+mod instance;
+#[path = "shell/logging.rs"]
+mod logging;
+#[path = "shell/tray.rs"]
+mod tray;
+
+pub use accelerator::normalize_accelerator;
+pub use hotkeys::Hotkeys;
+pub use instance::single_instance;
+pub use logging::{init_logging, log_dir};
+pub use tray::Tray;
+
 use futures::channel::mpsc::UnboundedReceiver;
-use loopcast_core::settings::HotkeySettings;
-
-/// Initializes `log` to stderr (debug builds) and a rotating file under
-/// `%LOCALAPPDATA%\loopcast\logs`. Default filter `info,libwebrtc=off,livekit=warn`,
-/// overridable by `RUST_LOG`. Call once, first thing in `main`.
-pub fn init_logging() {
-    todo!("work package: shell")
-}
-
-/// Directory containing the log files (for a "打开日志目录" button).
-pub fn log_dir() -> std::path::PathBuf {
-    todo!("work package: shell")
-}
 
 pub enum Instance {
     /// We are the first instance; `activations` yields once per later launch
@@ -28,11 +31,6 @@ pub enum Instance {
     Primary { activations: UnboundedReceiver<()> },
     /// Another instance is running and has been asked to show itself; exit now.
     Secondary,
-}
-
-/// Single-instance guard (named mutex + a way to signal the primary).
-pub fn single_instance() -> Result<Instance> {
-    todo!("work package: shell")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,23 +51,6 @@ pub struct TrayState {
     pub sharing: bool,
 }
 
-/// Notification-area icon with a context menu; left click = ShowWindow.
-/// Must be created and used on the UI (main) thread.
-pub struct Tray {
-    // Implementation-defined fields.
-}
-
-impl Tray {
-    pub fn new() -> Result<(Self, UnboundedReceiver<TrayEvent>)> {
-        todo!("work package: shell")
-    }
-
-    /// Updates tooltip, icon variant (idle / in room / muted / sharing) and menu checks.
-    pub fn set_state(&mut self, _state: &TrayState) {
-        todo!("work package: shell")
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HotkeyEvent {
     ToggleMute,
@@ -77,25 +58,4 @@ pub enum HotkeyEvent {
     /// Push-to-talk key went down (`true`) or up (`false`); works while
     /// another app (e.g. a fullscreen game) has focus.
     PushToTalk(bool),
-}
-
-/// System-wide hotkeys. Bindings are accelerator strings, see `HotkeySettings`.
-pub struct Hotkeys {
-    // Implementation-defined fields.
-}
-
-impl Hotkeys {
-    pub fn new(_bindings: &HotkeySettings) -> Result<(Self, UnboundedReceiver<HotkeyEvent>)> {
-        todo!("work package: shell")
-    }
-
-    /// Rebinds; returns a user-facing error for unparsable or already-taken keys.
-    pub fn update(&mut self, _bindings: &HotkeySettings) -> Result<()> {
-        todo!("work package: shell")
-    }
-}
-
-/// Parses/normalizes an accelerator string (e.g. "ctrl+shift+m" -> "Ctrl+Shift+M").
-pub fn normalize_accelerator(_s: &str) -> Result<String> {
-    todo!("work package: shell")
 }
