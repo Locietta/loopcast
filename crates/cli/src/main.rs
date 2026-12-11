@@ -1,3 +1,5 @@
+mod voice_test;
+
 use std::fs::File;
 use std::io::Write;
 use std::time::{Duration, Instant};
@@ -41,6 +43,8 @@ struct SourceArgs {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// 麦克风回听或 LiveKit 语音房间测试
+    VoiceTest(voice_test::VoiceTest),
     /// List monitors, windows and hardware encoders
     List,
     /// Encode to a raw .h264 file (no network), to check capture and encoder
@@ -339,6 +343,7 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     let rt = || tokio::runtime::Builder::new_multi_thread().enable_all().build();
     match cli.cmd {
+        Cmd::VoiceTest(args) => rt()?.block_on(args.run()),
         Cmd::Watch { room, meet, seconds } => rt()?.block_on(watch(room, meet, seconds)),
         Cmd::List => list(),
         Cmd::Record { src, seconds, out } => record(&src, seconds, &out),
