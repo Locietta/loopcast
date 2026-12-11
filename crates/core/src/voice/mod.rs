@@ -97,7 +97,8 @@ pub struct VoiceEngine {
 }
 
 impl VoiceEngine {
-    pub fn start(_config: VoiceConfig) -> Result<Self> {
+    /// `rt` is used to drive remote `NativeAudioStream`s.
+    pub fn start(_config: VoiceConfig, _rt: tokio::runtime::Handle) -> Result<Self> {
         todo!("work package: voice")
     }
 
@@ -112,6 +113,8 @@ impl VoiceEngine {
         todo!("work package: voice")
     }
 
+    /// Explicit user mute. The engine only stops transmitting; `RoomClient` must
+    /// also call `LocalTrackPublication::mute()` so other clients show the icon.
     pub fn set_muted(&self, _muted: bool) {
         todo!("work package: voice")
     }
@@ -136,7 +139,7 @@ impl VoiceEngine {
         todo!("work package: voice")
     }
 
-    /// Start playing a subscribed remote audio track. Must be called inside a tokio runtime.
+    /// Start playing a subscribed remote audio track (callable from any thread).
     /// Replaces any existing stream with the same key.
     pub fn add_remote(&self, _key: PlaybackKey, _track: RemoteAudioTrack) {
         todo!("work package: voice")
@@ -153,6 +156,26 @@ impl VoiceEngine {
 
     /// Current output level 0.0..=1.0 of one remote stream (speaking indicator fallback).
     pub fn remote_level(&self, _key: &PlaybackKey) -> f32 {
+        todo!("work package: voice")
+    }
+
+    pub fn clear_remotes(&self) {
+        todo!("work package: voice")
+    }
+
+    /// Linear microphone gain applied before processing, 0.0..=2.0.
+    pub fn set_input_gain(&self, _gain: f32) {
+        todo!("work package: voice")
+    }
+
+    /// Mic self-test: route the processed microphone to the local output
+    /// (not transmitted) so the user can tune gain and threshold.
+    pub fn set_loopback_test(&self, _enabled: bool) {
+        todo!("work package: voice")
+    }
+
+    /// Asynchronous device failure not recovered automatically (taken once).
+    pub fn take_error(&self) -> Option<String> {
         todo!("work package: voice")
     }
 

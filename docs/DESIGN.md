@@ -21,7 +21,6 @@
 | 直播 | 声音：被共享应用 / 整个系统（排除 loopcast 自身，避免把别人的语音回传）/ 无 | 进程环回 |
 | 直播 | 本地预览、实时统计（fps / 码率 / 分辨率） | |
 | 直播 | 被共享窗口关闭时自动停止 | |
-| 直播 | simulcast 低层（如 360p），弱网观众可降级 | 视 PreEncoded 是否支持而定 |
 | 观看 | 别人开播后出现"直播"卡片，**点了才订阅**（同 Discord，省带宽） | `auto_subscribe = false`，语音轨自动订阅 |
 | 观看 | 网格 / 聚焦单路 / 全屏 / 弹出独立窗口 | |
 | 聊天 | 房间文字聊天，与 Meet 网页聊天互通 | 用 Meet 当前版本的话题 |
@@ -30,6 +29,8 @@
 | 发布 | GitHub Actions 构建 Windows 发布包（zip） | |
 
 不做（暂定）：摄像头、录制、端到端加密、macOS/Linux。
+
+不能做：simulcast。PreEncoded 直通编码器只支持单层 L1T1（`passthrough_video_encoder.cpp`），开启 simulcast 会走 `SimulcastEncoderAdapter` 并失败；弱网靠拥塞控制驱动编码器码率。
 
 ## 2. 身份模型
 
@@ -73,7 +74,22 @@ crates/
 
 `RoomClient`（WP-room 设计）至少要覆盖：加入/离开、静音/闭麦/PTT、开始/停止直播（`ShareOptions`）、观看/取消观看某人的直播（返回 `RemoteVideo`）、设置某人音量、发聊天、更新语音配置；事件含连接状态变化、参与者快照、聊天消息、直播开始/结束、错误。
 
-## 5. 工作包
+## 5. 已核实的 SDK 事实（顾问审阅，2026-12-11）
+
+源码位置：`$CARGO_HOME/registry/src/index.crates.io-*/{livekit-0.13.0,libwebrtc-0.5.0,webrtc-sys-0.4.0,gpui-pre-0.3.16,gpui-pre-d3d11-0.3.16}`。
+
+- **远端音频不会自动播放**：Windows 上 `AdmProxy` 默认是 `SyntheticAudioDevice`（空泵）。必须自己用 WASAPI 渲染 `NativeAudioStream`；**不要**调用 `PlatformAudio::new()`，否则会双重播放/抢设备。
+- **APM**：`livekit::webrtc::native::apm::AudioProcessingModule`（AEC3/AGC2/HPF/NS），方法都是 `&mut self`，只接受 10 ms 块。渲染线程把混音后的 10 ms 块经无锁环形缓冲交给采集线程，采集线程先 `process_reverse_stream` 再 `process_stream`，并 `set_stream_delay_ms(采集缓冲+渲染缓冲)`。`NativeAudioSource` 的 `AudioSourceOptions` 全部置 false（APM 在外部做）。
+- **`NativeAudioSource::capture_frame`** 在 `queue_size_ms == 0` 时同步完成，可以在 WASAPI 线程里直接 `block_on`/poll。
+- **静音**：门限/PTT 只送静音帧；用户显式静音/闭麦时 `RoomClient` 还要 `LocalTrackPublication::mute()`，浏览器端才会显示静音图标。
+- **只在观看时订阅 `ScreenshareAudio`**；`Microphone` 自动订阅。
+- **重连**：完全重连后 SDK 会重新发布本地轨道，SID 改变；持有 `LocalTrack` 而不是 SID。Meet 令牌 TTL 5 分钟，SDK 重连失败后要重新取令牌再进房。
+- **画面渲染**：gpui 在 Windows 上没有 `surface()`；按 Zed 的做法每帧一个 `Arc<RenderImage>`，保留当前+上一帧，`window.drop_image` 释放更早的帧。>512 px 的图像走独立纹理，每帧上传一次。Windows 版 webrtc 只有软件解码；网格里多路时用 `set_video_quality`/`update_video_dimensions` 降低订阅分辨率。
+- **像素格式陷阱**：gpui/`B8G8R8A8_UNORM` 要的字节序是 `[B,G,R,A]`，对应 libwebrtc 的 `VideoFormatType::ARGB`（libyuv 命名），**不是** `BGRA`。
+- **聊天**：Meet（`@livekit/components` 2.9）用 Text Stream，话题 `lk.chat`：发 `send_text(text, topic="lk.chat")`，收 `RoomEvent::TextStreamOpened` 中 `topic == "lk.chat"`。不要用 `send_chat_message`，忽略旧的 `lk-chat-topic` 数据包。
+- **attributes**：Meet 签发的令牌没有 `canUpdateOwnMetadata`，`set_attributes` 会被拒。编排者会给服务器上的 Meet 补丁加上该权限；客户端在被拒时只记警告、功能降级，不得报错退出。
+
+## 6. 工作包
 
 | WP | 负责 | 分支 | 拥有的文件 |
 |---|---|---|---|
@@ -84,7 +100,7 @@ crates/
 
 共享文件（`Cargo.toml`、`Cargo.lock`、`lib.rs`、`README.md`）：只做追加式改动（加依赖、加 `pub mod`），冲突由编排者合并时处理。
 
-## 6. 开发约定
+## 7. 开发约定
 
 - 构建：`cargo build --workspace`；必须保留 `.cargo/config.toml` 的 `+crt-static`（libwebrtc 预编译为 /MT）。首次全量构建约 5–6 分钟。
 - 提交前：`cargo fmt --all`、`cargo clippy --workspace`、`cargo build --workspace` 零警告、`cargo test --workspace` 通过。

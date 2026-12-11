@@ -18,15 +18,22 @@ pub struct VideoFrame {
 
 type Waker = Arc<dyn Fn() + Send + Sync>;
 
+/// Handle returned by [`FrameMailbox::add_waker`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct WakerId(u64);
+
 #[derive(Default)]
 struct MailboxInner {
-    latest: Mutex<Option<Arc<VideoFrame>>>,
-    generation: AtomicU64,
-    waker: Mutex<Option<Waker>>,
+    /// Generation and frame live under one lock so readers never see a
+    /// generation that is newer than the frame returned with it.
+    latest: Mutex<(u64, Option<Arc<VideoFrame>>)>,
+    wakers: Mutex<Vec<(WakerId, Waker)>>,
+    next_waker: AtomicU64,
 }
 
-/// Single-slot, overwrite-on-push frame handoff. Cheap to clone; never blocks
-/// the producer for longer than a pointer swap.
+/// Single-slot, overwrite-on-push frame handoff with any number of consumers
+/// (e.g. a grid tile and a pop-out window). Cheap to clone; never blocks the
+/// producer for longer than a pointer swap.
 #[derive(Clone, Default)]
 pub struct FrameMailbox {
     inner: Arc<MailboxInner>,
@@ -37,34 +44,59 @@ impl FrameMailbox {
         Self::default()
     }
 
-    /// Replaces the current frame and wakes the consumer.
+    /// Replaces the current frame and wakes all consumers.
     pub fn push(&self, frame: VideoFrame) {
-        *self.inner.latest.lock().unwrap() = Some(Arc::new(frame));
-        self.inner.generation.fetch_add(1, Ordering::Release);
-        let waker = self.inner.waker.lock().unwrap().clone();
-        if let Some(w) = waker {
-            w();
+        {
+            let mut latest = self.inner.latest.lock().unwrap();
+            latest.0 += 1;
+            latest.1 = Some(Arc::new(frame));
         }
+        self.wake();
     }
 
-    /// The newest frame and its generation (increments on every push).
+    /// The newest frame and its generation (increments on every push/clear).
     pub fn latest(&self) -> Option<(u64, Arc<VideoFrame>)> {
-        let frame = self.inner.latest.lock().unwrap().clone()?;
-        Some((self.inner.generation.load(Ordering::Acquire), frame))
+        let latest = self.inner.latest.lock().unwrap();
+        latest.1.clone().map(|f| (latest.0, f))
     }
 
     pub fn generation(&self) -> u64 {
-        self.inner.generation.load(Ordering::Acquire)
+        self.inner.latest.lock().unwrap().0
     }
 
-    /// Called (on the producer's thread) after every push. Replaces any previous waker.
-    pub fn set_waker(&self, waker: impl Fn() + Send + Sync + 'static) {
-        *self.inner.waker.lock().unwrap() = Some(Arc::new(waker));
+    /// `waker` runs on the producer's thread after every push/clear; keep it cheap
+    /// (e.g. schedule a repaint).
+    pub fn add_waker(&self, waker: impl Fn() + Send + Sync + 'static) -> WakerId {
+        let id = WakerId(self.inner.next_waker.fetch_add(1, Ordering::Relaxed));
+        self.inner.wakers.lock().unwrap().push((id, Arc::new(waker)));
+        id
+    }
+
+    pub fn remove_waker(&self, id: WakerId) {
+        self.inner.wakers.lock().unwrap().retain(|(w, _)| *w != id);
     }
 
     pub fn clear(&self) {
-        *self.inner.latest.lock().unwrap() = None;
-        self.inner.generation.fetch_add(1, Ordering::Release);
+        {
+            let mut latest = self.inner.latest.lock().unwrap();
+            latest.0 += 1;
+            latest.1 = None;
+        }
+        self.wake();
+    }
+
+    fn wake(&self) {
+        let wakers: Vec<Waker> = self
+            .inner
+            .wakers
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, w)| w.clone())
+            .collect();
+        for w in wakers {
+            w();
+        }
     }
 }
 
@@ -84,8 +116,14 @@ pub struct RemoteVideo {
 }
 
 impl RemoteVideo {
-    /// Must be called inside a tokio runtime.
-    pub fn start(_track: livekit::track::RemoteVideoTrack) -> Self {
+    /// Spawns the decode/convert work on `rt` (YUV->BGRA conversion must run off
+    /// the async workers, e.g. via `spawn_blocking` or a dedicated thread).
+    pub fn start(_track: livekit::track::RemoteVideoTrack, _rt: &tokio::runtime::Handle) -> Self {
+        todo!("work package: view")
+    }
+
+    /// True once the track ended (unpublished/unsubscribed) and no more frames will come.
+    pub fn is_ended(&self) -> bool {
         todo!("work package: view")
     }
 

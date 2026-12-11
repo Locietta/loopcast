@@ -17,8 +17,8 @@ pub struct ShareOptions {
     pub video: VideoOptions,
     pub audio: Option<AudioTarget>,
     pub audio_bitrate_bps: u32,
-    /// Also send a low layer (e.g. 360p) so weak viewers can fall back.
-    pub simulcast: bool,
+    // No simulcast: the PreEncoded passthrough encoder only supports a single
+    // L1T1 layer. Congestion control drives the encoder bitrate instead.
 }
 
 #[derive(Debug, Clone, Default)]
@@ -54,7 +54,7 @@ impl ScreenShare {
     }
 
     /// Stats since the previous call (call about once per second).
-    pub fn stats(&mut self) -> ShareStats {
+    pub fn stats(&self) -> ShareStats {
         todo!("work package: share")
     }
 
@@ -68,14 +68,32 @@ impl ScreenShare {
         todo!("work package: share")
     }
 
-    /// Unpublishes the tracks and stops capture.
+    /// Resolves when the share ends on its own (cancel-safe, for `select!`).
+    pub async fn wait_ended(&self) -> ShareEnd {
+        todo!("work package: share")
+    }
+
+    /// Unpublishes the tracks and stops capture. Must work after a reconnect
+    /// (track SIDs change on republish, so keep the `LocalTrack`s, not SIDs).
     pub async fn stop(self, _participant: &LocalParticipant) -> Result<()> {
         todo!("work package: share")
     }
 }
 
-/// One-shot capture of a source scaled to fit `max_width` x `max_height`,
-/// for the source picker. Blocking; call from a worker thread.
-pub fn thumbnail(_target: CaptureTarget, _max_width: u32, _max_height: u32) -> Result<VideoFrame> {
-    todo!("work package: share")
+/// Source-picker thumbnails. Owns one reusable D3D11 device; blocking, use
+/// from a worker thread. Minimized windows produce no frames and must fail fast
+/// (or return a placeholder) instead of hanging.
+pub struct Thumbnailer {
+    // Implementation-defined fields.
+}
+
+impl Thumbnailer {
+    pub fn new() -> Result<Self> {
+        todo!("work package: share")
+    }
+
+    /// One frame of `target`, scaled to fit `max_width` x `max_height`.
+    pub fn capture(&mut self, _target: CaptureTarget, _max_width: u32, _max_height: u32) -> Result<VideoFrame> {
+        todo!("work package: share")
+    }
 }
