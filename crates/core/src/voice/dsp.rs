@@ -48,7 +48,11 @@ impl Gate {
 // Preserve speech dynamics below the knee. Above it, approach full scale smoothly.
 pub(super) fn limit(x: f32) -> f32 {
     let excess = x.abs() - 0.8;
-    if excess <= 0.0 { x } else { x.signum() * (1.0 - 0.2 / (1.0 + 5.0 * excess)) }
+    if excess <= 0.0 {
+        x
+    } else {
+        x.signum() * (1.0 - 0.2 / (1.0 + 5.0 * excess))
+    }
 }
 
 // Keep the newest 100 ms, and accumulate 20 ms after an underrun before restarting.
@@ -85,20 +89,36 @@ impl JitterBuffer {
 
 pub(super) fn cue(cue: Cue) -> Vec<f32> {
     let (first, second) = match cue {
-        Cue::SelfJoin => (440., 660.), Cue::PeerJoin => (550., 660.), Cue::PeerLeave => (660., 550.),
-        Cue::Mute => (440., 330.), Cue::Unmute => (330., 440.), Cue::Deafen => (330., 220.),
-        Cue::Undeafen => (220., 330.), Cue::StreamStart => (660., 880.), Cue::StreamStop => (880., 660.),
+        Cue::SelfJoin => (440., 660.),
+        Cue::PeerJoin => (550., 660.),
+        Cue::PeerLeave => (660., 550.),
+        Cue::Mute => (440., 330.),
+        Cue::Unmute => (330., 440.),
+        Cue::Deafen => (330., 220.),
+        Cue::Undeafen => (220., 330.),
+        Cue::StreamStart => (660., 880.),
+        Cue::StreamStop => (880., 660.),
     };
     let length = FRAMES * 6;
-    [first, second].into_iter().flat_map(|hz| (0..length).map(move |i| {
-        let envelope = (i.min(length - 1 - i) as f32 / 240.0).min(1.0);
-        0.12 * envelope * (TAU * hz * i as f32 / RATE as f32).sin()
-    })).collect()
+    [first, second]
+        .into_iter()
+        .flat_map(|hz| {
+            (0..length).map(move |i| {
+                let envelope = (i.min(length - 1 - i) as f32 / 240.0).min(1.0);
+                0.12 * envelope * (TAU * hz * i as f32 / RATE as f32).sin()
+            })
+        })
+        .collect()
 }
 
 // Only feed WebRTC 10 ms blocks at rates with an integral number of frames.
 // WASAPI shared-mode conversion handles other endpoint rates and speaker layouts.
-pub(super) fn output_pcm<'a>(resampler: &'a mut AudioResampler, block: &'a Stereo, channels: u32, rate: u32) -> &'a [i16] {
+pub(super) fn output_pcm<'a>(
+    resampler: &'a mut AudioResampler,
+    block: &'a Stereo,
+    channels: u32,
+    rate: u32,
+) -> &'a [i16] {
     if channels == 2 && rate == RATE {
         block
     } else {
@@ -116,7 +136,9 @@ mod tests {
         let vad = InputMode::VoiceActivity { threshold_db: -40.0 };
         assert!(!gate.open(vad, 0.001, false, false));
         assert!(gate.open(vad, 0.1, false, false));
-        for _ in 0..30 { assert!(gate.open(vad, 0.0, false, false)); }
+        for _ in 0..30 {
+            assert!(gate.open(vad, 0.0, false, false));
+        }
         assert!(!gate.open(vad, 0.0, false, false));
         assert!(gate.open(vad, 0.1, false, false));
         assert!(!gate.open(vad, 0.1, false, true));
@@ -147,7 +169,9 @@ mod tests {
     fn resamples_ten_ms_stereo_to_441_mono_frames() {
         let mut resampler = AudioResampler::default();
         let mut block = [0; FRAMES * 2];
-        for frame in block.chunks_exact_mut(2) { frame.copy_from_slice(&[8000, 4000]); }
+        for frame in block.chunks_exact_mut(2) {
+            frame.copy_from_slice(&[8000, 4000]);
+        }
         for _ in 0..3 {
             let result = output_pcm(&mut resampler, &block, 1, 44100);
             assert_eq!(result.len(), 441);
@@ -157,8 +181,17 @@ mod tests {
 
     #[test]
     fn all_cues_have_faded_edges_and_finite_duration() {
-        for kind in [Cue::SelfJoin, Cue::PeerJoin, Cue::PeerLeave, Cue::Mute, Cue::Unmute,
-                     Cue::Deafen, Cue::Undeafen, Cue::StreamStart, Cue::StreamStop] {
+        for kind in [
+            Cue::SelfJoin,
+            Cue::PeerJoin,
+            Cue::PeerLeave,
+            Cue::Mute,
+            Cue::Unmute,
+            Cue::Deafen,
+            Cue::Undeafen,
+            Cue::StreamStart,
+            Cue::StreamStop,
+        ] {
             let sound = cue(kind);
             assert_eq!(sound.len(), FRAMES * 12);
             assert_eq!(sound[0], 0.);

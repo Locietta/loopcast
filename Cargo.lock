@@ -4617,9 +4617,12 @@ name = "loopcast-core"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "futures-util",
  "livekit",
  "log",
+ "parking_lot",
  "reqwest 0.13.5",
+ "rtrb",
  "serde",
  "tokio",
  "wasapi",
