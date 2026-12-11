@@ -13,7 +13,7 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GW_OWNER, GWL_EXSTYLE, GetWindow, GetWindowLongW, GetWindowTextLengthW, GetWindowTextW,
-    GetWindowThreadProcessId, IsIconic, IsWindowVisible, WS_EX_TOOLWINDOW,
+    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, WS_EX_TOOLWINDOW,
 };
 use windows::core::{BOOL, PWSTR};
 
@@ -30,6 +30,21 @@ pub fn enable_dpi_awareness() {
 pub enum CaptureTarget {
     Monitor(isize),
     Window(isize),
+}
+
+impl CaptureTarget {
+    pub(crate) fn exists(self) -> bool {
+        match self {
+            Self::Window(h) => unsafe { IsWindow(Some(HWND(h as *mut _))).as_bool() },
+            Self::Monitor(h) => {
+                let mut info = MONITORINFO {
+                    cbSize: size_of::<MONITORINFO>() as u32,
+                    ..Default::default()
+                };
+                unsafe { GetMonitorInfoW(HMONITOR(h as *mut _), &mut info).as_bool() }
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone)]

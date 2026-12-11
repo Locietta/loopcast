@@ -4638,6 +4638,7 @@ dependencies = [
  "futures-util",
  "log",
  "loopcast-core",
+ "png",
  "tokio",
 ]
 

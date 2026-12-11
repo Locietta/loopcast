@@ -9,12 +9,61 @@ use anyhow::{Context, Result, anyhow, bail};
 use log::{info, warn};
 use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
+use windows::Win32::System::Threading::{AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW};
+use windows::core::w;
 
 use crate::capture::{self, Capture};
-use crate::convert::{Converter, fit_size};
+use crate::convert::{BgraReadback, Converter, fit_bgra, fit_size};
 use crate::encoder::{EncodedFrame, EncoderConfig, H264Encoder, hardware_h264_encoders};
 use crate::gpu::Gpu;
 use crate::sources::CaptureTarget;
+use crate::view::FrameMailbox;
+
+/// Screen-share presets. The legacy standalone publisher still uses its
+/// three-variant root Profile until its UI is migrated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Profile {
+    P720_30,
+    P720_60,
+    P1080_30,
+    P1080_60,
+    Source,
+}
+
+impl Profile {
+    pub const ALL: [Self; 5] = [
+        Self::P720_30,
+        Self::P720_60,
+        Self::P1080_30,
+        Self::P1080_60,
+        Self::Source,
+    ];
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|p| p.label() == s)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::P720_30 => "720p30",
+            Self::P720_60 => "720p60",
+            Self::P1080_30 => "1080p30",
+            Self::P1080_60 => "1080p60",
+            Self::Source => "source",
+        }
+    }
+
+    /// Maximum width, maximum height, fps and video bitrate in bits per second.
+    pub fn params(self) -> (u32, u32, u32, u32) {
+        match self {
+            Self::P720_30 => (1280, 720, 30, 3_000_000),
+            Self::P720_60 => crate::Profile::P720_60.params(),
+            Self::P1080_30 => crate::Profile::P1080_30.params(),
+            Self::P1080_60 => crate::Profile::P1080_60.params(),
+            Self::Source => (2560, 1440, 60, 14_000_000),
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct VideoOptions {
@@ -54,6 +103,8 @@ pub struct VideoInfo {
 pub struct VideoStats {
     pub frames: AtomicU64,
     pub bytes: AtomicU64,
+    /// Encoder inputs reusing the previous texture (jitter or idle keepalive).
+    pub repeated: AtomicU64,
     pub keyframes: AtomicU64,
     pub bitrate_bps: AtomicU64,
 }
@@ -68,6 +119,21 @@ pub struct VideoPipeline {
 impl VideoPipeline {
     /// Starts capturing and encoding; returns once the encoder is running.
     pub fn start(opts: VideoOptions, sink: impl VideoSink) -> Result<Self> {
+        Self::start_observed(opts, None, move |_| sink, |_| {})
+    }
+
+    pub(crate) fn start_observed<S: VideoSink>(
+        opts: VideoOptions,
+        preview: Option<FrameMailbox>,
+        make_sink: impl FnOnce(&VideoInfo) -> S + Send + 'static,
+        on_exit: impl FnOnce(&Result<()>) + Send + 'static,
+    ) -> Result<Self> {
+        anyhow::ensure!(opts.fps > 0 && opts.fps <= 240, "fps must be within 1..=240");
+        anyhow::ensure!(opts.max_width >= 2 && opts.max_height >= 2, "invalid video dimensions");
+        anyhow::ensure!(
+            opts.max_bitrate_bps > 0 && opts.min_bitrate_bps <= opts.max_bitrate_bps,
+            "invalid bitrate range"
+        );
         let stop = Arc::new(AtomicBool::new(false));
         let stats = Arc::new(VideoStats::default());
         let (ready_tx, ready_rx) = mpsc::channel();
@@ -78,7 +144,14 @@ impl VideoPipeline {
                 .name("loopcast-video".into())
                 .spawn(move || {
                     unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok()? };
-                    let r = run(opts, sink, stop, stats, ready_tx);
+                    // Give the capture clock its media scheduling class even when the
+                    // UI is in the background. MMCSS can be disabled by local policy.
+                    let mmcss = unsafe { AvSetMmThreadCharacteristicsW(w!("Capture"), &mut 0) };
+                    let r = run(opts, make_sink, stop, stats, ready_tx, preview);
+                    if let Ok(handle) = mmcss {
+                        let _ = unsafe { AvRevertMmThreadCharacteristics(handle) };
+                    }
+                    on_exit(&r);
                     unsafe { CoUninitialize() };
                     if let Err(e) = &r {
                         warn!("video pipeline stopped: {e:#}");
@@ -127,12 +200,13 @@ impl Drop for VideoPipeline {
     }
 }
 
-fn run(
+fn run<S: VideoSink>(
     opts: VideoOptions,
-    mut sink: impl VideoSink,
+    make_sink: impl FnOnce(&VideoInfo) -> S,
     stop: Arc<AtomicBool>,
     stats: Arc<VideoStats>,
     ready: mpsc::Sender<Result<VideoInfo>>,
+    preview: Option<FrameMailbox>,
 ) -> Result<()> {
     let setup = || -> Result<(Gpu, Capture, H264Encoder)> {
         let mut encoders = hardware_h264_encoders()?;
@@ -154,7 +228,7 @@ fn run(
                 bitrate_bps: opts.max_bitrate_bps,
             },
         )?;
-        let capture = Capture::start(&gpu, opts.target, opts.cursor, opts.fps)?;
+        let capture = Capture::start(&gpu, opts.target, opts.cursor, 0)?;
         Ok((gpu, capture, encoder))
     };
     let (gpu, capture, mut encoder) = match setup() {
@@ -170,12 +244,14 @@ fn run(
         "video: {}x{}@{} on {} via {}",
         width, height, opts.fps, gpu.name, encoder.name
     );
-    let _ = ready.send(Ok(VideoInfo {
+    let info = VideoInfo {
         width,
         height,
         encoder: encoder.name.clone(),
         gpu: gpu.name.clone(),
-    }));
+    };
+    let mut sink = make_sink(&info);
+    let _ = ready.send(Ok(info));
     stats.bitrate_bps.store(encoder.bitrate() as u64, Ordering::Relaxed);
 
     let interval = Duration::from_secs_f64(1.0 / opts.fps as f64);
@@ -184,13 +260,26 @@ fn run(
     let mut converter: Option<Converter> = None;
     let mut last: Option<ID3D11Texture2D> = None;
     let mut last_encode = Instant::now();
-    let mut next_due = Instant::now();
+    let mut next_due = started;
+    let mut last_change = started;
+    let mut check_target = started;
+    let mut next_preview = started;
+    let mut readback: Option<BgraReadback> = None;
     let mut want_key = true;
     let mut out: Vec<EncodedFrame> = Vec::new();
 
     while !stop.load(Ordering::Relaxed) {
+        // Some WGC targets stop producing frames without raising Closed.
+        // A minimized window still has a valid HWND and can resume normally.
+        if Instant::now() >= check_target {
+            if !opts.target.exists() {
+                return Err(capture::SourceClosed.into());
+            }
+            check_target = Instant::now() + Duration::from_millis(500);
+        }
         if capture.slot.is_closed() {
-            bail!("capture target was closed");
+            capture.slot.check_error()?;
+            return Err(capture::SourceClosed.into());
         }
         let ready_for_input = encoder.poll(&mut out)?;
         for f in out.drain(..) {
@@ -208,19 +297,47 @@ fn run(
             encoder.set_bitrate(target.clamp(opts.min_bitrate_bps, opts.max_bitrate_bps));
             stats.bitrate_bps.store(encoder.bitrate() as u64, Ordering::Relaxed);
         }
+        if let (Some(mailbox), Some(reader)) = (&preview, &mut readback)
+            && let Some(frame) = reader.finish(false)?
+        {
+            mailbox.push(frame);
+        }
         let now = Instant::now();
         if !ready_for_input || now < next_due {
-            std::thread::sleep(Duration::from_millis(1));
+            let delay = if ready_for_input {
+                next_due - now
+            } else {
+                Duration::from_millis(1)
+            };
+            std::thread::sleep(delay.min(Duration::from_millis(4)));
             continue;
         }
 
-        let texture = match capture.slot.take(Duration::from_millis(4)) {
+        // Sample the single latest-frame slot on a fixed clock. A WGC callback
+        // arriving just after this tick must not delay subsequent deadlines.
+        let missed = now.duration_since(next_due).as_nanos() / interval.as_nanos();
+        let frame_time = next_due + interval * missed.min(u32::MAX as u128) as u32;
+        next_due = frame_time + interval;
+        let texture = match capture.slot.take_latest() {
             Some(frame) => {
                 let tex_desc = {
                     let mut d = Default::default();
                     unsafe { frame.texture.GetDesc(&mut d) };
                     d
                 };
+                last_change = frame.arrived;
+                if preview.is_some() && now >= next_preview {
+                    let reader = match &mut readback {
+                        Some(reader) => reader,
+                        None => readback.insert(BgraReadback::new(
+                            &gpu,
+                            (tex_desc.Width, tex_desc.Height),
+                            fit_bgra((width, height), (640, u32::MAX)),
+                        )?),
+                    };
+                    reader.submit(&frame, unix_start_us + (frame_time - started).as_micros() as i64)?;
+                    next_preview = now + Duration::from_millis(200);
+                }
                 let conv = match &mut converter {
                     Some(c) => c,
                     None => converter.insert(Converter::new(
@@ -234,21 +351,27 @@ fn run(
                 last = Some(nv12.clone());
                 Some(nv12)
             }
-            // Nothing changed on screen: repeat the last frame only when a
-            // keyframe is wanted or to keep the stream alive once a second.
-            None if want_key || last_encode.elapsed() > Duration::from_secs(1) => last.clone(),
+            // Cover short compositor jitter during motion. Once the desktop is
+            // idle, send only requested IDRs and a one-second keepalive.
+            None if want_key
+                || now.duration_since(last_change) < interval * 3
+                || last_encode.elapsed() >= Duration::from_secs(1) =>
+            {
+                if last.is_some() {
+                    stats.repeated.fetch_add(1, Ordering::Relaxed);
+                }
+                last.clone()
+            }
             None => None,
         };
         let Some(texture) = texture else { continue };
 
-        let t = (Instant::now() - started).as_nanos() as i64 / 100;
+        // Timestamp the scheduled sample, before any variable GPU readback or
+        // encode latency. This keeps the advertised RTP cadence stable.
+        let t = (frame_time - started).as_nanos() as i64 / 100;
         encoder.encode(&texture, t, want_key, &mut out)?;
         want_key = false;
         last_encode = Instant::now();
-        next_due += interval;
-        if next_due < last_encode {
-            next_due = last_encode;
-        }
     }
     Ok(())
 }

@@ -1,17 +1,19 @@
 mod voice_test;
 
 use std::fs::File;
-use std::io::Write;
+use std::io::{BufWriter, Write};
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use loopcast_core::Profile;
 use loopcast_core::audio::AudioTarget;
 use loopcast_core::encoder::{EncodedFrame, hardware_h264_encoders};
-use loopcast_core::session::{SessionConfig, SessionStatus};
+use loopcast_core::share::{ScreenShare, ShareEnd, ShareOptions, Thumbnailer};
 use loopcast_core::sources::{self, CaptureTarget};
+use loopcast_core::video::Profile;
 use loopcast_core::video::{VideoOptions, VideoPipeline, VideoSink};
+use loopcast_core::view::VideoFrame;
 
 #[derive(Parser)]
 #[command(version, about = "Share a screen or window with its audio to a LiveKit room")]
@@ -28,7 +30,7 @@ struct SourceArgs {
     /// Window: handle from `list`, or a case-insensitive title/exe substring
     #[arg(long)]
     window: Option<String>,
-    /// 1080p30, 720p60 or 1080p60
+    /// 720p30, 720p60, 1080p30, 1080p60 or source (up to 1440p60)
     #[arg(long, default_value = "1080p30")]
     profile: String,
     /// Max video bitrate in Mbit/s (default depends on the profile)
@@ -47,6 +49,13 @@ enum Cmd {
     VoiceTest(voice_test::VoiceTest),
     /// List monitors, windows and hardware encoders
     List,
+    /// Write picker thumbnails to a directory (all sources unless windows are specified)
+    Thumbs {
+        directory: PathBuf,
+        /// Capture only these window handles (repeat for multiple windows)
+        #[arg(long)]
+        window: Vec<isize>,
+    },
     /// Encode to a raw .h264 file (no network), to check capture and encoder
     Record {
         #[command(flatten)]
@@ -196,13 +205,12 @@ fn video_options(src: &SourceArgs) -> Result<VideoOptions> {
 }
 
 fn audio_target(spec: &str, target: CaptureTarget) -> Result<Option<AudioTarget>> {
-    let own = std::process::id();
     Ok(match spec {
         "none" => None,
-        "system" => Some(AudioTarget::ExcludeTree(own)),
+        "system" => Some(AudioTarget::system()),
         "app" | "auto" => match target {
             CaptureTarget::Window(h) => Some(AudioTarget::IncludeTree(sources::window_pid(h))),
-            CaptureTarget::Monitor(_) if spec == "auto" => Some(AudioTarget::ExcludeTree(own)),
+            CaptureTarget::Monitor(_) if spec == "auto" => Some(AudioTarget::system()),
             CaptureTarget::Monitor(_) => bail!("--audio app needs --window"),
         },
         s if s.starts_with("exclude:") => {
@@ -271,15 +279,16 @@ fn record(src: &SourceArgs, seconds: u64, out: &str) -> Result<()> {
         std::thread::sleep(Duration::from_millis(100));
     }
     let stats = p.stats.clone();
+    let secs = t0.elapsed().as_secs_f64();
     p.stop()?;
     let frames = stats.frames.load(std::sync::atomic::Ordering::Relaxed);
     let bytes = stats.bytes.load(std::sync::atomic::Ordering::Relaxed);
-    let secs = t0.elapsed().as_secs_f64();
     eprintln!(
-        "{frames} frames ({:.1} fps), {:.0} kbit/s, {} keyframes",
+        "{frames} frames ({:.1} fps), {:.0} kbit/s, {} keyframes, {} repeated inputs",
         frames as f64 / secs,
         bytes as f64 * 8.0 / 1000.0 / secs,
-        stats.keyframes.load(std::sync::atomic::Ordering::Relaxed)
+        stats.keyframes.load(std::sync::atomic::Ordering::Relaxed),
+        stats.repeated.load(std::sync::atomic::Ordering::Relaxed),
     );
     Ok(())
 }
@@ -294,43 +303,123 @@ async fn publish(
 ) -> Result<()> {
     let video = video_options(&src)?;
     let audio = audio_target(&audio, video.target)?;
-    let profile = Profile::parse(&src.profile).unwrap();
-    let config = SessionConfig {
-        meet_url: meet,
-        room,
-        name,
-        video,
-        audio,
-        audio_bitrate_bps: 128_000,
-    };
-    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
-    tokio::spawn(async move {
+    use loopcast_core::livekit::prelude::*;
+    let details = loopcast_core::token::fetch(&meet, &room, &name).await?;
+    let mut options = RoomOptions::default();
+    options.auto_subscribe = false;
+    let (room, mut events) = Room::connect(&details.server_url, &details.participant_token, options).await?;
+    let participant = room.local_participant();
+    let share = ScreenShare::start(
+        &participant,
+        ShareOptions {
+            video,
+            audio,
+            audio_bitrate_bps: 128_000,
+        },
+    )
+    .await?;
+    let preview = share.preview();
+    let info = share.info();
+    eprintln!(
+        "live: {}x{} via {} on {}; audio {:?}",
+        info.width, info.height, info.encoder, info.gpu, audio
+    );
+    let deadline = async {
         match seconds {
-            Some(s) => tokio::time::sleep(Duration::from_secs(s)).await,
-            None => {
-                let _ = tokio::signal::ctrl_c().await;
+            Some(seconds) => tokio::time::sleep(Duration::from_secs(seconds)).await,
+            None => std::future::pending().await,
+        }
+    };
+    tokio::pin!(deadline);
+    let mut tick = tokio::time::interval(Duration::from_secs(1));
+    tick.tick().await;
+    let status: Result<()> = loop {
+        tokio::select! {
+            _ = &mut deadline => break Ok(()),
+            sig = tokio::signal::ctrl_c() => break sig.map_err(Into::into),
+            end = share.wait_ended() => match end {
+                ShareEnd::SourceClosed => { eprintln!("共享源已关闭"); break Ok(()); }
+                ShareEnd::Error(e) => break Err(anyhow::anyhow!(e)),
+            },
+            ev = events.recv() => match ev {
+                Some(RoomEvent::Disconnected { reason }) => break Err(anyhow::anyhow!("disconnected: {reason:?}")),
+                Some(_) => {},
+                None => break Err(anyhow::anyhow!("room event stream closed")),
+            },
+            _ = tick.tick() => {
+                let st = share.stats();
+                let (generation, width, height) = preview.latest().map_or((0, 0, 0), |(n, f)| (n, f.width, f.height));
+                eprintln!("{:5.1} fps {:6.0} kbit/s (target {} kbit/s) keyframes {} preview {}x{} #{}",
+                    st.fps, st.video_kbps, st.target_kbps, st.keyframes, width, height, generation);
             }
         }
-        let _ = stop_tx.send(true);
-    });
-    eprintln!("profile {}; audio {:?}; Ctrl+C to stop", profile.label(), config.audio);
-    loopcast_core::session::run(config, stop_rx, |s| match s {
-        SessionStatus::Connecting => eprintln!("connecting..."),
-        SessionStatus::Live { video, audio } => eprintln!(
-            "live: {}x{} via {} on {}; audio {}",
-            video.width,
-            video.height,
-            video.encoder,
-            video.gpu,
-            if audio { "on" } else { "off" }
-        ),
-        SessionStatus::Stats(st) => eprintln!(
-            "{:5.1} fps {:6.0} kbit/s (target {} kbit/s) keyframes {} audio chunks {}",
-            st.fps, st.video_kbps, st.target_kbps, st.keyframes, st.audio_chunks
-        ),
-        SessionStatus::Ended(e) => eprintln!("ended{}", e.map(|e| format!(": {e}")).unwrap_or_default()),
-    })
-    .await
+    };
+    let stopped = share.stop(&participant).await;
+    let closed = room.close().await;
+    status.and(stopped)?;
+    closed?;
+    Ok(())
+}
+
+fn write_png(path: &Path, mut frame: VideoFrame) -> Result<()> {
+    for px in frame.bgra.as_chunks_mut::<4>().0 {
+        px.swap(0, 2);
+    }
+    let mut encoder = png::Encoder::new(BufWriter::new(File::create(path)?), frame.width, frame.height);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder.write_header()?;
+    writer.write_image_data(&frame.bgra)?;
+    writer.finish()?;
+    Ok(())
+}
+
+fn thumbs(directory: &Path, windows: Vec<isize>) -> Result<()> {
+    std::fs::create_dir_all(directory)?;
+    let mut targets = Vec::new();
+    if windows.is_empty() {
+        targets.extend(
+            sources::monitors()
+                .into_iter()
+                .enumerate()
+                .map(|(i, m)| (format!("monitor-{i}"), CaptureTarget::Monitor(m.handle))),
+        );
+        targets.extend(
+            sources::windows()
+                .into_iter()
+                .map(|w| (format!("window-{}", w.handle), CaptureTarget::Window(w.handle))),
+        );
+    } else {
+        targets.extend(
+            windows
+                .into_iter()
+                .map(|h| (format!("window-{h}"), CaptureTarget::Window(h))),
+        );
+    }
+    let mut thumbnailer = Thumbnailer::new()?;
+    let started = Instant::now();
+    let mut captured = 0;
+    let mut capture_time = Duration::ZERO;
+    for (label, target) in &targets {
+        let at = Instant::now();
+        let result = thumbnailer.capture(*target, 320, 180);
+        capture_time += at.elapsed();
+        match result {
+            Ok(frame) => {
+                write_png(&directory.join(format!("{label}.png")), frame)?;
+                captured += 1;
+            }
+            Err(e) => eprintln!("{label}: {e:#}"),
+        }
+    }
+    eprintln!(
+        "缩略图 {captured}/{}，采集耗时 {:.2?}，含 PNG 写入 {:.2?}",
+        targets.len(),
+        capture_time,
+        started.elapsed()
+    );
+    anyhow::ensure!(captured > 0, "没有可用的缩略图");
+    Ok(())
 }
 
 fn main() -> Result<()> {
@@ -346,6 +435,7 @@ fn main() -> Result<()> {
         Cmd::VoiceTest(args) => rt()?.block_on(args.run()),
         Cmd::Watch { room, meet, seconds } => rt()?.block_on(watch(room, meet, seconds)),
         Cmd::List => list(),
+        Cmd::Thumbs { directory, window } => thumbs(&directory, window),
         Cmd::Record { src, seconds, out } => record(&src, seconds, &out),
         Cmd::Publish {
             src,
