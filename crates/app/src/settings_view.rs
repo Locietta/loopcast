@@ -359,7 +359,7 @@ impl SettingsView {
             loop {
                 cx.background_executor().timer(Duration::from_millis(50)).await;
                 let ok = this.update(cx, |this, cx| {
-                    let level = this.client.voice().map(|v| v.input_level()).unwrap_or(0.0);
+                    let level = this.client.input_level();
                     if (level - this.level).abs() > 0.005 {
                         this.level = level;
                         if this.tab == 0 {

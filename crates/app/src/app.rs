@@ -90,22 +90,25 @@ pub struct LoopcastApp {
     _tasks: Vec<Task<()>>,
 }
 
+/// Room client preferences from the saved settings.
+pub fn client_config(settings: &Settings) -> ClientConfig {
+    ClientConfig {
+        voice: settings.voice.to_config(),
+        input_gain: settings.voice.input_gain,
+        volumes: settings.volumes.clone(),
+        cues: settings.ui.notification_sounds,
+    }
+}
+
 impl LoopcastApp {
     pub fn new(
-        rt: tokio::runtime::Handle,
+        client: RoomClient,
+        events: UnboundedReceiver<Event>,
         settings: Settings,
         activations: Option<futures::channel::mpsc::UnboundedReceiver<()>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let config = ClientConfig {
-            voice: settings.voice.to_config(),
-            input_gain: settings.voice.input_gain,
-            volumes: settings.volumes.clone(),
-            cues: settings.ui.notification_sounds,
-        };
-        let (client, events) = RoomClient::spawn(&rt, config);
-
         let input = |value: &str, placeholder: &str, window: &mut Window, cx: &mut Context<Self>| {
             let (value, placeholder) = (value.to_string(), placeholder.to_string());
             cx.new(|cx| {
@@ -224,7 +227,8 @@ impl LoopcastApp {
             loop {
                 cx.background_executor().timer(Duration::from_millis(80)).await;
                 let alive = this.update(cx, |this, cx| {
-                    let level = this.client.voice().map(|v| v.input_level()).unwrap_or(0.0);
+                    let level = this.client.input_level();
+
                     if (level - this.input_level).abs() > 0.02 || (level == 0.0) != (this.input_level == 0.0) {
                         this.input_level = level;
                         if this.state.in_room() {

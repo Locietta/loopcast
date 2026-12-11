@@ -13,6 +13,9 @@ mod video_view;
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::*;
 use log::{info, warn};
+use std::time::Duration;
+
+use loopcast_core::room::RoomClient;
 use loopcast_core::settings::Settings;
 
 use crate::app::LoopcastApp;
@@ -43,7 +46,8 @@ fn main() {
         .thread_name("loopcast-rt")
         .build()
         .expect("tokio runtime");
-    let rt = runtime.handle().clone();
+    let (client, events) = RoomClient::spawn(runtime.handle(), app::client_config(&settings));
+    let app_client = client.clone();
 
     gpui_kit::application().with_assets(assets::AppAssets).run(move |cx| {
         gpui_kit::init(cx);
@@ -64,7 +68,7 @@ fn main() {
             ..Default::default()
         };
         let task = gpui_kit::open_window(options, cx, move |window, cx| {
-            cx.new(|cx| LoopcastApp::new(rt, settings, activations, window, cx))
+            cx.new(|cx| LoopcastApp::new(app_client, events, settings, activations, window, cx))
         });
         cx.spawn(async move |cx| match task.await {
             Ok((handle, _)) => {
@@ -83,5 +87,14 @@ fn main() {
         })
         .detach();
     });
-    drop(runtime);
+    // Leave properly (stop the share, then close the connection) so nobody
+    // sees a ghost participant until the server times us out.
+    let shutdown = client.shutdown();
+    if runtime
+        .block_on(async { tokio::time::timeout(Duration::from_secs(2), shutdown).await })
+        .is_err()
+    {
+        warn!("leaving the room timed out");
+    }
+    runtime.shutdown_timeout(Duration::from_secs(1));
 }

@@ -20,7 +20,8 @@ use livekit::options::{AudioEncoding, TrackPublishOptions};
 use livekit::prelude::*;
 use log::{info, warn};
 use tokio::runtime::Handle;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
+use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 use crate::settings::VolumeSettings;
@@ -99,6 +100,9 @@ pub enum Command {
     /// Microphone self-test; starts the audio engine outside a room if needed.
     SetMicTest(bool),
     SetCues(bool),
+    /// Leave, release the audio engine and stop the client; prefer
+    /// [`RoomClient::shutdown`], which also waits for it.
+    Shutdown,
 }
 
 #[derive(Clone)]
@@ -265,7 +269,10 @@ impl RoomState {
 pub struct RoomClient {
     cmd: mpsc::UnboundedSender<Command>,
     state: Arc<Mutex<Arc<RoomState>>>,
+    /// Read-only access for the UI. Never hand out clones: the last clone's
+    /// drop joins the WASAPI threads and must stay off the UI thread.
     voice: Arc<Mutex<Option<VoiceEngine>>>,
+    closed: watch::Receiver<bool>,
 }
 
 impl RoomClient {
@@ -276,13 +283,15 @@ impl RoomClient {
         let (ev_tx, ev_rx) = mpsc::unbounded_channel();
         let state: Arc<Mutex<Arc<RoomState>>> = Arc::default();
         let voice: Arc<Mutex<Option<VoiceEngine>>> = Arc::default();
-        let actor = Actor::new(rt.clone(), config, ev_tx, state.clone(), voice.clone());
+        let (closed_tx, closed) = watch::channel(false);
+        let actor = Actor::new(rt.clone(), config, ev_tx, state.clone(), voice.clone(), closed_tx);
         rt.spawn(actor.run(cmd_rx));
         (
             Self {
                 cmd: cmd_tx,
                 state,
                 voice,
+                closed,
             },
             ev_rx,
         )
@@ -296,10 +305,26 @@ impl RoomClient {
         self.state.lock().unwrap().clone()
     }
 
-    /// The running audio engine (in a room or during the mic test), e.g. to
-    /// read the input level for a meter.
-    pub fn voice(&self) -> Option<VoiceEngine> {
-        self.voice.lock().unwrap().clone()
+    /// Microphone level (0..=1) for a meter; 0 while the audio engine is not
+    /// running (outside a room and the mic test).
+    pub fn input_level(&self) -> f32 {
+        self.voice
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map_or(0.0, VoiceEngine::input_level)
+    }
+
+    /// Leaves the room (stopping a share before closing the connection, so no
+    /// ghost participant stays behind), releases the audio engine and stops the
+    /// client. Resolves when all of that is done; bound it with a timeout.
+    pub fn shutdown(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
+        let _ = self.cmd.send(Command::Shutdown);
+        let mut closed = self.closed.clone();
+        async move {
+            // Errors mean the actor is already gone.
+            let _ = closed.wait_for(|c| *c).await;
+        }
     }
 }
 
@@ -458,6 +483,146 @@ fn pub_summaries<'a>(pubs: impl Iterator<Item = (TrackSource, TrackKind, bool)> 
     .collect()
 }
 
+/// Playback stream a remote audio track feeds. Used for both subscribe and
+/// unsubscribe so the two always agree.
+fn audio_kind(source: TrackSource) -> StreamKind {
+    if source == TrackSource::ScreenshareAudio {
+        StreamKind::ScreenAudio
+    } else {
+        StreamKind::Voice
+    }
+}
+
+/// Which track SID currently feeds each playback key. A peer that republishes
+/// (e.g. a browser switching microphones) gets the new track subscribed before
+/// the old one is unsubscribed; only the SID feeding a key may remove it.
+#[derive(Debug, Default)]
+struct AudioRoutes {
+    map: HashMap<PlaybackKey, String>,
+}
+
+impl AudioRoutes {
+    fn subscribed(&mut self, key: PlaybackKey, sid: &str) {
+        self.map.insert(key, sid.to_string());
+    }
+
+    /// True when `sid` fed `key`; the caller then removes it from the engine.
+    fn unsubscribed(&mut self, key: &PlaybackKey, sid: &str) -> bool {
+        if self.map.get(key).is_some_and(|s| s == sid) {
+            self.map.remove(key);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn remove(&mut self, key: &PlaybackKey) {
+        self.map.remove(key);
+    }
+
+    fn clear(&mut self) {
+        self.map.clear();
+    }
+}
+
+/// A decoder that can be told to stop (abstracted for unit tests).
+trait Decoder {
+    fn end(&self);
+    fn is_ended(&self) -> bool;
+}
+
+impl Decoder for RemoteVideo {
+    fn end(&self) {
+        RemoteVideo::end(self);
+    }
+
+    fn is_ended(&self) -> bool {
+        RemoteVideo::is_ended(self)
+    }
+}
+
+/// Watched screen shares by identity, with the decoder and the SID of the
+/// video track it decodes once subscribed. Removing a watch always ends its
+/// decoder: WebRTC rarely reports the end of a subscription by itself.
+struct Watches<V: Decoder> {
+    map: HashMap<String, Option<(String, V)>>,
+}
+
+impl<V: Decoder> Default for Watches<V> {
+    fn default() -> Self {
+        Self { map: HashMap::new() }
+    }
+}
+
+impl<V: Decoder> Watches<V> {
+    fn contains(&self, identity: &str) -> bool {
+        self.map.contains_key(identity)
+    }
+
+    /// Starts watching; false if already watched.
+    fn begin(&mut self, identity: &str) -> bool {
+        if self.contains(identity) {
+            return false;
+        }
+        self.map.insert(identity.to_string(), None);
+        true
+    }
+
+    /// Stores the decoder of a watched identity's video track `sid`, ending a
+    /// decoder it replaces. False (and `video` is ended) when not watched.
+    fn attach(&mut self, identity: &str, sid: &str, video: V) -> bool {
+        match self.map.get_mut(identity) {
+            Some(slot) => {
+                if let Some((_, old)) = slot.replace((sid.to_string(), video)) {
+                    old.end();
+                }
+                true
+            }
+            None => {
+                video.end();
+                false
+            }
+        }
+    }
+
+    /// Whether `sid` is the video track currently decoded for `identity`
+    /// (a late unsubscribe of an earlier subscription is not).
+    fn is_attached(&self, identity: &str, sid: &str) -> bool {
+        matches!(self.map.get(identity), Some(Some((s, _))) if s == sid)
+    }
+
+    /// Stops watching, ending the decoder; false if not watched.
+    fn end(&mut self, identity: &str) -> bool {
+        match self.map.remove(identity) {
+            Some(slot) => {
+                if let Some((_, video)) = slot {
+                    video.end();
+                }
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Ends every watch; returns the identities.
+    fn end_all(&mut self) -> Vec<String> {
+        let ids: Vec<String> = self.map.keys().cloned().collect();
+        for id in &ids {
+            self.end(id);
+        }
+        ids
+    }
+
+    /// Watches whose decoder ended on its own.
+    fn ended(&self) -> Vec<String> {
+        self.map
+            .iter()
+            .filter(|(_, slot)| slot.as_ref().is_some_and(|(_, v)| v.is_ended()))
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Actor
 // ---------------------------------------------------------------------------
@@ -476,7 +641,13 @@ enum Internal {
     ChatSent(ChatMessage),
     ShareStarted {
         generation: u64,
+        /// The participant it was published as (for cleanup when cancelled).
+        participant: LocalParticipant,
         result: Result<ScreenShare>,
+    },
+    MicPublished {
+        generation: u64,
+        result: Result<LocalTrackPublication>,
     },
     AttributesDenied(String),
 }
@@ -489,7 +660,9 @@ struct Joined {
 }
 
 struct Session {
-    room: Room,
+    /// Shared with in-flight tasks (e.g. chat sends) so the SDK session they
+    /// use outlives a concurrent leave.
+    room: Arc<Room>,
     events: mpsc::UnboundedReceiver<RoomEvent>,
     mic: Option<LocalTrackPublication>,
 }
@@ -515,8 +688,11 @@ struct Actor {
     events: mpsc::UnboundedSender<Event>,
     state_slot: Arc<Mutex<Arc<RoomState>>>,
     voice_slot: Arc<Mutex<Option<VoiceEngine>>>,
+    closed: watch::Sender<bool>,
     internal_tx: mpsc::UnboundedSender<Internal>,
     internal_rx: mpsc::UnboundedReceiver<Internal>,
+    /// Share stops, room closes and engine drops still running.
+    cleanup: Vec<JoinHandle<()>>,
 
     voice: Option<VoiceEngine>,
     voice_failed: bool,
@@ -534,11 +710,12 @@ struct Actor {
     rejoin_at: Option<Instant>,
     rejoin_attempt: u32,
     attributes_denied: bool,
+    mic_publishing: bool,
 
     participants: BTreeMap<String, ParticipantInfo>,
     active_speakers: HashSet<String>,
-    /// Watched identities; the decoder once its video track is subscribed.
-    watching: HashMap<String, Option<RemoteVideo>>,
+    watching: Watches<RemoteVideo>,
+    audio_routes: AudioRoutes,
 
     share: Share,
     share_stats: ShareStats,
@@ -553,6 +730,7 @@ impl Actor {
         events: mpsc::UnboundedSender<Event>,
         state_slot: Arc<Mutex<Arc<RoomState>>>,
         voice_slot: Arc<Mutex<Option<VoiceEngine>>>,
+        closed: watch::Sender<bool>,
     ) -> Self {
         let (internal_tx, internal_rx) = mpsc::unbounded_channel();
         Self {
@@ -561,8 +739,10 @@ impl Actor {
             events,
             state_slot,
             voice_slot,
+            closed,
             internal_tx,
             internal_rx,
+            cleanup: Vec::new(),
             voice: None,
             voice_failed: false,
             mic_test: false,
@@ -576,9 +756,11 @@ impl Actor {
             rejoin_at: None,
             rejoin_attempt: 0,
             attributes_denied: false,
+            mic_publishing: false,
             participants: BTreeMap::new(),
             active_speakers: HashSet::new(),
-            watching: HashMap::new(),
+            watching: Watches::default(),
+            audio_routes: AudioRoutes::default(),
             share: Share::Off,
             share_stats: ShareStats::default(),
             slow_tick: 0,
@@ -608,7 +790,7 @@ impl Actor {
                 }
             };
             match input {
-                Input::Cmd(None) => break,
+                Input::Cmd(None) | Input::Cmd(Some(Command::Shutdown)) => break,
                 Input::Cmd(Some(c)) => self.on_command(c),
                 Input::Room(Some(e)) => self.on_room_event(e),
                 Input::Room(None) => self.on_disconnected(DisconnectReason::UnknownReason),
@@ -624,9 +806,60 @@ impl Actor {
                 self.publish_state();
             }
         }
+        self.shutdown().await;
+        let _ = self.closed.send(true);
+    }
+
+    /// Leaves, releases the audio engine and waits for all cleanup tasks.
+    async fn shutdown(&mut self) {
+        self.mic_test = false;
         if self.target.is_some() {
             self.leave(None);
         }
+        self.release_voice_if_idle();
+        self.publish_state();
+        for task in std::mem::take(&mut self.cleanup) {
+            let _ = task.await;
+        }
+    }
+
+    /// Keeps `task` so shutdown can wait for it.
+    fn track_cleanup(&mut self, task: JoinHandle<()>) {
+        self.cleanup.retain(|t| !t.is_finished());
+        self.cleanup.push(task);
+    }
+
+    /// Stops `share` (unpublishing it as `participant`), then closes `room`,
+    /// in that order and off the actor. Anything that joins threads runs on
+    /// the blocking pool.
+    fn spawn_cleanup(
+        &mut self,
+        share: Option<ScreenShare>,
+        participant: Option<LocalParticipant>,
+        room: Option<Arc<Room>>,
+    ) {
+        if share.is_none() && room.is_none() {
+            return;
+        }
+        let task = self.rt.spawn(async move {
+            if let Some(share) = share {
+                match participant {
+                    Some(lp) => match tokio::time::timeout(Duration::from_secs(3), share.stop(&lp)).await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) => warn!("stopping share: {e:#}"),
+                        Err(_) => warn!("stopping share timed out"),
+                    },
+                    // Nothing to unpublish from; dropping stops capture.
+                    None => {
+                        let _ = tokio::task::spawn_blocking(move || drop(share)).await;
+                    }
+                }
+            }
+            if let Some(room) = room {
+                let _ = tokio::time::timeout(Duration::from_secs(3), room.close()).await;
+            }
+        });
+        self.track_cleanup(task);
     }
 
     fn emit(&self, e: Event) {
@@ -700,8 +933,11 @@ impl Actor {
 
     fn release_voice_if_idle(&mut self) {
         if self.target.is_none() && !self.mic_test && self.voice.is_some() {
-            *self.voice_slot.lock().unwrap() = None;
-            self.voice = None;
+            let slot = self.voice_slot.lock().unwrap().take();
+            let voice = self.voice.take();
+            // The last drop joins the WASAPI threads (up to a few hundred ms).
+            let task = self.rt.spawn_blocking(move || drop((slot, voice)));
+            self.track_cleanup(task);
             self.dirty = true;
         }
     }
@@ -731,7 +967,10 @@ impl Actor {
         self.dirty = true;
     }
 
-    fn sync_deafened_attribute(&self) {
+    /// Broadcasts the deafened flag; `force` sends it even if our local copy
+    /// of the attributes already matches (the server forgets them on a full
+    /// reconnect).
+    fn sync_deafened_attribute(&self, force: bool) {
         if self.attributes_denied {
             return;
         }
@@ -739,7 +978,7 @@ impl Actor {
         let lp = s.room.local_participant();
         let value = if self.local.deafened { "1" } else { "0" };
         let current = lp.attributes().get(ATTR_DEAFENED).cloned();
-        if current.as_deref() == Some(value) || (current.is_none() && !self.local.deafened) {
+        if !force && (current.as_deref() == Some(value) || (current.is_none() && !self.local.deafened)) {
             return;
         }
         let tx = self.internal_tx.clone();
@@ -827,6 +1066,8 @@ impl Actor {
                 self.dirty = true;
             }
             Command::SetCues(on) => self.config.cues = on,
+            // Handled by the run loop.
+            Command::Shutdown => {}
         }
     }
 
@@ -841,7 +1082,7 @@ impl Actor {
             self.cue(c);
         }
         if deafened_changed {
-            self.sync_deafened_attribute();
+            self.sync_deafened_attribute(false);
         }
     }
 
@@ -864,9 +1105,13 @@ impl Actor {
         self.generation += 1;
         self.rejoin_at = None;
         self.rejoin_attempt = 0;
-        self.stop_share(None);
-        self.teardown_session();
+        // Unpublish the share before closing the connection.
+        let share = self.end_share(None);
+        let room = self.teardown_session();
+        let participant = room.as_ref().map(|r| r.local_participant());
+        self.spawn_cleanup(share, participant, room);
         self.connection = Connection::Idle;
+        self.mic_publishing = false;
         self.room_name.clear();
         self.local_identity.clear();
         self.attributes_denied = false;
@@ -875,24 +1120,20 @@ impl Actor {
         self.emit(Event::Left { error });
     }
 
-    /// Drops the current LiveKit connection and everything bound to it.
-    fn teardown_session(&mut self) {
-        for (identity, _) in std::mem::take(&mut self.watching) {
+    /// Detaches the current LiveKit connection and everything bound to it;
+    /// returns the room for the caller to close (see [`Self::spawn_cleanup`]).
+    fn teardown_session(&mut self) -> Option<Arc<Room>> {
+        for identity in self.watching.end_all() {
             self.emit(Event::WatchEnded { identity });
         }
         if let Some(v) = &self.voice {
             v.clear_remotes();
         }
+        self.audio_routes.clear();
         self.participants.clear();
         self.active_speakers.clear();
-        if let Some(s) = self.session.take() {
-            let room = s.room;
-            // Closing waits for the server; do not hold up the actor.
-            self.rt.spawn(async move {
-                let _ = tokio::time::timeout(Duration::from_secs(3), room.close()).await;
-            });
-        }
         self.dirty = true;
+        self.session.take().map(|s| s.room)
     }
 
     // -- internal results ----------------------------------------------------
@@ -902,9 +1143,7 @@ impl Actor {
             Internal::Joined { generation, result } => {
                 if generation != self.generation || self.target.is_none() {
                     if let Ok(j) = result {
-                        self.rt.spawn(async move {
-                            let _ = j.room.close().await;
-                        });
+                        self.spawn_cleanup(None, None, Some(Arc::new(j.room)));
                     }
                     return;
                 }
@@ -943,7 +1182,30 @@ impl Actor {
                 }));
             }
             Internal::ChatSent(m) => self.emit(Event::Chat(m)),
-            Internal::ShareStarted { generation, result } => self.on_share_started(generation, result),
+            Internal::ShareStarted {
+                generation,
+                participant,
+                result,
+            } => self.on_share_started(generation, participant, result),
+            Internal::MicPublished { generation, result } => {
+                if generation != self.generation {
+                    return;
+                }
+                self.mic_publishing = false;
+                match result {
+                    Ok(publication) => {
+                        info!("microphone republished");
+                        if let Some(s) = &mut self.session {
+                            s.mic = Some(publication);
+                        }
+                        self.apply_local_voice();
+                    }
+                    Err(e) => {
+                        warn!("republishing microphone failed: {e:#}");
+                        self.emit(Event::Notice(format!("重连后麦克风未能恢复：{e:#}")));
+                    }
+                }
+            }
             Internal::AttributesDenied(e) => {
                 if !self.attributes_denied {
                     self.attributes_denied = true;
@@ -966,7 +1228,7 @@ impl Actor {
         self.connection = Connection::Connected;
         let remotes = j.room.remote_participants();
         self.session = Some(Session {
-            room: j.room,
+            room: Arc::new(j.room),
             events: j.events,
             mic: j.mic,
         });
@@ -981,7 +1243,7 @@ impl Actor {
             self.refresh_remote(p);
         }
         self.apply_local_voice();
-        self.sync_deafened_attribute();
+        self.sync_deafened_attribute(false);
         self.dirty = true;
         if !rejoined {
             self.cue(Cue::SelfJoin);
@@ -1005,7 +1267,7 @@ impl Actor {
             .collect();
         for identity in gone {
             self.participants.remove(&identity);
-            if self.watching.contains_key(&identity) {
+            if self.watching.contains(&identity) {
                 self.unwatch(&identity, false);
             }
         }
@@ -1018,6 +1280,54 @@ impl Actor {
             self.refresh_remote(p);
         }
         self.refresh_local();
+        self.verify_local_publications();
+        // A full reconnect makes us a new participant without our attributes.
+        self.sync_deafened_attribute(self.local.deafened);
+    }
+
+    /// After a full reconnect the SDK republishes our tracks but still reports
+    /// `Reconnected` when that fails: put the microphone back and stop a share
+    /// that is no longer published.
+    fn verify_local_publications(&mut self) {
+        let Some(s) = &mut self.session else { return };
+        let sources: Vec<TrackSource> = s
+            .room
+            .local_participant()
+            .track_publications()
+            .values()
+            .map(|p| p.source())
+            .collect();
+        if !sources.contains(&TrackSource::Microphone) {
+            if s.mic.take().is_some() {
+                warn!("microphone publication missing after reconnect");
+                self.refresh_local();
+            }
+            self.republish_mic();
+        }
+        if matches!(self.share, Share::Live(_)) && !sources.contains(&TrackSource::Screenshare) {
+            warn!("screen share publication missing after reconnect");
+            self.emit(Event::Notice("重连后直播未能恢复，已停止直播".into()));
+            self.stop_share(Some(ShareEnd::Error("重连后未能重新发布直播".into())));
+        }
+    }
+
+    fn republish_mic(&mut self) {
+        if self.mic_publishing {
+            return;
+        }
+        let (Some(s), Some(v)) = (&self.session, &self.voice) else {
+            return;
+        };
+        let lp = s.room.local_participant();
+        let source = v.mic_source();
+        let muted = self.local.mic_muted();
+        let generation = self.generation;
+        let tx = self.internal_tx.clone();
+        self.mic_publishing = true;
+        self.rt.spawn(async move {
+            let result = publish_mic(&lp, source, muted).await;
+            let _ = tx.send(Internal::MicPublished { generation, result });
+        });
     }
 
     fn schedule_rejoin(&mut self) {
@@ -1045,11 +1355,14 @@ impl Actor {
                 let identity = p.identity().to_string();
                 self.participants.remove(&identity);
                 self.active_speakers.remove(&identity);
-                if let Some(v) = &self.voice {
-                    v.remove_remote(&key(&identity, StreamKind::Voice));
-                    v.remove_remote(&key(&identity, StreamKind::ScreenAudio));
+                for kind in [StreamKind::Voice, StreamKind::ScreenAudio] {
+                    let k = key(&identity, kind);
+                    self.audio_routes.remove(&k);
+                    if let Some(v) = &self.voice {
+                        v.remove_remote(&k);
+                    }
                 }
-                if self.watching.remove(&identity).is_some() {
+                if self.watching.end(&identity) {
                     self.emit(Event::WatchEnded { identity });
                 }
                 if self.connection == Connection::Connected {
@@ -1064,13 +1377,16 @@ impl Actor {
                 let identity = participant.identity().to_string();
                 match publication.source() {
                     TrackSource::Screenshare => {
-                        self.cue(Cue::StreamStart);
-                        if self.watching.contains_key(&identity) {
+                        // The SDK replays publications after a full reconnect: no cue.
+                        if self.connection == Connection::Connected {
+                            self.cue(Cue::StreamStart);
+                        }
+                        if self.watching.contains(&identity) {
                             publication.set_subscribed(true);
                         }
                     }
                     TrackSource::ScreenshareAudio => {
-                        if self.watching.contains_key(&identity) {
+                        if self.watching.contains(&identity) {
                             publication.set_subscribed(true);
                         }
                     }
@@ -1085,8 +1401,11 @@ impl Actor {
             } => {
                 let identity = participant.identity().to_string();
                 if publication.source() == TrackSource::Screenshare {
-                    self.cue(Cue::StreamStop);
-                    self.unwatch(&identity, false);
+                    if self.connection == Connection::Connected {
+                        self.cue(Cue::StreamStop);
+                    }
+                    // Also drops the subscription to its ScreenshareAudio.
+                    self.unwatch(&identity, true);
                 }
                 self.refresh_remote(&participant);
             }
@@ -1101,12 +1420,20 @@ impl Actor {
                 ..
             } => {
                 let identity = participant.identity().to_string();
-                if let Some(v) = &self.voice {
-                    match publication.source() {
-                        TrackSource::ScreenshareAudio => v.remove_remote(&key(&identity, StreamKind::ScreenAudio)),
-                        s if is_mic(s, publication.kind()) => v.remove_remote(&key(&identity, StreamKind::Voice)),
-                        _ => {}
+                let sid = publication.sid().to_string();
+                match (publication.kind(), publication.source()) {
+                    (TrackKind::Audio, source) => {
+                        let k = key(&identity, audio_kind(source));
+                        if self.audio_routes.unsubscribed(&k, &sid)
+                            && let Some(v) = &self.voice
+                        {
+                            v.remove_remote(&k);
+                        }
                     }
+                    (TrackKind::Video, TrackSource::Screenshare) if self.watching.is_attached(&identity, &sid) => {
+                        self.unwatch(&identity, true);
+                    }
+                    _ => {}
                 }
             }
             RoomEvent::TrackSubscriptionFailed {
@@ -1179,18 +1506,19 @@ impl Actor {
         participant: RemoteParticipant,
     ) {
         let identity = participant.identity().to_string();
-        let watched = self.watching.contains_key(&identity);
+        let sid = publication.sid().to_string();
+        let watched = self.watching.contains(&identity);
         match (track, publication.source()) {
-            (RemoteTrack::Audio(a), TrackSource::ScreenshareAudio) => {
-                if !watched {
+            (RemoteTrack::Audio(a), source) => {
+                let kind = audio_kind(source);
+                if kind == StreamKind::ScreenAudio && !watched {
                     publication.set_subscribed(false);
-                } else if let Some(v) = &self.voice {
-                    v.add_remote(key(&identity, StreamKind::ScreenAudio), a);
-                }
-            }
-            (RemoteTrack::Audio(a), _) => {
-                if let Some(v) = &self.voice {
-                    v.add_remote(key(&identity, StreamKind::Voice), a);
+                } else {
+                    let k = key(&identity, kind);
+                    self.audio_routes.subscribed(k.clone(), &sid);
+                    if let Some(v) = &self.voice {
+                        v.add_remote(k, a);
+                    }
                 }
             }
             (RemoteTrack::Video(v), TrackSource::Screenshare) => {
@@ -1199,7 +1527,7 @@ impl Actor {
                     return;
                 }
                 let video = RemoteVideo::start(v, &self.rt);
-                self.watching.insert(identity.clone(), Some(video.clone()));
+                self.watching.attach(&identity, &sid, video.clone());
                 self.emit(Event::WatchStarted { identity, video });
             }
             (RemoteTrack::Video(_), _) => publication.set_subscribed(false),
@@ -1213,10 +1541,13 @@ impl Actor {
         }
         warn!("disconnected: {reason:?}");
         // The connection is gone; a running share is lost with it.
-        if let Share::Live(_) | Share::Starting = self.share {
-            self.stop_share(Some(ShareEnd::Error("连接中断".into())));
-        }
-        self.teardown_session();
+        let share = match self.share {
+            Share::Live(_) | Share::Starting => self.end_share(Some(ShareEnd::Error("连接中断".into()))),
+            Share::Off => None,
+        };
+        let room = self.teardown_session();
+        let participant = room.as_ref().map(|r| r.local_participant());
+        self.spawn_cleanup(share, participant, room);
         if self.target.is_some() && should_rejoin(reason) {
             self.schedule_rejoin();
         } else {
@@ -1249,7 +1580,7 @@ impl Actor {
         );
         let old = self.participants.get(&identity);
         info.speaking = old.is_some_and(|o| o.speaking) && !info.mic_muted;
-        info.watched = self.watching.contains_key(&identity);
+        info.watched = self.watching.contains(&identity);
         let name_changed = old.is_none_or(|o| o.name != info.name);
         if name_changed && let Some(v) = &self.voice {
             self.apply_volumes_to(v, &info);
@@ -1329,15 +1660,9 @@ impl Actor {
         {
             self.emit(Event::Error(format!("音频设备出错：{e}")));
         }
-        // Drop decoders whose track ended without an unpublish event.
-        let ended: Vec<String> = self
-            .watching
-            .iter()
-            .filter(|(_, v)| v.as_ref().is_some_and(|v| v.is_ended()))
-            .map(|(k, _)| k.clone())
-            .collect();
-        for identity in ended {
-            self.unwatch(&identity, false);
+        // Drop decoders whose track ended without an unsubscribe event.
+        for identity in self.watching.ended() {
+            self.unwatch(&identity, true);
         }
     }
 
@@ -1353,7 +1678,7 @@ impl Actor {
     }
 
     fn watch(&mut self, identity: String) {
-        if self.watching.contains_key(&identity) {
+        if self.watching.contains(&identity) {
             return;
         }
         let Some(p) = self.find_remote(&identity) else { return };
@@ -1361,7 +1686,7 @@ impl Actor {
         if !pubs.iter().any(|t| t.source() == TrackSource::Screenshare) {
             return;
         }
-        self.watching.insert(identity.clone(), None);
+        self.watching.begin(&identity);
         for t in &pubs {
             if matches!(t.source(), TrackSource::Screenshare | TrackSource::ScreenshareAudio) {
                 t.set_subscribed(true);
@@ -1379,11 +1704,13 @@ impl Actor {
     }
 
     fn unwatch(&mut self, identity: &str, unsubscribe: bool) {
-        if self.watching.remove(identity).is_none() {
+        if !self.watching.end(identity) {
             return;
         }
+        let k = key(identity, StreamKind::ScreenAudio);
+        self.audio_routes.remove(&k);
         if let Some(v) = &self.voice {
-            v.remove_remote(&key(identity, StreamKind::ScreenAudio));
+            v.remove_remote(&k);
         }
         if let Some(p) = self.find_remote(identity) {
             if unsubscribe {
@@ -1416,13 +1743,17 @@ impl Actor {
         let tx = self.internal_tx.clone();
         self.rt.spawn(async move {
             let result = ScreenShare::start(&lp, opts).await;
-            let _ = tx.send(Internal::ShareStarted { generation, result });
+            let _ = tx.send(Internal::ShareStarted {
+                generation,
+                participant: lp,
+                result,
+            });
         });
         self.share = Share::Starting;
         self.dirty = true;
     }
 
-    fn on_share_started(&mut self, generation: u64, result: Result<ScreenShare>) {
+    fn on_share_started(&mut self, generation: u64, participant: LocalParticipant, result: Result<ScreenShare>) {
         let wanted = generation == self.generation && matches!(self.share, Share::Starting);
         match result {
             Ok(share) if wanted => {
@@ -1437,7 +1768,7 @@ impl Actor {
             }
             Ok(share) => {
                 // Cancelled (stop or leave) while starting.
-                self.stop_screen_share(share);
+                self.spawn_cleanup(Some(share), Some(participant), None);
             }
             Err(e) => {
                 if wanted {
@@ -1452,33 +1783,27 @@ impl Actor {
         self.dirty = true;
     }
 
-    fn stop_share(&mut self, reason: Option<ShareEnd>) {
-        match std::mem::replace(&mut self.share, Share::Off) {
-            Share::Off => return,
-            Share::Starting => {}
+    /// Marks the share stopped (event, cue) and hands back a live share for
+    /// the caller to stop.
+    fn end_share(&mut self, reason: Option<ShareEnd>) -> Option<ScreenShare> {
+        let share = match std::mem::replace(&mut self.share, Share::Off) {
+            Share::Off => return None,
+            Share::Starting => None,
             Share::Live(share) => {
-                self.stop_screen_share(*share);
                 self.cue(Cue::StreamStop);
+                Some(*share)
             }
-        }
+        };
         self.emit(Event::ShareStopped { reason });
         self.refresh_local();
         self.dirty = true;
+        share
     }
 
-    fn stop_screen_share(&self, share: ScreenShare) {
-        match &self.session {
-            Some(s) => {
-                let lp = s.room.local_participant();
-                self.rt.spawn(async move {
-                    if let Err(e) = share.stop(&lp).await {
-                        warn!("stopping share: {e:#}");
-                    }
-                });
-            }
-            // No room left to unpublish from; dropping stops capture.
-            None => drop(share),
-        }
+    fn stop_share(&mut self, reason: Option<ShareEnd>) {
+        let share = self.end_share(reason);
+        let participant = self.session.as_ref().map(|s| s.room.local_participant());
+        self.spawn_cleanup(share, participant, None);
     }
 
     fn on_share_ended(&mut self, end: ShareEnd) {
@@ -1497,13 +1822,28 @@ impl Actor {
             self.emit(Event::Error("尚未连接到房间，消息未发送".into()));
             return;
         };
-        let lp = s.room.local_participant();
+        if self.connection != Connection::Connected {
+            self.emit(Event::Error("正在重新连接，消息未发送".into()));
+            return;
+        }
+        // `send_text` unwraps the SDK session, which lives as long as the
+        // `Room`: keep the room alive until the send finished.
+        let room = s.room.clone();
         let tx = self.internal_tx.clone();
         let events = self.events.clone();
         let identity = self.local_identity.clone();
-        let name = display_name(&lp.name(), &identity);
+        let name = display_name(&room.local_participant().name(), &identity);
         self.rt.spawn(async move {
-            match lp.send_text(&text, SendTextOptions::new_with_topic(CHAT_TOPIC)).await {
+            let lp = room.local_participant();
+            let sent = tokio::time::timeout(
+                Duration::from_secs(10),
+                lp.send_text(&text, SendTextOptions::new_with_topic(CHAT_TOPIC)),
+            )
+            .await
+            .map_err(|_| "发送超时".to_string())
+            .and_then(|r| r.map_err(|e| e.to_string()));
+            drop(room);
+            match sent {
                 Ok(info) => {
                     let _ = tx.send(Internal::ChatSent(ChatMessage {
                         id: info.id,
@@ -1573,28 +1913,9 @@ async fn connect(
 
     let mut mic = None;
     if let Some(source) = mic_source {
-        let track = LocalAudioTrack::create_audio_track("microphone", RtcAudioSource::Native(source));
-        match room
-            .local_participant()
-            .publish_track(
-                LocalTrack::Audio(track),
-                TrackPublishOptions {
-                    source: TrackSource::Microphone,
-                    audio_encoding: Some(AudioEncoding { max_bitrate: 64_000 }),
-                    dtx: true,
-                    red: true,
-                    ..Default::default()
-                },
-            )
-            .await
-        {
-            Ok(publication) => {
-                if mic_muted {
-                    publication.mute();
-                }
-                mic = Some(publication);
-            }
-            Err(e) => warn!("publishing microphone failed: {e}"),
+        match publish_mic(&room.local_participant(), source, mic_muted).await {
+            Ok(publication) => mic = Some(publication),
+            Err(e) => warn!("publishing microphone failed: {e:#}"),
         }
     }
     Ok(Joined {
@@ -1609,8 +1930,34 @@ async fn connect(
     })
 }
 
+async fn publish_mic(
+    lp: &LocalParticipant,
+    source: livekit::webrtc::audio_source::native::NativeAudioSource,
+    muted: bool,
+) -> Result<LocalTrackPublication> {
+    let track = LocalAudioTrack::create_audio_track("microphone", RtcAudioSource::Native(source));
+    let options = TrackPublishOptions {
+        source: TrackSource::Microphone,
+        audio_encoding: Some(AudioEncoding { max_bitrate: 64_000 }),
+        dtx: true,
+        red: true,
+        ..Default::default()
+    };
+    let publication = tokio::time::timeout(
+        Duration::from_secs(10),
+        lp.publish_track(LocalTrack::Audio(track), options),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("发布麦克风超时"))??;
+    if muted {
+        publication.mute();
+    }
+    Ok(publication)
+}
+
 #[cfg(test)]
 mod tests {
+
     use super::*;
 
     #[test]
@@ -1732,5 +2079,115 @@ mod tests {
         sort_participants(&mut list);
         let ids: Vec<&str> = list.iter().map(|p| p.identity.as_str()).collect();
         assert_eq!(ids, ["2", "1", "3"]);
+    }
+
+    fn pk(identity: &str, kind: StreamKind) -> PlaybackKey {
+        key(identity, kind)
+    }
+
+    #[test]
+    fn audio_routes_match_sid() {
+        let mut r = AudioRoutes::default();
+        let mic = pk("bob", StreamKind::Voice);
+        r.subscribed(mic.clone(), "TR_old");
+        // Republish: the new track is subscribed before the old one goes.
+        r.subscribed(mic.clone(), "TR_new");
+        assert!(
+            !r.unsubscribed(&mic, "TR_old"),
+            "stale SID must not remove the new track"
+        );
+        assert!(r.unsubscribed(&mic, "TR_new"));
+        assert!(!r.unsubscribed(&mic, "TR_new"), "already removed");
+
+        // Keys are independent per identity and stream kind.
+        let screen = pk("bob", StreamKind::ScreenAudio);
+        r.subscribed(mic.clone(), "TR_a");
+        r.subscribed(screen.clone(), "TR_b");
+        assert!(!r.unsubscribed(&screen, "TR_a"));
+        r.remove(&screen);
+        assert!(!r.unsubscribed(&screen, "TR_b"));
+        r.clear();
+        assert!(!r.unsubscribed(&mic, "TR_a"));
+    }
+
+    #[test]
+    fn audio_kind_is_consistent() {
+        assert_eq!(audio_kind(TrackSource::ScreenshareAudio), StreamKind::ScreenAudio);
+        assert_eq!(audio_kind(TrackSource::Microphone), StreamKind::Voice);
+        assert_eq!(audio_kind(TrackSource::Unknown), StreamKind::Voice);
+    }
+
+    #[derive(Default)]
+    struct FakeDecoder(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+    impl FakeDecoder {
+        fn ended(&self) -> bool {
+            self.0.load(std::sync::atomic::Ordering::SeqCst)
+        }
+        fn handle(&self) -> Self {
+            Self(self.0.clone())
+        }
+    }
+
+    impl Decoder for FakeDecoder {
+        fn end(&self) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        fn is_ended(&self) -> bool {
+            self.ended()
+        }
+    }
+
+    #[test]
+    fn watch_unwatch_ends_decoder() {
+        let mut w = Watches::<FakeDecoder>::default();
+        assert!(w.begin("bob"));
+        assert!(!w.begin("bob"));
+        assert!(w.contains("bob"));
+        // A late unsubscribe before the video arrived is not ours.
+        assert!(!w.is_attached("bob", "TR_v"));
+
+        let d = FakeDecoder::default();
+        assert!(w.attach("bob", "TR_v", d.handle()));
+        assert!(w.is_attached("bob", "TR_v"));
+        assert!(!w.is_attached("bob", "TR_other"));
+        assert!(w.ended().is_empty());
+
+        assert!(w.end("bob"));
+        assert!(d.ended(), "unwatch must end the decoder");
+        assert!(!w.contains("bob"));
+        assert!(!w.end("bob"));
+    }
+
+    #[test]
+    fn watch_replace_and_end_all() {
+        let mut w = Watches::<FakeDecoder>::default();
+        // Not watched: the decoder is ended right away and not stored.
+        let stray = FakeDecoder::default();
+        assert!(!w.attach("carol", "TR_x", stray.handle()));
+        assert!(stray.ended());
+        assert!(!w.contains("carol"));
+
+        w.begin("bob");
+        let first = FakeDecoder::default();
+        let second = FakeDecoder::default();
+        w.attach("bob", "TR_1", first.handle());
+        w.attach("bob", "TR_2", second.handle());
+        assert!(first.ended(), "replaced decoder must be ended");
+        assert!(!second.ended());
+        assert!(!w.is_attached("bob", "TR_1"));
+
+        // A decoder that ended on its own is reported once polled.
+        w.begin("dave");
+        let third = FakeDecoder::default();
+        w.attach("dave", "TR_3", third.handle());
+        third.end();
+        assert_eq!(w.ended(), vec!["dave".to_string()]);
+
+        let mut ids = w.end_all();
+        ids.sort();
+        assert_eq!(ids, ["bob", "dave"]);
+        assert!(second.ended());
+        assert!(w.ended().is_empty());
     }
 }
