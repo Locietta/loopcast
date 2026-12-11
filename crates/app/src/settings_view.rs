@@ -1,0 +1,673 @@
+//! Settings dialog: 语音 / 直播 / 快捷键 / 常规. Every change is emitted as a
+//! full `Settings` copy; the app applies it live and persists it.
+
+use std::time::Duration;
+
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::select::{Select, SelectEvent, SelectState};
+use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
+use gpui_kit::component::switch::Switch;
+use gpui_kit::component::tab::{Tab, TabBar};
+use gpui_kit::component::{ActiveTheme, IndexPath, Sizable, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use loopcast_core::room::{Command, RoomClient};
+use loopcast_core::settings::{HotkeySettings, Settings, VoiceMode};
+use loopcast_core::voice::{self, AudioDevice};
+
+use crate::presets::{PRESETS, preset_index};
+use crate::shell;
+
+type Choice = Entity<SelectState<Vec<SharedString>>>;
+
+pub enum SettingsEvent {
+    Changed { settings: Settings, persist: bool },
+}
+
+impl EventEmitter<SettingsEvent> for SettingsView {}
+
+const MODES: [(VoiceMode, &str); 3] = [
+    (VoiceMode::VoiceActivity, "自由麦（按音量自动开麦）"),
+    (VoiceMode::PushToTalk, "按键说话"),
+    (VoiceMode::AlwaysOn, "常开"),
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HotkeyField {
+    Mute,
+    Deafen,
+    Ptt,
+}
+
+impl HotkeyField {
+    fn get(self, h: &HotkeySettings) -> Option<String> {
+        match self {
+            HotkeyField::Mute => h.toggle_mute.clone(),
+            HotkeyField::Deafen => h.toggle_deafen.clone(),
+            HotkeyField::Ptt => h.push_to_talk.clone(),
+        }
+    }
+
+    fn set(self, h: &mut HotkeySettings, v: Option<String>) {
+        match self {
+            HotkeyField::Mute => h.toggle_mute = v,
+            HotkeyField::Deafen => h.toggle_deafen = v,
+            HotkeyField::Ptt => h.push_to_talk = v,
+        }
+    }
+}
+
+/// Accelerator string such as `Ctrl+Shift+M` from a gpui keystroke; `None`
+/// for a lone modifier.
+pub fn accelerator(k: &Keystroke) -> Option<String> {
+    let key = k.key.as_str();
+    if matches!(key, "control" | "shift" | "alt" | "platform" | "function" | "") {
+        return None;
+    }
+    let mut parts: Vec<String> = Vec::new();
+    let m = &k.modifiers;
+    if m.control {
+        parts.push("Ctrl".into());
+    }
+    if m.alt {
+        parts.push("Alt".into());
+    }
+    if m.shift {
+        parts.push("Shift".into());
+    }
+    if m.platform {
+        parts.push("Win".into());
+    }
+    let mut chars = key.chars();
+    let first = chars.next()?;
+    parts.push(first.to_uppercase().chain(chars).collect());
+    Some(parts.join("+"))
+}
+
+pub struct SettingsView {
+    settings: Settings,
+    client: RoomClient,
+    tab: usize,
+
+    inputs: Vec<AudioDevice>,
+    outputs: Vec<AudioDevice>,
+    input_select: Choice,
+    output_select: Choice,
+    mode_select: Choice,
+    gain: Entity<SliderState>,
+    threshold: Entity<SliderState>,
+    level: f32,
+
+    preset_select: Choice,
+    encoder_select: Choice,
+    encoders: Vec<String>,
+    bitrate: Entity<InputState>,
+
+    capturing: Option<HotkeyField>,
+    hotkey_error: Option<SharedString>,
+    capture_focus: FocusHandle,
+
+    meet: Entity<InputState>,
+    name: Entity<InputState>,
+
+    _subs: Vec<Subscription>,
+    _tasks: Vec<Task<()>>,
+}
+
+fn select(labels: Vec<SharedString>, ix: usize, window: &mut Window, cx: &mut App) -> Choice {
+    cx.new(|cx| SelectState::new(labels, Some(IndexPath::new(ix)), window, cx))
+}
+
+fn selected(s: &Choice, cx: &App) -> usize {
+    s.read(cx).selected_index(cx).map(|i| i.row).unwrap_or(0)
+}
+
+impl SettingsView {
+    pub fn new(settings: Settings, client: RoomClient, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let v = &settings.voice;
+        let input_select = select(vec!["系统默认".into()], 0, window, cx);
+        let output_select = select(vec!["系统默认".into()], 0, window, cx);
+        let mode_ix = MODES.iter().position(|(m, _)| *m == v.mode).unwrap_or(0);
+        let mode_select = select(MODES.iter().map(|(_, l)| (*l).into()).collect(), mode_ix, window, cx);
+        let gain = cx.new(|_| {
+            SliderState::new()
+                .min(0.0)
+                .max(200.0)
+                .step(5.0)
+                .default_value(v.input_gain * 100.0)
+        });
+        let threshold = cx.new(|_| {
+            SliderState::new()
+                .min(-80.0)
+                .max(-10.0)
+                .step(1.0)
+                .default_value(v.vad_threshold_db)
+        });
+        let preset_select = select(
+            PRESETS.iter().map(|p| p.title.into()).collect(),
+            preset_index(&settings.share.profile),
+            window,
+            cx,
+        );
+        let encoder_select = select(vec!["自动".into()], 0, window, cx);
+        let bitrate = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("按画质自动")
+                .default_value(settings.share.bitrate_mbps.map(|b| b.to_string()).unwrap_or_default())
+        });
+        let meet = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("https://meet.example.com")
+                .default_value(settings.meet_url.clone())
+        });
+        let name = cx.new(|cx| InputState::new(window, cx).default_value(settings.display_name.clone()));
+
+        let mut subs = Vec::new();
+        subs.push(cx.subscribe_in(&input_select, window, |this, _, _: &SelectEvent<Vec<SharedString>>, _, cx| {
+            let ix = selected(&this.input_select, cx);
+            this.settings.voice.input_device = ix.checked_sub(1).and_then(|i| this.inputs.get(i)).map(|d| d.id.clone());
+            this.changed(true, cx);
+        }));
+        subs.push(cx.subscribe_in(&output_select, window, |this, _, _: &SelectEvent<Vec<SharedString>>, _, cx| {
+            let ix = selected(&this.output_select, cx);
+            this.settings.voice.output_device =
+                ix.checked_sub(1).and_then(|i| this.outputs.get(i)).map(|d| d.id.clone());
+            this.changed(true, cx);
+        }));
+        subs.push(cx.subscribe_in(&mode_select, window, |this, _, _: &SelectEvent<Vec<SharedString>>, _, cx| {
+            this.settings.voice.mode = MODES[selected(&this.mode_select, cx).min(MODES.len() - 1)].0;
+            this.changed(true, cx);
+        }));
+        subs.push(cx.subscribe(&gain, |this, _, ev: &SliderEvent, cx| {
+            let (v, persist) = slider_value(ev);
+            this.settings.voice.input_gain = v / 100.0;
+            this.changed(persist, cx);
+        }));
+        subs.push(cx.subscribe(&threshold, |this, _, ev: &SliderEvent, cx| {
+            let (v, persist) = slider_value(ev);
+            this.settings.voice.vad_threshold_db = v;
+            this.changed(persist, cx);
+        }));
+        subs.push(cx.subscribe_in(&preset_select, window, |this, _, _: &SelectEvent<Vec<SharedString>>, _, cx| {
+            let ix = selected(&this.preset_select, cx).min(PRESETS.len() - 1);
+            this.settings.share.profile = PRESETS[ix].key.to_string();
+            this.changed(true, cx);
+        }));
+        subs.push(cx.subscribe_in(&encoder_select, window, |this, _, _: &SelectEvent<Vec<SharedString>>, _, cx| {
+            let ix = selected(&this.encoder_select, cx);
+            this.settings.share.encoder = ix.checked_sub(1).and_then(|i| this.encoders.get(i)).cloned();
+            this.changed(true, cx);
+        }));
+        subs.push(cx.subscribe_in(&bitrate, window, |this, input, ev: &InputEvent, _, cx| {
+            if matches!(ev, InputEvent::Blur | InputEvent::PressEnter { .. }) {
+                let text = input.read(cx).value().trim().to_string();
+                this.settings.share.bitrate_mbps =
+                    text.parse::<f32>().ok().filter(|v| (0.5..=50.0).contains(v));
+                this.changed(true, cx);
+            }
+        }));
+        subs.push(cx.subscribe_in(&meet, window, |this, input, ev: &InputEvent, _, cx| {
+            if matches!(ev, InputEvent::Blur | InputEvent::PressEnter { .. }) {
+                this.settings.meet_url = input.read(cx).value().trim().trim_end_matches('/').to_string();
+                this.changed(true, cx);
+            }
+        }));
+        subs.push(cx.subscribe_in(&name, window, |this, input, ev: &InputEvent, _, cx| {
+            if matches!(ev, InputEvent::Blur | InputEvent::PressEnter { .. }) {
+                let name = input.read(cx).value().trim().to_string();
+                if !name.is_empty() {
+                    this.settings.display_name = name;
+                    this.changed(true, cx);
+                }
+            }
+        }));
+
+        let tasks = vec![Self::load_devices(window, cx), Self::poll_meter(cx)];
+        Self {
+            settings,
+            client,
+            tab: 0,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            input_select,
+            output_select,
+            mode_select,
+            gain,
+            threshold,
+            level: 0.0,
+            preset_select,
+            encoder_select,
+            encoders: Vec::new(),
+            bitrate,
+            capturing: None,
+            hotkey_error: None,
+            capture_focus: cx.focus_handle(),
+            meet,
+            name,
+            _subs: subs,
+            _tasks: tasks,
+        }
+    }
+
+    /// Device and encoder enumeration off the UI thread.
+    fn load_devices(window: &mut Window, cx: &mut Context<Self>) -> Task<()> {
+        let work = cx.background_spawn(async move {
+            let inputs = voice::input_devices().unwrap_or_else(|e| {
+                log::warn!("input devices: {e:#}");
+                Vec::new()
+            });
+            let outputs = voice::output_devices().unwrap_or_else(|e| {
+                log::warn!("output devices: {e:#}");
+                Vec::new()
+            });
+            let encoders: Vec<String> = loopcast_core::encoder::hardware_h264_encoders()
+                .map(|l| l.into_iter().map(|e| e.name).collect())
+                .unwrap_or_default();
+            (inputs, outputs, encoders)
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let (inputs, outputs, encoders) = work.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                let fill = |first: &'static str,
+                            list: &[String],
+                            current: Option<&str>,
+                            sel: &Choice,
+                            window: &mut Window,
+                            cx: &mut App| {
+                    let mut labels = vec![SharedString::from(first)];
+                    labels.extend(list.iter().map(|s| SharedString::from(s.clone())));
+                    let ix = current.and_then(|c| list.iter().position(|s| s == c)).map(|i| i + 1).unwrap_or(0);
+                    sel.update(cx, |s, cx| {
+                        s.set_items(labels, window, cx);
+                        s.set_selected_index(Some(IndexPath::new(ix)), window, cx);
+                    });
+                };
+                let names = |d: &[AudioDevice]| -> Vec<String> {
+                    d.iter()
+                        .map(|d| if d.is_default { format!("{}（默认）", d.name) } else { d.name.clone() })
+                        .collect()
+                };
+                let id_name = |d: &[AudioDevice], id: &Option<String>| -> Option<String> {
+                    let id = id.as_ref()?;
+                    let i = d.iter().position(|x| &x.id == id)?;
+                    names(d).get(i).cloned()
+                };
+                let cur_in = id_name(&inputs, &this.settings.voice.input_device);
+                let cur_out = id_name(&outputs, &this.settings.voice.output_device);
+                fill("系统默认", &names(&inputs), cur_in.as_deref(), &this.input_select, window, cx);
+                fill("系统默认", &names(&outputs), cur_out.as_deref(), &this.output_select, window, cx);
+                let cur_enc = this.settings.share.encoder.clone();
+                fill("自动", &encoders, cur_enc.as_deref(), &this.encoder_select, window, cx);
+                this.inputs = inputs;
+                this.outputs = outputs;
+                this.encoders = encoders;
+                cx.notify();
+            });
+        })
+    }
+
+    fn poll_meter(cx: &mut Context<Self>) -> Task<()> {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(50)).await;
+                let ok = this.update(cx, |this, cx| {
+                    let level = this.client.voice().map(|v| v.input_level()).unwrap_or(0.0);
+                    if (level - this.level).abs() > 0.005 {
+                        this.level = level;
+                        if this.tab == 0 {
+                            cx.notify();
+                        }
+                    }
+                });
+                if ok.is_err() {
+                    break;
+                }
+            }
+        })
+    }
+
+    fn changed(&mut self, persist: bool, cx: &mut Context<Self>) {
+        cx.emit(SettingsEvent::Changed {
+            settings: self.settings.clone(),
+            persist,
+        });
+        cx.notify();
+    }
+
+    fn on_capture_key(&mut self, ev: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        let Some(field) = self.capturing else { return };
+        cx.stop_propagation();
+        if ev.keystroke.key == "escape" && !ev.keystroke.modifiers.modified() {
+            self.capturing = None;
+            cx.notify();
+            return;
+        }
+        let Some(acc) = accelerator(&ev.keystroke) else { return };
+        match shell::normalize_accelerator(&acc) {
+            Ok(acc) => {
+                field.set(&mut self.settings.hotkeys, Some(acc));
+                self.hotkey_error = None;
+                self.capturing = None;
+                self.changed(true, cx);
+            }
+            Err(e) => {
+                self.hotkey_error = Some(format!("{acc}：{e:#}").into());
+                cx.notify();
+            }
+        }
+    }
+
+    // -- rendering ---------------------------------------------------------------
+
+    fn row(label: &'static str, control: impl IntoElement, cx: &App) -> Div {
+        h_flex()
+            .gap_3()
+            .items_center()
+            .child(
+                div()
+                    .w(px(120.))
+                    .flex_none()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(label),
+            )
+            .child(div().flex_1().min_w_0().child(control))
+    }
+
+    fn switch(
+        id: &'static str,
+        label: &'static str,
+        checked: bool,
+        cx: &mut Context<Self>,
+        set: fn(&mut Settings, bool),
+    ) -> impl IntoElement + use<> {
+        let entity = cx.entity().downgrade();
+        Switch::new(id).label(label).checked(checked).on_click(move |v, _, cx| {
+            let v = *v;
+            let _ = entity.update(cx, |this, cx| {
+                set(&mut this.settings, v);
+                this.changed(true, cx);
+            });
+        })
+    }
+
+    fn render_voice(&mut self, cx: &mut Context<Self>) -> Div {
+        let t = cx.theme().clone();
+        let v = self.settings.voice.clone();
+        let db = if self.level > 0.0 {
+            (20.0 * self.level.log10()).max(-80.0)
+        } else {
+            -80.0
+        };
+        let to_pos = |db: f32| ((db + 80.0) / 80.0).clamp(0.0, 1.0);
+        let over = db >= v.vad_threshold_db;
+        let meter_w = 360.0;
+        let meter = div()
+            .relative()
+            .w(px(meter_w))
+            .h(px(8.))
+            .rounded_full()
+            .bg(t.muted)
+            .child(
+                div()
+                    .h_full()
+                    .rounded_full()
+                    .w(px(meter_w * to_pos(db)))
+                    .bg(if over { t.success } else { t.muted_foreground }),
+            )
+            .when(v.mode == VoiceMode::VoiceActivity, |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .top(px(-3.))
+                        .left(px(meter_w * to_pos(v.vad_threshold_db)))
+                        .w(px(2.))
+                        .h(px(14.))
+                        .bg(t.foreground),
+                )
+            });
+        let mic_test = self.client.state().mic_test;
+        v_flex()
+            .gap_3()
+            .child(Self::row("输入设备", Select::new(&self.input_select), cx))
+            .child(Self::row("输出设备", Select::new(&self.output_select), cx))
+            .child(Self::row(
+                "输入音量",
+                h_flex()
+                    .gap_2()
+                    .child(div().flex_1().child(Slider::new(&self.gain)))
+                    .child(div().w(px(48.)).text_sm().child(format!("{:.0}%", v.input_gain * 100.0))),
+                cx,
+            ))
+            .child(Self::row("发言模式", Select::new(&self.mode_select), cx))
+            .when(v.mode == VoiceMode::VoiceActivity, |d| {
+                d.child(Self::row(
+                    "开麦阈值",
+                    h_flex()
+                        .gap_2()
+                        .child(div().flex_1().child(Slider::new(&self.threshold)))
+                        .child(div().w(px(64.)).text_sm().child(format!("{:.0} dB", v.vad_threshold_db))),
+                    cx,
+                ))
+            })
+            .when(v.mode == VoiceMode::PushToTalk, |d| {
+                d.child(Self::row(
+                    "",
+                    div()
+                        .text_xs()
+                        .text_color(t.muted_foreground)
+                        .child("按键在「快捷键」里设置，游戏全屏时也有效。"),
+                    cx,
+                ))
+            })
+            .child(Self::row("输入电平", meter, cx))
+            .child(Self::row(
+                "麦克风测试",
+                h_flex()
+                    .gap_2()
+                    .child(
+                        Button::new("mic-test")
+                            .small()
+                            .when(mic_test, |b| b.danger())
+                            .label(if mic_test { "停止测试" } else { "开始测试" })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.client.send(Command::SetMicTest(!mic_test));
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(t.muted_foreground)
+                            .child("测试时会听到自己处理后的声音（不会发给别人）"),
+                    ),
+                cx,
+            ))
+            .child(Self::row(
+                "音频处理",
+                v_flex()
+                    .gap_2()
+                    .child(Self::switch("aec", "回声消除", v.echo_cancellation, cx, |s, v| {
+                        s.voice.echo_cancellation = v
+                    }))
+                    .child(Self::switch("ns", "降噪", v.noise_suppression, cx, |s, v| {
+                        s.voice.noise_suppression = v
+                    }))
+                    .child(Self::switch("agc", "自动增益", v.auto_gain_control, cx, |s, v| {
+                        s.voice.auto_gain_control = v
+                    })),
+                cx,
+            ))
+    }
+
+    fn render_share(&mut self, cx: &mut Context<Self>) -> Div {
+        let cursor = self.settings.share.cursor;
+        v_flex()
+            .gap_3()
+            .child(Self::row("默认画质", Select::new(&self.preset_select), cx))
+            .child(Self::row(
+                "码率上限（Mbps）",
+                h_flex()
+                    .gap_2()
+                    .child(div().w(px(160.)).child(Input::new(&self.bitrate)))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("留空按画质自动；0.5–50"),
+                    ),
+                cx,
+            ))
+            .child(Self::row("编码器", Select::new(&self.encoder_select), cx))
+            .child(Self::row(
+                "鼠标指针",
+                Self::switch("cursor", "直播画面中显示鼠标", cursor, cx, |s, v| s.share.cursor = v),
+                cx,
+            ))
+    }
+
+    fn render_hotkeys(&mut self, cx: &mut Context<Self>) -> Div {
+        let t = cx.theme().clone();
+        let field = |this: &mut Self, f: HotkeyField, id: &'static str, cx: &mut Context<Self>| {
+            let capturing = this.capturing == Some(f);
+            let current = f.get(&this.settings.hotkeys);
+            h_flex()
+                .gap_2()
+                .child(
+                    Button::new(id)
+                        .w(px(200.))
+                        .when(capturing, |b| b.primary())
+                        .label(if capturing {
+                            "请按下按键…（Esc 取消）".to_string()
+                        } else {
+                            current.clone().unwrap_or_else(|| "未设置".into())
+                        })
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.capturing = Some(f);
+                            this.hotkey_error = None;
+                            window.focus(&this.capture_focus, cx);
+                            cx.notify();
+                        })),
+                )
+                .when(current.is_some(), |d| {
+                    d.child(
+                        Button::new((id, 1usize))
+                            .ghost()
+                            .small()
+                            .label("清除")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                f.set(&mut this.settings.hotkeys, None);
+                                this.changed(true, cx);
+                            })),
+                    )
+                })
+        };
+        let mute = field(self, HotkeyField::Mute, "hk-mute", cx);
+        let deafen = field(self, HotkeyField::Deafen, "hk-deafen", cx);
+        let ptt = field(self, HotkeyField::Ptt, "hk-ptt", cx);
+        v_flex()
+            .gap_3()
+            .track_focus(&self.capture_focus)
+            .on_key_down(cx.listener(Self::on_capture_key))
+            .child(Self::row("静音 / 取消静音", mute, cx))
+            .child(Self::row("闭麦 / 取消闭麦", deafen, cx))
+            .child(Self::row("按键说话", ptt, cx))
+            .children(
+                self.hotkey_error
+                    .clone()
+                    .map(|e| div().text_sm().text_color(t.danger).child(e)),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(t.muted_foreground)
+                    .child("快捷键在全局生效（其他程序在前台时也能用）。"),
+            )
+    }
+
+    fn render_general(&mut self, cx: &mut Context<Self>) -> Div {
+        let ui = self.settings.ui.clone();
+        v_flex()
+            .gap_3()
+            .child(Self::row("Meet 服务器地址", Input::new(&self.meet), cx))
+            .child(Self::row("昵称", Input::new(&self.name), cx))
+            .child(Self::row(
+                "关闭窗口",
+                Self::switch("tray", "在房间中时最小化到托盘", ui.close_to_tray, cx, |s, v| {
+                    s.ui.close_to_tray = v
+                }),
+                cx,
+            ))
+            .child(Self::row(
+                "提示音",
+                Self::switch(
+                    "sounds",
+                    "进出房间、开关麦、开关直播时播放提示音",
+                    ui.notification_sounds,
+                    cx,
+                    |s, v| s.ui.notification_sounds = v,
+                ),
+                cx,
+            ))
+            .child(Self::row(
+                "日志",
+                Button::new("logs")
+                    .small()
+                    .label("打开日志目录")
+                    .on_click(|_, _, cx| cx.open_with_system(&shell::log_dir())),
+                cx,
+            ))
+    }
+}
+
+fn slider_value(ev: &SliderEvent) -> (f32, bool) {
+    match ev {
+        SliderEvent::Change(v) => (v.start(), false),
+        SliderEvent::Release(v) => (v.start(), true),
+    }
+}
+
+impl Render for SettingsView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let body = match self.tab {
+            0 => self.render_voice(cx),
+            1 => self.render_share(cx),
+            2 => self.render_hotkeys(cx),
+            _ => self.render_general(cx),
+        };
+        v_flex()
+            .gap_4()
+            .child(
+                TabBar::new("settings-tabs")
+                    .underline()
+                    .selected_index(self.tab)
+                    .child(Tab::new().label("语音"))
+                    .child(Tab::new().label("直播"))
+                    .child(Tab::new().label("快捷键"))
+                    .child(Tab::new().label("常规"))
+                    .on_click(cx.listener(|this, ix: &usize, _, cx| {
+                        this.tab = *ix;
+                        this.capturing = None;
+                        cx.notify();
+                    })),
+            )
+            .child(div().min_h(px(380.)).child(body))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::accelerator;
+    use gpui_kit::Keystroke;
+
+    #[test]
+    fn accelerators() {
+        let k = Keystroke::parse("ctrl-shift-m").unwrap();
+        assert_eq!(accelerator(&k).as_deref(), Some("Ctrl+Shift+M"));
+        let k = Keystroke::parse("f13").unwrap();
+        assert_eq!(accelerator(&k).as_deref(), Some("F13"));
+        let k = Keystroke::parse("alt-`").unwrap();
+        assert_eq!(accelerator(&k).as_deref(), Some("Alt+`"));
+    }
+}

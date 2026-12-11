@@ -18,3 +18,8 @@ env_logger.workspace = true
 tokio.workspace = true
 futures = "0.3"
 gpui-kit = "0.13.0"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+image = { version = "0.25", default-features = false }
+smallvec = "1"
+raw-window-handle = "0.6"
+windows.workspace = true
