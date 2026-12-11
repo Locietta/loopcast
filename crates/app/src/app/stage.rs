@@ -209,7 +209,7 @@ impl LoopcastApp {
         } else {
             p.name.clone()
         };
-        el = el.child(self.caption(p, name, h, focused, cx));
+        el = el.child(self.caption(p, name, h, focused, &id, cx));
         // Discord-style ring, drawn over the content so video does not hide it.
         if p.speaking {
             el = el.child(
@@ -224,7 +224,9 @@ impl LoopcastApp {
         el
     }
 
-    fn caption(&self, p: &ParticipantInfo, name: String, h: f32, focused: bool, cx: &App) -> Div {
+    /// Name, live badge and audio icon; stream stats only while the tile
+    /// (`group`) is hovered.
+    fn caption(&self, p: &ParticipantInfo, name: String, h: f32, focused: bool, group: &SharedString, cx: &App) -> Div {
         let stream = self.is_stream_tile(&p.identity);
         let compact = h < 130.;
         let mut stats = None;
@@ -273,7 +275,15 @@ impl LoopcastApp {
                 d.child(small_icon(Lucide::Volume2, white()).xsmall())
             })
             .child(status_icons(p, false, cx))
-            .children(stats.map(|s| div().flex_none().text_xs().opacity(0.8).child(s)))
+            .children(stats.map(|s| {
+                div()
+                    .flex_none()
+                    .text_xs()
+                    .opacity(0.8)
+                    .hidden()
+                    .group_hover(group.clone(), |d| d.block())
+                    .child(s)
+            }))
     }
 
     fn stream_tile(

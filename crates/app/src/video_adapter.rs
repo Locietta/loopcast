@@ -23,7 +23,7 @@ pub fn open_popout(
     title: String,
     mailbox: FrameMailbox,
     cx: &mut App,
-) -> Task<anyhow::Result<(AnyWindowHandle, Entity<VideoView>)>> {
+) -> Task<anyhow::Result<crate::popout::PopoutWindow>> {
     crate::popout::open(title, mailbox, cx)
 }
 

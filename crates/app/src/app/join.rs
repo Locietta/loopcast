@@ -1,4 +1,4 @@
-//! Join screen, plus parsing of Meet addresses and invite links.
+//! Join screen (Meet addresses and invite links are parsed in `meet_url`).
 
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::button::{Button, ButtonVariants};
@@ -6,7 +6,6 @@ use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::{ActiveTheme, Disableable, Icon, IconName, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use loopcast_core::room::Connection;
 
 use super::LoopcastApp;
 use super::widgets::{brand_mark, small_icon};
@@ -14,72 +13,13 @@ use super::widgets::{brand_mark, small_icon};
 /// Recent rooms shown as chips.
 const RECENT_CHIPS: usize = 6;
 
-/// Normalizes a Meet address: trims, prepends `https://` when no scheme is
-/// given, drops a trailing `/`. `None` if it is not a plausible URL.
-pub fn normalize_meet_url(raw: &str) -> Option<String> {
-    let s = raw.trim();
-    if s.is_empty() || s.chars().any(char::is_whitespace) {
-        return None;
-    }
-    let (scheme, rest) = if let Some(rest) = s.strip_prefix("https://") {
-        ("https://", rest)
-    } else if let Some(rest) = s.strip_prefix("http://") {
-        ("http://", rest)
-    } else if s.contains("://") {
-        return None;
-    } else {
-        ("https://", s)
-    };
-    let rest = rest.trim_end_matches('/');
-    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
-    (!host.is_empty() && !host.starts_with(':')).then(|| format!("{scheme}{rest}"))
-}
-
-/// `https://host[/prefix]/rooms/<room>[?…]` (scheme optional) → the Meet
-/// address and the percent-decoded room name.
-pub fn parse_invite(text: &str) -> Option<(String, String)> {
-    let text = text.trim();
-    let (base, rest) = text.split_once("/rooms/")?;
-    let meet = normalize_meet_url(base)?;
-    let room = rest.split(['?', '#', '/']).next().unwrap_or("");
-    let room = percent_decode(room);
-    let room = room.trim();
-    (!room.is_empty()).then(|| (meet, room.to_string()))
-}
-
-fn percent_decode(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let (Some(h), Some(l)) = (hex(bytes[i + 1]), hex(bytes[i + 2]))
-        {
-            out.push(h << 4 | l);
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-fn hex(b: u8) -> Option<u8> {
-    (b as char).to_digit(16).map(|d| d as u8)
-}
-
-/// Host part of a Meet address, for the compact server line.
-fn host_of(url: &str) -> &str {
-    let rest = url.split("://").nth(1).unwrap_or(url);
-    rest.split(['/', '?', '#']).next().unwrap_or(rest)
-}
+use crate::meet_url::host_of;
+pub use crate::meet_url::{normalize as normalize_meet_url, parse_invite};
 
 impl LoopcastApp {
     pub(super) fn render_join(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let t = cx.theme().clone();
-        let connecting = self.state.connection == Connection::Connecting;
+        let connecting = self.is_joining();
         let first_run = self.settings.meet_url.trim().is_empty();
         let label = |text: &'static str| {
             div()
@@ -109,7 +49,9 @@ impl LoopcastApp {
                 )
                 .into_any_element()
         } else {
-            let host = host_of(&self.settings.meet_url).to_string();
+            // What `join` will use: a pasted invite link may have changed it.
+            let raw = self.meet_input.read(cx).value().trim().to_string();
+            let host = host_of(&normalize_meet_url(&raw).unwrap_or(raw)).to_string();
             h_flex()
                 .gap_2()
                 .items_center()
@@ -313,52 +255,5 @@ impl LoopcastApp {
                 .p_6()
                 .child(card),
         )
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    // Not `super::*`: that brings gpui's `test` macro, shadowing `#[test]`.
-    use super::{normalize_meet_url, parse_invite, percent_decode};
-
-    #[test]
-    fn meet_urls() {
-        let n = |s| normalize_meet_url(s);
-        assert_eq!(
-            n("https://meet.example.com/").as_deref(),
-            Some("https://meet.example.com")
-        );
-        assert_eq!(n("  meet.example.com ").as_deref(), Some("https://meet.example.com"));
-        assert_eq!(n("http://10.0.0.1:3000").as_deref(), Some("http://10.0.0.1:3000"));
-        assert_eq!(n("example.com/meet").as_deref(), Some("https://example.com/meet"));
-        assert_eq!(n(""), None);
-        assert_eq!(n("https://"), None);
-        assert_eq!(n("ftp://x"), None);
-        assert_eq!(n("a b"), None);
-    }
-
-    #[test]
-    fn invite_links() {
-        assert_eq!(
-            parse_invite("https://meet.example.com/rooms/weekend"),
-            Some(("https://meet.example.com".into(), "weekend".into()))
-        );
-        assert_eq!(
-            parse_invite(" live.example.com/rooms/%E5%91%A8%E6%9C%AB?x=1 "),
-            Some(("https://live.example.com".into(), "周末".into()))
-        );
-        assert_eq!(
-            parse_invite("https://h/sub/rooms/a-b/"),
-            Some(("https://h/sub".into(), "a-b".into()))
-        );
-        assert_eq!(parse_invite("https://h/rooms/"), None);
-        assert_eq!(parse_invite("weekend"), None);
-        assert_eq!(percent_decode("a%2"), "a%2");
-        // Round trip with the link we hand out.
-        let url = loopcast_core::room::invite_url("https://m.example", "周末 room");
-        assert_eq!(
-            parse_invite(&url),
-            Some(("https://m.example".into(), "周末 room".into()))
-        );
     }
 }

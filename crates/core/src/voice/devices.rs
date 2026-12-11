@@ -141,16 +141,19 @@ pub(super) fn supervise(state: &Shared, direction: Direction, mut stream: impl F
         Direction::Capture => "麦克风",
         Direction::Render => "扬声器",
     };
+    let (progress, failed) = match direction {
+        Direction::Capture => (&state.captured, &state.capture_failed),
+        Direction::Render => (&state.rendered, &state.render_failed),
+    };
+    // Marks the device unusable until it delivers audio again.
+    let mark_failed = || failed.store(progress.load(Relaxed).wrapping_add(1), Relaxed);
     let _com = match Apartment::enter() {
         Ok(com) => com,
         Err(e) => {
             state.errors.lock().push_back(format!("{label}初始化失败：{e:#}"));
+            mark_failed();
             return;
         }
-    };
-    let progress = match direction {
-        Direction::Capture => &state.captured,
-        Direction::Render => &state.rendered,
     };
     let mut attempts = 0u32;
     while !state.stop.load(Relaxed) {
@@ -172,6 +175,7 @@ pub(super) fn supervise(state: &Shared, direction: Direction, mut stream: impl F
             }
             attempts = attempts.saturating_add(1);
             if attempts == 3 {
+                mark_failed();
                 let message = format!("{label}设备不可用：{err:#}");
                 log::warn!("{message}");
                 let mut errors = state.errors.lock();

@@ -74,9 +74,14 @@ impl LoopcastApp {
             }
             Connection::Connected => {
                 let has_mic = s.participant(&s.local_identity).is_some_and(|p| p.has_mic);
-                let problem = if !s.voice_ok {
+                let problem = if !s.voice_ok || (!s.input_ok && !s.output_ok) {
                     Some("音频设备启动失败：你听不到别人，别人也听不到你。")
-                } else if !has_mic {
+                } else if !s.input_ok {
+                    Some("麦克风不可用：其他人听不到你。")
+                } else if !s.output_ok {
+                    Some("扬声器不可用：你听不到其他人。")
+                } else if !has_mic && !s.mic_publishing {
+                    // Not while it is being republished (after a reconnect).
                     Some("麦克风未能发布：其他人听不到你。")
                 } else {
                     None

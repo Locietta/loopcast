@@ -30,14 +30,15 @@ use gpui_kit::component::v_flex;
 use gpui_kit::*;
 use log::{info, warn};
 use loopcast_core::room::{
-    ClientConfig, Command, Connection, Event, ParticipantInfo, RoomClient, RoomState, invite_url,
+    ClientConfig, Command, Connection, Event, ParticipantInfo, RoomClient, RoomState, WatchEnd, invite_url,
 };
-use loopcast_core::settings::{HotkeySettings, Settings, VolumeSettings, dev_profile};
+use loopcast_core::settings::{HotkeySettings, Settings, SettingsWriter, VolumeSettings, dev_profile};
 use loopcast_core::share::ShareEnd;
 use loopcast_core::view::{FrameMailbox, RemoteVideo};
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::chat::{ChatEvent, ChatPanel};
+use crate::popout::PopoutWindow;
 use crate::settings_view::{SettingsEvent, SettingsTab, SettingsView};
 use crate::share_picker::{PickerEvent, SharePicker};
 use crate::shell::{HotkeyEvent, Hotkeys, Tray, TrayEvent, TrayState};
@@ -66,6 +67,8 @@ struct VolumeSliders {
 pub struct LoopcastApp {
     client: RoomClient,
     pub settings: Settings,
+    /// All settings writes go through here (one thread, latest wins).
+    writer: SettingsWriter,
     state: Arc<RoomState>,
     /// Root focus target (Esc: cancel joining / leave focus mode).
     focus_handle: FocusHandle,
@@ -77,6 +80,8 @@ pub struct LoopcastApp {
     /// The Meet address is shown as an editable field (first run, or the
     /// user clicked "更改"); otherwise it is a one-line summary.
     editing_server: bool,
+    /// `Join` sent, the client has not reported `Connecting` yet.
+    joining: bool,
 
     chat: Entity<ChatPanel>,
     watched: HashMap<String, Watched>,
@@ -88,7 +93,9 @@ pub struct LoopcastApp {
     /// The microphone gate is open: other people hear us right now.
     transmitting: bool,
     /// Pop-out video windows by stream identity (local identity = preview).
-    popouts: HashMap<String, AnyWindowHandle>,
+    popouts: HashMap<String, PopoutWindow>,
+    /// Pop-outs of ended streams showing "直播已结束" for a moment.
+    lingering: HashMap<String, PopoutWindow>,
     /// Stage content size measured during the last paint (tile layout).
     stage_size: Rc<Cell<Option<Size<Pixels>>>>,
     /// "已复制" feedback on the invite buttons; the counter expires old timers.
@@ -99,6 +106,8 @@ pub struct LoopcastApp {
     hotkeys: Option<Hotkeys>,
     hwnd: Option<isize>,
     quitting: bool,
+    /// The one-time close-to-tray explanation is open.
+    tray_notice_open: bool,
     _tasks: Vec<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
@@ -140,6 +149,7 @@ impl LoopcastApp {
         client: RoomClient,
         events: UnboundedReceiver<Event>,
         settings: Settings,
+        writer: SettingsWriter,
         activations: Option<futures::channel::mpsc::UnboundedReceiver<()>>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -215,6 +225,9 @@ impl LoopcastApp {
         // appearance callback, so ours goes in on the next frame.
         if let Some(h) = hwnd {
             enable_dark_frame(h);
+            // gpui's cached title-bar Drag hitbox would swallow the left
+            // resize border next to it.
+            crate::win32::install_border_hit_test(h);
         }
         subscriptions.push(window.observe_window_appearance(|window, _| {
             window.on_next_frame(|window, _| {
@@ -236,7 +249,8 @@ impl LoopcastApp {
             cx.defer(move |cx| {
                 let _ = weak.update(cx, |this, cx| {
                     let before = this.popouts.len();
-                    this.popouts.retain(|_, h| h.window_id() != closed);
+                    this.popouts.retain(|_, p| p.handle.window_id() != closed);
+                    this.lingering.retain(|_, p| p.handle.window_id() != closed);
                     if this.popouts.len() != before {
                         cx.notify();
                     }
@@ -248,6 +262,7 @@ impl LoopcastApp {
         let mut this = Self {
             client,
             settings,
+            writer,
             state: Arc::default(),
             focus_handle: cx.focus_handle(),
             meet_input,
@@ -255,6 +270,7 @@ impl LoopcastApp {
             room_input,
             join_error: None,
             editing_server,
+            joining: false,
             chat,
             watched: HashMap::new(),
             preview: None,
@@ -263,6 +279,7 @@ impl LoopcastApp {
             input_level: 0.0,
             transmitting: false,
             popouts: HashMap::new(),
+            lingering: HashMap::new(),
             stage_size: Rc::default(),
             invite_copied: None,
             window_title: String::new(),
@@ -270,12 +287,20 @@ impl LoopcastApp {
             hotkeys,
             hwnd,
             quitting: false,
+            tray_notice_open: false,
             _tasks: tasks,
             _subscriptions: subscriptions,
         };
         this.update_tray();
         this.sync_window_title(window);
         this.focus_join_field(window, cx);
+        // Debug builds: `LOOPCAST_DEV_ROOM_INPUT=<text>` types into the room
+        // field (e.g. an invite link), without joining.
+        if let Some(text) = dev_env("LOOPCAST_DEV_ROOM_INPUT") {
+            this.room_input
+                .update(cx, |i, cx| i.set_value(text.clone(), window, cx));
+            this.take_invite(&text, window, cx);
+        }
         // Debug builds: `LOOPCAST_DEV_AUTOJOIN=<room>` joins right away (UI testing).
         if let Some(room) = dev_env("LOOPCAST_DEV_AUTOJOIN") {
             this.room_input.update(cx, |i, cx| i.set_value(room, window, cx));
@@ -361,23 +386,24 @@ impl LoopcastApp {
     }
 
     fn open_popout(&mut self, identity: String, title: String, mailbox: FrameMailbox, cx: &mut Context<Self>) {
-        if let Some(handle) = self.popouts.get(&identity) {
-            let _ = handle.update(cx, |_, window, _| window.activate_window());
+        if let Some(p) = self.popouts.get(&identity) {
+            let _ = p.handle.update(cx, |_, window, _| window.activate_window());
             return;
         }
+        self.close_lingering(&identity, cx);
         let task = open_popout(title, mailbox, cx);
         cx.spawn(async move |this, cx| {
-            let Ok((handle, _)) = task.await else { return };
+            let Ok(popout) = task.await else { return };
             let _ = this.update(cx, |this, cx| {
                 // The stream may have ended while the window opened.
                 let live = this.watched.contains_key(&identity)
                     || (identity == this.state.local_identity && this.preview.is_some());
                 if live {
-                    if let Some(old) = this.popouts.insert(identity, handle) {
-                        close_window(old, cx);
+                    if let Some(old) = this.popouts.insert(identity, popout) {
+                        close_window(old.handle, cx);
                     }
                 } else {
-                    close_window(handle, cx);
+                    close_window(popout.handle, cx);
                 }
                 cx.notify();
             });
@@ -405,10 +431,56 @@ impl LoopcastApp {
         }
     }
 
+    /// Closes the pop-out of `identity` (also one still showing "直播已结束").
     fn close_popout(&mut self, identity: &str, cx: &mut App) {
-        if let Some(handle) = self.popouts.remove(identity) {
-            close_window(handle, cx);
+        if let Some(p) = self.popouts.remove(identity) {
+            close_window(p.handle, cx);
         }
+        self.close_lingering(identity, cx);
+    }
+
+    fn close_lingering(&mut self, identity: &str, cx: &mut App) {
+        if let Some(p) = self.lingering.remove(identity) {
+            close_window(p.handle, cx);
+        }
+    }
+
+    fn close_all_popouts(&mut self, cx: &mut App) {
+        for (_, p) in self.popouts.drain().chain(self.lingering.drain()) {
+            close_window(p.handle, cx);
+        }
+    }
+
+    /// The stream of an open pop-out ended on the streamer's side: show
+    /// "直播已结束" in it for a moment, then close it. Watching the same
+    /// stream again, or leaving the room, closes it right away.
+    fn end_popout(&mut self, identity: &str, cx: &mut Context<Self>) {
+        let Some(p) = self.popouts.remove(identity) else {
+            return;
+        };
+        p.view.update(cx, |v, cx| v.stream_ended(cx));
+        let window_id = p.handle.window_id();
+        if let Some(old) = self.lingering.insert(identity.to_string(), p) {
+            close_window(old.handle, cx);
+        }
+        let identity = identity.to_string();
+        // Debug builds: `LOOPCAST_DEV_LINGER=<seconds>` (screenshots).
+        let linger = dev_env("LOOPCAST_DEV_LINGER")
+            .and_then(|s| s.parse().ok())
+            .map_or(POPOUT_ENDED_LINGER, Duration::from_secs);
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(linger).await;
+            let _ = this.update(cx, |this, cx| {
+                if this
+                    .lingering
+                    .get(&identity)
+                    .is_some_and(|p| p.handle.window_id() == window_id)
+                {
+                    this.close_lingering(&identity, cx);
+                }
+            });
+        })
+        .detach();
     }
 
     // -- events ----------------------------------------------------------------
@@ -417,6 +489,9 @@ impl LoopcastApp {
         match ev {
             Event::StateChanged => {
                 let old = std::mem::replace(&mut self.state, self.client.state());
+                if self.state.connection != Connection::Idle {
+                    self.joining = false;
+                }
                 self.on_state_transition(&old, window, cx);
                 self.prune();
                 self.update_tray();
@@ -440,9 +515,8 @@ impl LoopcastApp {
                     self.editing_server = true;
                 }
                 self.join_error = error.map(Into::into);
-                for (_, handle) in self.popouts.drain() {
-                    close_window(handle, cx);
-                }
+                self.joining = false;
+                self.close_all_popouts(cx);
                 self.watched.clear();
                 self.preview = None;
                 self.focus = None;
@@ -451,9 +525,14 @@ impl LoopcastApp {
                 self.focus_join_field(window, cx);
             }
             Event::Chat(m) => self.chat.update(cx, |c, cx| c.push(m, cx)),
-            Event::ChatFailed { text, error } => {
-                window.push_notification(Notification::error(format!("消息未发送：{error}")), cx);
-                self.chat.update(cx, |c, cx| c.send_failed(text, window, cx));
+            Event::ChatSent { id, message } => self.chat.update(cx, |c, cx| c.sent(id, message, cx)),
+            Event::ChatFailed { id, text, error } => {
+                // The failed message stays in the chat with 重试 / 复制.
+                let visible = self.chat.read(cx).visible;
+                if !visible {
+                    window.push_notification(Notification::error(format!("消息未发送：{error}")), cx);
+                }
+                self.chat.update(cx, |c, cx| c.send_failed(id, text, error, cx));
             }
             Event::WatchStarted { identity, video } => {
                 // A new subscription has a new mailbox; a pop-out of the old one would freeze.
@@ -475,23 +554,23 @@ impl LoopcastApp {
                     self.focus = Some(identity);
                 }
             }
-            Event::WatchEnded { identity } => {
-                // The streamer stopped (or left): let an open pop-out say so
-                // for a moment instead of vanishing. Our own unwatch closes it.
-                let remote_end = !self.state.participant(&identity).is_some_and(|p| p.streaming);
-                match self.popouts.remove(&identity) {
-                    Some(handle) if remote_end => {
-                        let _ = handle.update(cx, |_, window, cx| {
-                            window.dispatch_action(Box::new(crate::popout::StreamEnded), cx)
-                        });
-                        cx.spawn(async move |_, cx| {
-                            cx.background_executor().timer(POPOUT_ENDED_LINGER).await;
-                            cx.update(|cx| close_window(handle, cx));
-                        })
-                        .detach();
-                    }
-                    Some(handle) => close_window(handle, cx),
-                    None => {}
+            Event::WatchEnded { identity, name, reason } => {
+                // The streamer stopped (or left): say so, and let an open
+                // pop-out show it for a moment instead of vanishing. Our own
+                // unwatch or leave closes it.
+                let note = match reason {
+                    WatchEnd::StreamEnded => Some(format!("{name} 已结束直播")),
+                    WatchEnd::ParticipantLeft => Some(format!("{name} 已离开房间，直播已结束")),
+                    WatchEnd::Lost => Some(format!("{name} 的直播画面已中断，可重新观看")),
+                    WatchEnd::Unwatched | WatchEnd::Disconnected => None,
+                };
+                if let Some(note) = note {
+                    window.push_notification(Notification::info(note), cx);
+                }
+                if reason.is_remote() {
+                    self.end_popout(&identity, cx);
+                } else {
+                    self.close_popout(&identity, cx);
                 }
                 self.watched.remove(&identity);
                 if self.focus.as_deref() == Some(identity.as_str()) {
@@ -506,7 +585,13 @@ impl LoopcastApp {
                 // No preview yet: the share never went live.
                 let was_live = self.preview.take().is_some();
                 let local_identity = self.state.local_identity.clone();
-                self.close_popout(&local_identity, cx);
+                // Stopped by us: close the preview pop-out; otherwise let it
+                // say "直播已结束" for a moment.
+                if reason.is_some() {
+                    self.end_popout(&local_identity, cx);
+                } else {
+                    self.close_popout(&local_identity, cx);
+                }
                 if self.focus.as_deref() == Some(local_identity.as_str()) {
                     self.focus = None;
                 }
@@ -527,27 +612,11 @@ impl LoopcastApp {
         cx.notify();
     }
 
-    /// Toasts for changes the user did not cause: back online, a watched
-    /// stream ended.
+    /// Toasts for changes the user did not cause: back online. (A watched
+    /// stream ending is told by `WatchEnded`, which knows why.)
     fn on_state_transition(&mut self, old: &RoomState, window: &mut Window, cx: &mut Context<Self>) {
-        let new = self.state.clone();
-        if matches!(old.connection, Connection::Reconnecting { .. }) && new.connection == Connection::Connected {
+        if matches!(old.connection, Connection::Reconnecting { .. }) && self.state.connection == Connection::Connected {
             window.push_notification(Notification::success("已重新连接"), cx);
-        }
-        for p in &old.participants {
-            if p.is_local || !p.streaming || !p.watched {
-                continue;
-            }
-            match new.participant(&p.identity) {
-                Some(now) if !now.streaming => {
-                    window.push_notification(Notification::info(format!("{} 已结束直播", p.name)), cx)
-                }
-                // Not after our own disconnect (everyone "leaves" then).
-                None if new.connection == Connection::Connected => {
-                    window.push_notification(Notification::info(format!("{} 已离开房间，直播已结束", p.name)), cx)
-                }
-                _ => {}
-            }
         }
     }
 
@@ -596,7 +665,7 @@ impl LoopcastApp {
             }
             Some(messages) => {
                 for m in messages.split('|') {
-                    self.client.send(Command::SendChat(m.to_string()));
+                    self.chat.update(cx, |c, cx| c.send_text(m.to_string(), cx));
                 }
             }
         }
@@ -720,15 +789,18 @@ impl LoopcastApp {
 
     /// One-time explanation of close-to-tray, shown instead of hiding.
     fn show_tray_notice(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if window.has_active_dialog(cx) {
+        // Another dialog (e.g. Settings) may be open: this one goes on top.
+        if self.tray_notice_open {
             return;
         }
+        self.tray_notice_open = true;
         let app = cx.entity().downgrade();
         // From the client: right after `Joined` our snapshot may lag behind.
         let room = self.client.state().room.clone();
         window.defer(cx, move |window, cx| {
             window.open_alert_dialog(cx, move |alert, _, _| {
                 let app = app.clone();
+                let closed = app.clone();
                 alert
                     .title("loopcast 将最小化到托盘")
                     .description(format!(
@@ -742,6 +814,7 @@ impl LoopcastApp {
                     .cancel_text("取消")
                     .on_ok(move |_, _, cx| {
                         let _ = app.update(cx, |this, cx| {
+                            this.tray_notice_open = false;
                             this.settings.ui.tray_notice_shown = true;
                             this.save_settings(cx);
                             if let Some(hwnd) = this.hwnd {
@@ -749,6 +822,9 @@ impl LoopcastApp {
                             }
                         });
                         true
+                    })
+                    .on_close(move |_, _, cx| {
+                        let _ = closed.update(cx, |this, _| this.tray_notice_open = false);
                     })
             });
         });
@@ -768,14 +844,9 @@ impl LoopcastApp {
         cx.quit();
     }
 
-    pub fn save_settings(&self, cx: &mut Context<Self>) {
-        let s = self.settings.clone();
-        cx.background_spawn(async move {
-            if let Err(e) = s.save() {
-                warn!("saving settings: {e:#}");
-            }
-        })
-        .detach();
+    /// Queues the settings for writing (latest wins, see [`SettingsWriter`]).
+    pub fn save_settings(&self, _cx: &mut Context<Self>) {
+        self.writer.save(self.settings.clone());
     }
 
     // -- join screen ----------------------------------------------------------------
@@ -790,20 +861,25 @@ impl LoopcastApp {
         match ev {
             InputEvent::PressEnter { .. } => self.join(window, cx),
             InputEvent::Change => {
-                // A pasted invite link fills both the server and the room.
                 let value = input.read(cx).value().to_string();
-                if *input != self.name_input
-                    && let Some((meet, room)) = join::parse_invite(&value)
-                {
-                    self.meet_input.update(cx, |i, cx| i.set_value(meet, window, cx));
-                    self.room_input.update(cx, |i, cx| i.set_value(room, window, cx));
-                    self.room_input.update(cx, |i, cx| i.focus(window, cx));
+                if *input != self.name_input {
+                    self.take_invite(&value, window, cx);
                 }
                 if self.join_error.take().is_some() {
                     cx.notify();
                 }
             }
             _ => {}
+        }
+    }
+
+    /// A pasted invite link fills both the server and the room.
+    fn take_invite(&mut self, value: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((meet, room)) = join::parse_invite(value) {
+            self.meet_input.update(cx, |i, cx| i.set_value(meet, window, cx));
+            self.room_input.update(cx, |i, cx| i.set_value(room, window, cx));
+            self.room_input.update(cx, |i, cx| i.focus(window, cx));
+            cx.notify();
         }
     }
 
@@ -820,8 +896,14 @@ impl LoopcastApp {
         target.update(cx, |i, cx| i.focus(window, cx));
     }
 
+    /// Connecting, as far as the UI is concerned (also right after `join`,
+    /// before the client reported it).
+    fn is_joining(&self) -> bool {
+        self.joining || self.state.connection == Connection::Connecting
+    }
+
     fn join(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.state.connection != Connection::Idle {
+        if self.joining || self.state.connection != Connection::Idle {
             return;
         }
         let read = |i: &Entity<InputState>, cx: &App| i.read(cx).value().trim().to_string();
@@ -867,13 +949,14 @@ impl LoopcastApp {
             room,
             name,
         }));
+        self.joining = true;
         // Esc cancels while connecting (the inputs are disabled meanwhile).
         window.focus(&self.focus_handle, cx);
         cx.notify();
     }
 
     fn cancel_join(&mut self, cx: &mut Context<Self>) {
-        if self.state.connection == Connection::Connecting {
+        if self.is_joining() {
             self.client.send(Command::Leave);
             cx.notify();
         }
@@ -983,17 +1066,14 @@ impl LoopcastApp {
         .detach();
         window.open_dialog(cx, move |dialog, _, _| {
             let images = picker.clone();
-            let confirm = picker.clone();
             dialog
                 .title("共享屏幕")
                 .w(px(780.))
                 .child(picker.clone())
-                // Enter starts the selected source; the picker closes the
-                // dialog itself once the share is requested.
-                .on_ok(move |_, _, cx| {
-                    confirm.update(cx, |p, cx| p.try_start(cx));
-                    false
-                })
+                // Enter on a source (the picker handles that itself and
+                // closes the dialog once the share is requested) starts it;
+                // Enter anywhere else (e.g. on the dialog's ×) must not.
+                .on_ok(|_, _, _| false)
                 .on_close(move |_, window, cx| {
                     for image in images.update(cx, |p, _| p.take_images()) {
                         let _ = window.drop_image(image);
@@ -1020,13 +1100,18 @@ impl LoopcastApp {
         let client = self.client.clone();
         window.open_dialog(cx, move |dialog, _, _| {
             let client = client.clone();
+            let closing = view.clone();
             dialog
                 .title("设置")
                 .w(px(640.))
                 .child(view.clone())
                 // Enter inside Settings never closes it (edits save as typed).
                 .on_ok(|_, _, _| false)
-                .on_close(move |_, _, _| client.send(Command::SetMicTest(false)))
+                .on_close(move |_, _, cx| {
+                    client.send(Command::SetMicTest(false));
+                    // Saves a text edit still waiting for its debounce.
+                    closing.update(cx, |v, cx| v.flush(cx));
+                })
         });
     }
 
@@ -1045,9 +1130,10 @@ impl LoopcastApp {
         cx: &mut Context<Self>,
     ) -> Option<(HotkeySettings, String)> {
         let SettingsEvent::Changed { settings, persist } = ev;
-        let old = std::mem::replace(&mut self.settings, settings.clone());
-        // Flags the dialog does not know about.
-        self.settings.ui.tray_notice_shown |= old.ui.tray_notice_shown;
+        // Only what the dialog edits: its snapshot is stale for the rest
+        // (recent rooms, volumes, chat visibility, … may change meanwhile).
+        let old = self.settings.clone();
+        take_dialog_fields(&mut self.settings, settings);
         let mut rejected = None;
         if old.hotkeys != self.settings.hotkeys
             && let Err(error) = self.register_hotkeys(window, cx)
@@ -1173,7 +1259,7 @@ impl LoopcastApp {
         if ev.keystroke.key != "escape" {
             return;
         }
-        if self.state.connection == Connection::Connecting {
+        if self.is_joining() {
             self.cancel_join(cx);
             cx.stop_propagation();
         } else if self.focus.is_some() {
@@ -1204,6 +1290,20 @@ impl Render for LoopcastApp {
     }
 }
 
+/// Copies the fields the Settings dialog edits from its copy `from`.
+fn take_dialog_fields(to: &mut Settings, from: &Settings) {
+    to.meet_url.clone_from(&from.meet_url);
+    to.display_name.clone_from(&from.display_name);
+    to.voice.clone_from(&from.voice);
+    to.share.profile.clone_from(&from.share.profile);
+    to.share.bitrate_mbps = from.share.bitrate_mbps;
+    to.share.encoder.clone_from(&from.share.encoder);
+    to.share.cursor = from.share.cursor;
+    to.hotkeys.clone_from(&from.hotkeys);
+    to.ui.close_to_tray = from.ui.close_to_tray;
+    to.ui.notification_sounds = from.ui.notification_sounds;
+}
+
 /// Closes a pop-out window (no-op if the user already closed it).
 fn close_window(handle: AnyWindowHandle, cx: &mut App) {
     let _ = handle.update(cx, |_, window, _| window.remove_window());
@@ -1211,7 +1311,37 @@ fn close_window(handle: AnyWindowHandle, cx: &mut App) {
 
 #[cfg(test)]
 mod tests {
-    use super::window_title;
+    use super::{take_dialog_fields, window_title};
+    use loopcast_core::settings::Settings;
+
+    #[test]
+    fn settings_dialog_keeps_other_fields() {
+        let mut app = Settings::default();
+        // The dialog opened with this snapshot…
+        let mut dialog = app.clone();
+        // …then the app joined a room and the user hid the chat.
+        app.remember_room("周末");
+        app.ui.chat_open = false;
+        app.ui.tray_notice_shown = true;
+        app.volumes.insert("小明".into(), Default::default());
+        app.share.audio = loopcast_core::settings::ShareAudio::None;
+        // Edits in the dialog.
+        dialog.display_name = "新名字".into();
+        dialog.voice.noise_suppression = false;
+        dialog.hotkeys.toggle_mute = Some("Ctrl+M".into());
+        dialog.ui.close_to_tray = false;
+        take_dialog_fields(&mut app, &dialog);
+        assert_eq!(app.display_name, "新名字");
+        assert!(!app.voice.noise_suppression);
+        assert_eq!(app.hotkeys.toggle_mute.as_deref(), Some("Ctrl+M"));
+        assert!(!app.ui.close_to_tray);
+        assert_eq!(app.recent_rooms, ["周末"]);
+        assert_eq!(app.last_room, "周末");
+        assert!(!app.ui.chat_open);
+        assert!(app.ui.tray_notice_shown);
+        assert!(app.volumes.contains_key("小明"));
+        assert_eq!(app.share.audio, loopcast_core::settings::ShareAudio::None);
+    }
 
     #[test]
     fn titles() {

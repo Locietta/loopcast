@@ -3,6 +3,7 @@
 mod app;
 mod assets;
 mod chat;
+mod meet_url;
 mod popout;
 mod presets;
 mod settings_view;
@@ -18,7 +19,7 @@ use log::{info, warn};
 use std::time::Duration;
 
 use loopcast_core::room::RoomClient;
-use loopcast_core::settings::Settings;
+use loopcast_core::settings::{Settings, SettingsWriter};
 
 use crate::app::LoopcastApp;
 
@@ -42,6 +43,8 @@ fn main() {
     };
 
     let settings = Settings::load();
+    let writer = SettingsWriter::new();
+    let app_writer = writer.clone();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .worker_threads(3)
@@ -69,7 +72,7 @@ fn main() {
             ..Default::default()
         };
         let task = gpui_kit::open_window(options, cx, move |window, cx| {
-            cx.new(|cx| LoopcastApp::new(app_client, events, settings, activations, window, cx))
+            cx.new(|cx| LoopcastApp::new(app_client, events, settings, app_writer, activations, window, cx))
         });
         cx.spawn(async move |cx| match task.await {
             Ok((handle, _)) => {
@@ -98,6 +101,9 @@ fn main() {
         warn!("leaving the room timed out");
     }
     runtime.shutdown_timeout(Duration::from_secs(1));
+    if !writer.flush(Duration::from_secs(2)) {
+        warn!("saving settings timed out");
+    }
 }
 
 /// Initial window size; debug builds take `LOOPCAST_DEV_SIZE=<w>x<h>` (UI

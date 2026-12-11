@@ -94,7 +94,12 @@ pub enum Command {
         name: String,
         volume: VolumeSettings,
     },
-    SendChat(String),
+    /// A chat message; `id` is the caller's handle for the matching
+    /// [`Event::ChatSent`] / [`Event::ChatFailed`].
+    SendChat {
+        id: u64,
+        text: String,
+    },
     SetVoiceConfig(VoiceConfig),
     SetInputGain(f32),
     /// Microphone self-test; starts the audio engine outside a room if needed.
@@ -116,10 +121,19 @@ pub enum Event {
     Left {
         error: Option<String>,
     },
+    /// A message from someone else.
     Chat(ChatMessage),
-    /// A chat message was not sent (offline, reconnecting or a network
-    /// error); `text` is the message, for the UI to put back as a draft.
+    /// [`Command::SendChat`] `id` was delivered. Never sent for a send that
+    /// started in an earlier room session.
+    ChatSent {
+        id: u64,
+        message: ChatMessage,
+    },
+    /// [`Command::SendChat`] `id` was not sent (offline, reconnecting, a
+    /// network error or the 10 s timeout); `text` is the message. Never sent
+    /// for a send that started in an earlier room session.
     ChatFailed {
+        id: u64,
         text: String,
         error: String,
     },
@@ -129,6 +143,9 @@ pub enum Event {
     },
     WatchEnded {
         identity: String,
+        /// Display name of the streamer (also after they left).
+        name: String,
+        reason: WatchEnd,
     },
     ShareStarted {
         info: VideoInfo,
@@ -152,15 +169,38 @@ impl std::fmt::Debug for Event {
             Event::Joined { room } => write!(f, "Joined({room})"),
             Event::Left { error } => write!(f, "Left({error:?})"),
             Event::Chat(m) => write!(f, "Chat({})", m.id),
-            Event::ChatFailed { error, .. } => write!(f, "ChatFailed({error})"),
+            Event::ChatSent { id, .. } => write!(f, "ChatSent({id})"),
+            Event::ChatFailed { id, error, .. } => write!(f, "ChatFailed({id}: {error})"),
             Event::WatchStarted { identity, .. } => write!(f, "WatchStarted({identity})"),
-            Event::WatchEnded { identity } => write!(f, "WatchEnded({identity})"),
+            Event::WatchEnded { identity, reason, .. } => write!(f, "WatchEnded({identity}, {reason:?})"),
             Event::ShareStarted { info, .. } => write!(f, "ShareStarted({}x{})", info.width, info.height),
             Event::ShareStopped { reason } => write!(f, "ShareStopped({reason:?})"),
             Event::ShareStats(_) => write!(f, "ShareStats"),
             Event::Error(e) => write!(f, "Error({e})"),
             Event::Notice(e) => write!(f, "Notice({e})"),
         }
+    }
+}
+
+/// Why a watched stream stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WatchEnd {
+    /// [`Command::Unwatch`].
+    Unwatched,
+    /// The streamer stopped sharing.
+    StreamEnded,
+    /// The streamer left the room (while sharing).
+    ParticipantLeft,
+    /// The subscription or decoder ended while the stream is still published.
+    Lost,
+    /// Our own session ended (leave, disconnect or a fresh re-join).
+    Disconnected,
+}
+
+impl WatchEnd {
+    /// The streamer's side ended it (worth telling the user about).
+    pub fn is_remote(self) -> bool {
+        matches!(self, WatchEnd::StreamEnded | WatchEnd::ParticipantLeft | WatchEnd::Lost)
     }
 }
 
@@ -258,6 +298,13 @@ pub struct RoomState {
     pub share: ShareState,
     /// False when the audio engine failed to start (no mic / playback).
     pub voice_ok: bool,
+    /// The microphone device works (false while it keeps failing to open
+    /// or stopped delivering audio).
+    pub input_ok: bool,
+    /// The playback device works.
+    pub output_ok: bool,
+    /// Our microphone is being (re)published, e.g. right after a reconnect.
+    pub mic_publishing: bool,
     pub mic_test: bool,
 }
 
@@ -560,11 +607,32 @@ impl Decoder for RemoteVideo {
     }
 }
 
+/// How long a watch whose video went away waits for the reason (an
+/// unpublish, the streamer leaving) before it is reported. livekit sends
+/// `TrackUnsubscribed`, then `TrackUnpublished`, then `ParticipantDisconnected`.
+const WATCH_END_GRACE: Duration = Duration::from_millis(400);
+
+enum WatchSlot<V> {
+    /// Subscribed, waiting for the video track.
+    Waiting,
+    Attached {
+        sid: String,
+        video: V,
+    },
+    /// The video went away (decoder already ended); reported as `reason`
+    /// once `since` is [`WATCH_END_GRACE`] old, unless a better reason or a
+    /// new track arrives first.
+    Ending {
+        since: Instant,
+        reason: WatchEnd,
+    },
+}
+
 /// Watched screen shares by identity, with the decoder and the SID of the
 /// video track it decodes once subscribed. Removing a watch always ends its
 /// decoder: WebRTC rarely reports the end of a subscription by itself.
 struct Watches<V: Decoder> {
-    map: HashMap<String, Option<(String, V)>>,
+    map: HashMap<String, WatchSlot<V>>,
 }
 
 impl<V: Decoder> Default for Watches<V> {
@@ -583,7 +651,7 @@ impl<V: Decoder> Watches<V> {
         if self.contains(identity) {
             return false;
         }
-        self.map.insert(identity.to_string(), None);
+        self.map.insert(identity.to_string(), WatchSlot::Waiting);
         true
     }
 
@@ -592,8 +660,15 @@ impl<V: Decoder> Watches<V> {
     fn attach(&mut self, identity: &str, sid: &str, video: V) -> bool {
         match self.map.get_mut(identity) {
             Some(slot) => {
-                if let Some((_, old)) = slot.replace((sid.to_string(), video)) {
-                    old.end();
+                let old = std::mem::replace(
+                    slot,
+                    WatchSlot::Attached {
+                        sid: sid.to_string(),
+                        video,
+                    },
+                );
+                if let WatchSlot::Attached { video, .. } = old {
+                    video.end();
                 }
                 true
             }
@@ -607,14 +682,52 @@ impl<V: Decoder> Watches<V> {
     /// Whether `sid` is the video track currently decoded for `identity`
     /// (a late unsubscribe of an earlier subscription is not).
     fn is_attached(&self, identity: &str, sid: &str) -> bool {
-        matches!(self.map.get(identity), Some(Some((s, _))) if s == sid)
+        matches!(self.map.get(identity), Some(WatchSlot::Attached { sid: s, .. }) if s == sid)
+    }
+
+    /// The video of a watch went away for `reason`: ends the decoder and
+    /// starts the grace period. A stronger reason replaces a weaker one
+    /// (`Lost` < `StreamEnded`); false if not watched.
+    fn ending(&mut self, identity: &str, reason: WatchEnd, now: Instant) -> bool {
+        let Some(slot) = self.map.get_mut(identity) else {
+            return false;
+        };
+        match slot {
+            WatchSlot::Ending { reason: r, since } => {
+                if *r == WatchEnd::Lost && reason != WatchEnd::Lost {
+                    *r = reason;
+                    *since = now;
+                }
+            }
+            _ => {
+                if let WatchSlot::Attached { video, .. } =
+                    std::mem::replace(slot, WatchSlot::Ending { since: now, reason })
+                {
+                    video.end();
+                }
+            }
+        }
+        true
+    }
+
+    /// Ending watches whose grace period is over, with their reason.
+    fn due(&self, now: Instant) -> Vec<(String, WatchEnd)> {
+        self.map
+            .iter()
+            .filter_map(|(id, slot)| match slot {
+                WatchSlot::Ending { since, reason } if now.duration_since(*since) >= WATCH_END_GRACE => {
+                    Some((id.clone(), *reason))
+                }
+                _ => None,
+            })
+            .collect()
     }
 
     /// Stops watching, ending the decoder; false if not watched.
     fn end(&mut self, identity: &str) -> bool {
         match self.map.remove(identity) {
             Some(slot) => {
-                if let Some((_, video)) = slot {
+                if let WatchSlot::Attached { video, .. } = slot {
                     video.end();
                 }
                 true
@@ -636,7 +749,7 @@ impl<V: Decoder> Watches<V> {
     fn ended(&self) -> Vec<String> {
         self.map
             .iter()
-            .filter(|(_, slot)| slot.as_ref().is_some_and(|(_, v)| v.is_ended()))
+            .filter(|(_, slot)| matches!(slot, WatchSlot::Attached { video, .. } if video.is_ended()))
             .map(|(id, _)| id.clone())
             .collect()
     }
@@ -657,7 +770,12 @@ enum Internal {
         text: String,
         timestamp_ms: i64,
     },
-    ChatSent(ChatMessage),
+    /// A [`Command::SendChat`] finished; dropped unless `epoch` is current.
+    ChatResult {
+        epoch: u64,
+        id: u64,
+        result: std::result::Result<ChatMessage, (String, String)>,
+    },
     ShareStarted {
         generation: u64,
         /// The participant it was published as (for cleanup when cancelled).
@@ -724,6 +842,9 @@ struct Actor {
     target: Option<JoinRequest>,
     /// Bumped on every join/leave so stale async results are discarded.
     generation: u64,
+    /// Bumped when a room session ends for good (leave, switching rooms),
+    /// not on re-joins: chat sends belong to it.
+    session_epoch: u64,
     session: Option<Session>,
     connection: Connection,
     room_name: String,
@@ -732,6 +853,9 @@ struct Actor {
     rejoin_attempt: u32,
     attributes_denied: bool,
     mic_publishing: bool,
+    /// Last seen device health of the audio engine.
+    input_ok: bool,
+    output_ok: bool,
 
     participants: BTreeMap<String, ParticipantInfo>,
     active_speakers: HashSet<String>,
@@ -770,6 +894,7 @@ impl Actor {
             local: LocalVoice::default(),
             target: None,
             generation: 0,
+            session_epoch: 0,
             session: None,
             connection: Connection::Idle,
             room_name: String::new(),
@@ -778,6 +903,8 @@ impl Actor {
             rejoin_attempt: 0,
             attributes_denied: false,
             mic_publishing: false,
+            input_ok: true,
+            output_ok: true,
             participants: BTreeMap::new(),
             active_speakers: HashSet::new(),
             watching: Watches::default(),
@@ -920,6 +1047,9 @@ impl Actor {
             deafened: self.local.deafened,
             share,
             voice_ok: self.voice.is_some() || !self.voice_failed,
+            input_ok: self.input_ok,
+            output_ok: self.output_ok,
+            mic_publishing: self.mic_publishing,
             mic_test: self.mic_test,
         };
         *self.state_slot.lock().unwrap() = Arc::new(state);
@@ -944,6 +1074,8 @@ impl Actor {
                     *self.voice_slot.lock().unwrap() = Some(v.clone());
                     self.voice = Some(v);
                     self.voice_failed = false;
+                    self.input_ok = true;
+                    self.output_ok = true;
                 }
                 Err(e) => {
                     warn!("audio engine failed to start: {e:#}");
@@ -1052,7 +1184,7 @@ impl Actor {
             Command::StartShare(opts) => self.start_share(opts),
             Command::StopShare => self.stop_share(None),
             Command::Watch(identity) => self.watch(identity),
-            Command::Unwatch(identity) => self.unwatch(&identity, true),
+            Command::Unwatch(identity) => self.unwatch(&identity, true, WatchEnd::Unwatched),
             Command::SetVolume { name, volume } => {
                 self.config.volumes.insert(name.clone(), volume);
                 if let Some(v) = &self.voice {
@@ -1061,7 +1193,7 @@ impl Actor {
                     }
                 }
             }
-            Command::SendChat(text) => self.send_chat(text),
+            Command::SendChat { id, text } => self.send_chat(id, text),
             Command::SetVoiceConfig(cfg) => {
                 self.config.voice = cfg.clone();
                 if let Some(v) = &self.voice
@@ -1128,6 +1260,7 @@ impl Actor {
     fn leave(&mut self, error: Option<String>) {
         self.target = None;
         self.generation += 1;
+        self.session_epoch += 1;
         self.rejoin_at = None;
         self.rejoin_attempt = 0;
         // Unpublish the share before closing the connection.
@@ -1149,7 +1282,7 @@ impl Actor {
     /// returns the room for the caller to close (see [`Self::spawn_cleanup`]).
     fn teardown_session(&mut self) -> Option<Arc<Room>> {
         for identity in self.watching.end_all() {
-            self.emit(Event::WatchEnded { identity });
+            self.emit_watch_end(identity, WatchEnd::Disconnected);
         }
         if let Some(v) = &self.voice {
             v.clear_remotes();
@@ -1206,7 +1339,16 @@ impl Actor {
                     timestamp_ms,
                 }));
             }
-            Internal::ChatSent(m) => self.emit(Event::Chat(m)),
+            Internal::ChatResult { epoch, id, result } => {
+                if epoch != self.session_epoch {
+                    info!("dropping the result of chat send {id} from an earlier session");
+                    return;
+                }
+                match result {
+                    Ok(message) => self.emit(Event::ChatSent { id, message }),
+                    Err((text, error)) => self.emit(Event::ChatFailed { id, text, error }),
+                }
+            }
             Internal::ShareStarted {
                 generation,
                 participant,
@@ -1294,10 +1436,10 @@ impl Actor {
             .cloned()
             .collect();
         for identity in gone {
-            self.participants.remove(&identity);
             if self.watching.contains(&identity) {
-                self.unwatch(&identity, false);
+                self.unwatch(&identity, false, WatchEnd::ParticipantLeft);
             }
+            self.participants.remove(&identity);
         }
         for p in remotes.values() {
             for publication in p.track_publications().values() {
@@ -1381,6 +1523,9 @@ impl Actor {
             }
             RoomEvent::ParticipantDisconnected(p) => {
                 let identity = p.identity().to_string();
+                if self.watching.end(&identity) {
+                    self.emit_watch_end(identity.clone(), WatchEnd::ParticipantLeft);
+                }
                 self.participants.remove(&identity);
                 self.active_speakers.remove(&identity);
                 for kind in [StreamKind::Voice, StreamKind::ScreenAudio] {
@@ -1389,9 +1534,6 @@ impl Actor {
                     if let Some(v) = &self.voice {
                         v.remove_remote(&k);
                     }
-                }
-                if self.watching.end(&identity) {
-                    self.emit(Event::WatchEnded { identity });
                 }
                 if self.connection == Connection::Connected {
                     self.cue(Cue::PeerLeave);
@@ -1432,8 +1574,9 @@ impl Actor {
                     if self.connection == Connection::Connected {
                         self.cue(Cue::StreamStop);
                     }
-                    // Also drops the subscription to its ScreenshareAudio.
-                    self.unwatch(&identity, true);
+                    // Reported after a short grace: the streamer may be
+                    // leaving (`ParticipantDisconnected` follows).
+                    self.watch_ending(&identity, WatchEnd::StreamEnded);
                 }
                 self.refresh_remote(&participant);
             }
@@ -1458,8 +1601,10 @@ impl Actor {
                             v.remove_remote(&k);
                         }
                     }
+                    // Not by us (`unwatch` forgets the watch first): the stream
+                    // ended, the streamer left, or the server dropped it.
                     (TrackKind::Video, TrackSource::Screenshare) if self.watching.is_attached(&identity, &sid) => {
-                        self.unwatch(&identity, true);
+                        self.watch_ending(&identity, WatchEnd::Lost);
                     }
                     _ => {}
                 }
@@ -1645,6 +1790,13 @@ impl Actor {
     }
 
     fn on_tick(&mut self) {
+        // Decoders whose track ended without an unsubscribe event.
+        for identity in self.watching.ended() {
+            self.watch_ending(&identity, WatchEnd::Lost);
+        }
+        for (identity, reason) in self.watching.due(Instant::now()) {
+            self.unwatch(&identity, true, reason);
+        }
         // Speaking indicators: our own engine levels react faster than the
         // server's active-speaker updates; use either.
         if let (Some(v), Some(_)) = (&self.voice, &self.session) {
@@ -1688,9 +1840,20 @@ impl Actor {
         {
             self.emit(Event::Error(format!("音频设备出错：{e}")));
         }
-        // Drop decoders whose track ended without an unsubscribe event.
-        for identity in self.watching.ended() {
-            self.unwatch(&identity, true);
+        self.check_audio_health();
+    }
+
+    /// Device health of the audio engine (the banner follows it).
+    fn check_audio_health(&mut self) {
+        let (input_ok, output_ok) = match &self.voice {
+            Some(v) => (v.input_ok(), v.output_ok()),
+            None => (true, true),
+        };
+        if (input_ok, output_ok) != (self.input_ok, self.output_ok) {
+            info!("audio devices: input ok {input_ok}, output ok {output_ok}");
+            self.input_ok = input_ok;
+            self.output_ok = output_ok;
+            self.dirty = true;
         }
     }
 
@@ -1731,7 +1894,24 @@ impl Actor {
         self.refresh_remote(&p);
     }
 
-    fn unwatch(&mut self, identity: &str, unsubscribe: bool) {
+    /// The video of a watched stream went away for `reason`; reported after
+    /// [`WATCH_END_GRACE`] unless a better reason arrives (see [`Watches::ending`]).
+    fn watch_ending(&mut self, identity: &str, reason: WatchEnd) {
+        if self.watching.ending(identity, reason, Instant::now()) {
+            self.dirty = true;
+        }
+    }
+
+    fn emit_watch_end(&self, identity: String, reason: WatchEnd) {
+        let name = self
+            .participants
+            .get(&identity)
+            .map(|p| p.name.clone())
+            .unwrap_or_else(|| display_name("", &identity));
+        self.emit(Event::WatchEnded { identity, name, reason });
+    }
+
+    fn unwatch(&mut self, identity: &str, unsubscribe: bool, reason: WatchEnd) {
         if !self.watching.end(identity) {
             return;
         }
@@ -1750,9 +1930,7 @@ impl Actor {
             }
             self.refresh_remote(&p);
         }
-        self.emit(Event::WatchEnded {
-            identity: identity.to_string(),
-        });
+        self.emit_watch_end(identity.to_string(), reason);
         self.dirty = true;
     }
 
@@ -1842,30 +2020,33 @@ impl Actor {
 
     // -- chat --------------------------------------------------------------------
 
-    fn send_chat(&mut self, text: String) {
+    /// Sends a chat message. Exactly one `ChatSent` / `ChatFailed` follows
+    /// (within the 10 s timeout) unless the room session ends first.
+    fn send_chat(&mut self, id: u64, text: String) {
         let text = text.trim().to_string();
-        if text.is_empty() {
-            return;
-        }
-        let Some(s) = &self.session else {
-            self.emit(Event::ChatFailed {
-                text,
-                error: "尚未连接到房间".into(),
-            });
-            return;
+        let error = if text.is_empty() {
+            Some("消息为空")
+        } else if self.session.is_none() {
+            Some("尚未连接到房间")
+        } else if self.connection != Connection::Connected {
+            Some("正在重新连接")
+        } else {
+            None
         };
-        if self.connection != Connection::Connected {
+        if let Some(error) = error {
             self.emit(Event::ChatFailed {
+                id,
                 text,
-                error: "正在重新连接".into(),
+                error: error.into(),
             });
             return;
         }
+        let Some(s) = &self.session else { return };
         // `send_text` unwraps the SDK session, which lives as long as the
         // `Room`: keep the room alive until the send finished.
         let room = s.room.clone();
         let tx = self.internal_tx.clone();
-        let events = self.events.clone();
+        let epoch = self.session_epoch;
         let identity = self.local_identity.clone();
         let name = display_name(&room.local_participant().name(), &identity);
         self.rt.spawn(async move {
@@ -1878,22 +2059,21 @@ impl Actor {
             .map_err(|_| "发送超时".to_string())
             .and_then(|r| r.map_err(|e| e.to_string()));
             drop(room);
-            match sent {
-                Ok(info) => {
-                    let _ = tx.send(Internal::ChatSent(ChatMessage {
-                        id: info.id,
-                        identity,
-                        name,
-                        text,
-                        timestamp_ms: info.timestamp.timestamp_millis(),
-                        is_local: true,
-                    }));
-                }
+            let result = match sent {
+                Ok(info) => Ok(ChatMessage {
+                    id: info.id,
+                    identity,
+                    name,
+                    text,
+                    timestamp_ms: info.timestamp.timestamp_millis(),
+                    is_local: true,
+                }),
                 Err(error) => {
                     warn!("sending chat failed: {error}");
-                    let _ = events.send(Event::ChatFailed { text, error });
+                    Err((text, error))
                 }
-            }
+            };
+            let _ = tx.send(Internal::ChatResult { epoch, id, result });
         });
     }
 }
@@ -2228,5 +2408,57 @@ mod tests {
         assert_eq!(ids, ["bob", "dave"]);
         assert!(second.ended());
         assert!(w.ended().is_empty());
+    }
+
+    #[test]
+    fn watch_end_waits_for_the_reason() {
+        let t0 = Instant::now();
+        let later = t0 + WATCH_END_GRACE;
+        let mut w = Watches::<FakeDecoder>::default();
+        assert!(!w.ending("nobody", WatchEnd::Lost, t0));
+
+        // livekit order for a stopped share: unsubscribe, then unpublish.
+        w.begin("bob");
+        let d = FakeDecoder::default();
+        w.attach("bob", "TR_v", d.handle());
+        assert!(w.ending("bob", WatchEnd::Lost, t0));
+        assert!(d.ended(), "the decoder stops right away");
+        assert!(w.contains("bob"), "still watched during the grace period");
+        assert!(!w.is_attached("bob", "TR_v"));
+        assert!(w.due(t0).is_empty());
+        let t1 = t0 + Duration::from_millis(100);
+        assert!(w.ending("bob", WatchEnd::StreamEnded, t1));
+        assert!(w.due(later).is_empty(), "the better reason restarts the grace");
+        assert_eq!(
+            w.due(t1 + WATCH_END_GRACE),
+            vec![("bob".to_string(), WatchEnd::StreamEnded)]
+        );
+        // A later `Lost` (decoder poll) does not downgrade it.
+        w.ending("bob", WatchEnd::Lost, later);
+        assert_eq!(
+            w.due(t1 + WATCH_END_GRACE),
+            vec![("bob".to_string(), WatchEnd::StreamEnded)]
+        );
+
+        // The stream comes back during the grace period: watching resumes.
+        let again = FakeDecoder::default();
+        assert!(w.attach("bob", "TR_w", again.handle()));
+        assert!(w.due(later + WATCH_END_GRACE).is_empty());
+        assert!(w.is_attached("bob", "TR_w"));
+
+        // The streamer leaves: `end` (with the ParticipantLeft reason) wins.
+        w.ending("bob", WatchEnd::StreamEnded, later);
+        assert!(again.ended());
+        assert!(w.end("bob"));
+        assert!(w.due(later + WATCH_END_GRACE).is_empty());
+    }
+
+    #[test]
+    fn watch_end_reasons() {
+        assert!(!WatchEnd::Unwatched.is_remote());
+        assert!(!WatchEnd::Disconnected.is_remote());
+        assert!(WatchEnd::StreamEnded.is_remote());
+        assert!(WatchEnd::ParticipantLeft.is_remote());
+        assert!(WatchEnd::Lost.is_remote());
     }
 }
