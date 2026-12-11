@@ -18,3 +18,12 @@ env_logger.workspace = true
 tokio.workspace = true
 futures = "0.3"
 gpui-kit = "0.13.0"
+dirs = "6"
+tray-icon = { version = "0.26", default-features = false }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation", "Win32_Security", "Win32_System_LibraryLoader",
+    "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging",
+] }
+
+[build-dependencies]
+embed-resource = "3"
