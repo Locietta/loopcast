@@ -409,7 +409,7 @@ fn thumbs(directory: &Path, windows: Vec<isize>) -> Result<()> {
         }
     }
     eprintln!(
-        "缩略图 {captured}/{}，采集耗时 {:.0?}，含 PNG 写入 {:.0?}",
+        "缩略图 {captured}/{}，采集耗时 {:.2?}，含 PNG 写入 {:.2?}",
         targets.len(),
         capture_time,
         started.elapsed()

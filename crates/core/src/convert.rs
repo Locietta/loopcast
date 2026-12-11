@@ -244,6 +244,7 @@ pub(crate) fn fit_bgra(src: (u32, u32), bounds: (u32, u32)) -> (u32, u32) {
 pub(crate) struct BgraReadback {
     converter: Converter,
     staging: ID3D11Texture2D,
+    pending_time: Option<i64>,
 }
 
 impl BgraReadback {
@@ -265,32 +266,52 @@ impl BgraReadback {
         Ok(Self {
             converter,
             staging: staging.context("BGRA staging texture")?,
+            pending_time: None,
         })
     }
 
-    pub fn read(&mut self, frame: &crate::capture::Frame, timestamp_us: i64) -> Result<crate::view::VideoFrame> {
-        let tex = self
-            .converter
-            .convert(&frame.texture, (frame.content_width, frame.content_height))?;
+    pub fn submit(&mut self, frame: &crate::capture::Frame, timestamp_us: i64) -> Result<()> {
+        if self.pending_time.is_none() {
+            let tex = self
+                .converter
+                .convert(&frame.texture, (frame.content_width, frame.content_height))?;
+            unsafe { self.converter.gpu.context.CopyResource(&self.staging, &tex) };
+            self.pending_time = Some(timestamp_us);
+        }
+        Ok(())
+    }
+
+    /// Thumbnails wait for their single frame. Live preview polls between
+    /// encoder ticks so waiting for the GPU cannot delay a video sample.
+    pub fn finish(&mut self, wait: bool) -> Result<Option<crate::view::VideoFrame>> {
+        let Some(timestamp_us) = self.pending_time else {
+            return Ok(None);
+        };
         let ctx = &self.converter.gpu.context;
         let (width, height) = (self.converter.out_width, self.converter.out_height);
         let row = width as usize * 4;
+        let flags = if wait { 0 } else { D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32 };
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        match unsafe { ctx.Map(&self.staging, 0, D3D11_MAP_READ, flags, Some(&mut mapped)) } {
+            Err(e) if !wait && e.code() == windows::Win32::Graphics::Dxgi::DXGI_ERROR_WAS_STILL_DRAWING => {
+                return Ok(None);
+            }
+            result => result?,
+        }
         let mut bgra = Vec::with_capacity(row * height as usize);
         unsafe {
-            ctx.CopyResource(&self.staging, &tex);
-            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-            ctx.Map(&self.staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
             for y in 0..height as usize {
                 let ptr = mapped.pData.cast::<u8>().add(y * mapped.RowPitch as usize);
                 bgra.extend_from_slice(std::slice::from_raw_parts(ptr, row));
             }
             ctx.Unmap(&self.staging, 0);
         }
-        Ok(crate::view::VideoFrame {
+        self.pending_time = None;
+        Ok(Some(crate::view::VideoFrame {
             width,
             height,
             bgra,
             timestamp_us,
-        })
+        }))
     }
 }

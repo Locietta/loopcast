@@ -9,6 +9,8 @@ use anyhow::{Context, Result, anyhow, bail};
 use log::{info, warn};
 use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
+use windows::Win32::System::Threading::{AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW};
+use windows::core::w;
 
 use crate::capture::{self, Capture};
 use crate::convert::{BgraReadback, Converter, fit_bgra, fit_size};
@@ -142,7 +144,13 @@ impl VideoPipeline {
                 .name("loopcast-video".into())
                 .spawn(move || {
                     unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok()? };
+                    // Give the capture clock its media scheduling class even when the
+                    // UI is in the background. MMCSS can be disabled by local policy.
+                    let mmcss = unsafe { AvSetMmThreadCharacteristicsW(w!("Capture"), &mut 0) };
                     let r = run(opts, make_sink, stop, stats, ready_tx, preview);
+                    if let Ok(handle) = mmcss {
+                        let _ = unsafe { AvRevertMmThreadCharacteristics(handle) };
+                    }
                     on_exit(&r);
                     unsafe { CoUninitialize() };
                     if let Err(e) = &r {
@@ -252,14 +260,23 @@ fn run<S: VideoSink>(
     let mut converter: Option<Converter> = None;
     let mut last: Option<ID3D11Texture2D> = None;
     let mut last_encode = Instant::now();
-    let mut next_due = Instant::now();
+    let mut next_due = started;
     let mut last_change = started;
+    let mut check_target = started;
     let mut next_preview = started;
     let mut readback: Option<BgraReadback> = None;
     let mut want_key = true;
     let mut out: Vec<EncodedFrame> = Vec::new();
 
     while !stop.load(Ordering::Relaxed) {
+        // Some WGC targets stop producing frames without raising Closed.
+        // A minimized window still has a valid HWND and can resume normally.
+        if Instant::now() >= check_target {
+            if !opts.target.exists() {
+                return Err(capture::SourceClosed.into());
+            }
+            check_target = Instant::now() + Duration::from_millis(500);
+        }
         if capture.slot.is_closed() {
             capture.slot.check_error()?;
             return Err(capture::SourceClosed.into());
@@ -280,6 +297,11 @@ fn run<S: VideoSink>(
             encoder.set_bitrate(target.clamp(opts.min_bitrate_bps, opts.max_bitrate_bps));
             stats.bitrate_bps.store(encoder.bitrate() as u64, Ordering::Relaxed);
         }
+        if let (Some(mailbox), Some(reader)) = (&preview, &mut readback)
+            && let Some(frame) = reader.finish(false)?
+        {
+            mailbox.push(frame);
+        }
         let now = Instant::now();
         if !ready_for_input || now < next_due {
             let delay = if ready_for_input {
@@ -293,10 +315,9 @@ fn run<S: VideoSink>(
 
         // Sample the single latest-frame slot on a fixed clock. A WGC callback
         // arriving just after this tick must not delay subsequent deadlines.
-        next_due += interval;
-        if next_due <= now {
-            next_due = now + interval;
-        }
+        let missed = now.duration_since(next_due).as_nanos() / interval.as_nanos();
+        let frame_time = next_due + interval * missed.min(u32::MAX as u128) as u32;
+        next_due = frame_time + interval;
         let texture = match capture.slot.take_latest() {
             Some(frame) => {
                 let tex_desc = {
@@ -305,9 +326,7 @@ fn run<S: VideoSink>(
                     d
                 };
                 last_change = frame.arrived;
-                if let Some(mailbox) = &preview
-                    && now >= next_preview
-                {
+                if preview.is_some() && now >= next_preview {
                     let reader = match &mut readback {
                         Some(reader) => reader,
                         None => readback.insert(BgraReadback::new(
@@ -316,7 +335,7 @@ fn run<S: VideoSink>(
                             fit_bgra((width, height), (640, u32::MAX)),
                         )?),
                     };
-                    mailbox.push(reader.read(&frame, unix_start_us + started.elapsed().as_micros() as i64)?);
+                    reader.submit(&frame, unix_start_us + (frame_time - started).as_micros() as i64)?;
                     next_preview = now + Duration::from_millis(200);
                 }
                 let conv = match &mut converter {
@@ -347,7 +366,9 @@ fn run<S: VideoSink>(
         };
         let Some(texture) = texture else { continue };
 
-        let t = (Instant::now() - started).as_nanos() as i64 / 100;
+        // Timestamp the scheduled sample, before any variable GPU readback or
+        // encode latency. This keeps the advertised RTP cadence stable.
+        let t = (frame_time - started).as_nanos() as i64 / 100;
         encoder.encode(&texture, t, want_key, &mut out)?;
         want_key = false;
         last_encode = Instant::now();

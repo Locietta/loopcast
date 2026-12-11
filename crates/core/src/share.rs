@@ -12,8 +12,8 @@ use livekit::webrtc::audio_source::{AudioSourceOptions, native::NativeAudioSourc
 use livekit::webrtc::video_frame::{EncodedFrameType, EncodedVideoCodec, EncodedVideoFrame};
 use livekit::webrtc::video_source::{RtcVideoSource, VideoResolution, native::NativeVideoSource};
 use tokio::sync::watch;
-use windows::Win32::Foundation::{HWND, RPC_E_CHANGED_MODE};
-use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
+use windows::Win32::Foundation::HWND;
+use windows::Win32::System::Com::{CO_MTA_USAGE_COOKIE, CoDecrementMTAUsage, CoIncrementMTAUsage};
 use windows::Win32::UI::WindowsAndMessaging::IsIconic;
 
 use crate::audio::{AudioCapture, AudioTarget, CHANNELS, CHUNK_SAMPLES, SAMPLE_RATE};
@@ -294,14 +294,31 @@ async fn unpublish(participant: &LocalParticipant, tracks: &[LocalTrack]) -> Res
     first_error.map_or(Ok(()), |e| Err(e).context("unpublishing screen share"))
 }
 
+struct MtaUsage(CO_MTA_USAGE_COOKIE);
+
+// SAFETY: COM explicitly allows increment and decrement on different threads.
+unsafe impl Send for MtaUsage {}
+unsafe impl Sync for MtaUsage {}
+impl Drop for MtaUsage {
+    fn drop(&mut self) {
+        let _ = unsafe { CoDecrementMTAUsage(self.0) };
+    }
+}
+
 /// Owns a reusable D3D11 device. Run captures on a blocking worker.
 pub struct Thumbnailer {
     gpu: Gpu,
+    _mta: MtaUsage,
 }
 
 impl Thumbnailer {
     pub fn new() -> Result<Self> {
-        Ok(Self { gpu: Gpu::new(None)? })
+        // Keep WinRT and its compositor connection warm between targets.
+        let mta = MtaUsage(unsafe { CoIncrementMTAUsage() }?);
+        Ok(Self {
+            gpu: Gpu::new(None)?,
+            _mta: mta,
+        })
     }
 
     pub fn capture(&mut self, target: CaptureTarget, max_width: u32, max_height: u32) -> Result<VideoFrame> {
@@ -312,26 +329,13 @@ impl Thumbnailer {
             bail!("window is minimized");
         }
 
-        // Scope the apartment to this call so callers may reuse the GPU on another worker.
-        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-        struct Apartment;
-        impl Drop for Apartment {
-            fn drop(&mut self) {
-                unsafe { CoUninitialize() };
-            }
-        }
-        let _apartment = if hr == RPC_E_CHANGED_MODE {
-            None
-        } else {
-            hr.ok()?;
-            Some(Apartment)
-        };
         let capture = Capture::start(&self.gpu, target, false, 0)?;
         let frame = capture.slot.take(Duration::from_millis(180));
         capture.slot.check_error()?;
         let frame = frame.ok_or_else(|| anyhow!("no thumbnail frame within 180 ms"))?;
         let size = (frame.content_width, frame.content_height);
         let mut reader = BgraReadback::new(&self.gpu, size, fit_bgra(size, (max_width, max_height)))?;
-        reader.read(&frame, SystemTime::now().duration_since(UNIX_EPOCH)?.as_micros() as i64)
+        reader.submit(&frame, SystemTime::now().duration_since(UNIX_EPOCH)?.as_micros() as i64)?;
+        reader.finish(true)?.context("missing thumbnail readback")
     }
 }
