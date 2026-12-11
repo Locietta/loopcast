@@ -78,6 +78,14 @@ impl SharePicker {
         let audio_labels: Vec<SharedString> = AUDIO_CHOICES.iter().map(|(_, l)| (*l).into()).collect();
         let audio_ix = audio_index(settings.audio);
         let audio = cx.new(|cx| SelectState::new(audio_labels, Some(IndexPath::new(audio_ix)), window, cx));
+        // Closing the dialog by starting a share skips `Dialog::on_close`;
+        // release the thumbnails whichever way the picker goes away.
+        cx.on_release_in(window, |this: &mut Self, window, _| {
+            for image in this.take_images() {
+                let _ = window.drop_image(image);
+            }
+        })
+        .detach();
         let mut this = Self {
             settings,
             tab: 0,
