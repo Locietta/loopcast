@@ -62,7 +62,7 @@ fn main() -> anyhow::Result<()> {
                         println!("joined {room}");
                         if !chatted {
                             chatted = true;
-                            client.send(Command::SendChat(format!("probe 你好 https://example.com/{seconds}")));
+                            client.send(Command::SendChat { id: 0, text: format!("probe 你好 https://example.com/{seconds}") });
                         }
                     }
                     Some(Event::Chat(m)) => println!("chat from {}{}: {}", m.name, if m.is_local { " (me)" } else { "" }, m.text),

@@ -5,6 +5,9 @@
 #[path = "../src/assets.rs"]
 mod assets;
 #[allow(dead_code)]
+#[path = "../src/meet_url.rs"]
+mod meet_url;
+#[allow(dead_code)]
 #[path = "../src/popout.rs"]
 mod popout;
 #[path = "../src/presets.rs"]

@@ -2,8 +2,9 @@
 //! composer. Interoperates with Meet through `RoomClient` (`lk.chat` text
 //! streams).
 //!
-//! A sent message shows as "发送中…" until the room echoes it back; if the
-//! send fails the text goes back into the composer, so nothing typed is lost.
+//! A sent message shows as "发送中…" until the room confirms it (at most
+//! 10 s); if the send fails it stays in the list marked "未发送" with 重试
+//! and 复制, so nothing typed is lost.
 
 use std::ops::Range;
 
@@ -26,11 +27,23 @@ pub enum ChatEvent {
 
 impl EventEmitter<ChatEvent> for ChatPanel {}
 
+/// A message of ours that is not confirmed yet.
+struct Outgoing {
+    id: u64,
+    text: String,
+    /// The send failed (why).
+    failed: Option<SharedString>,
+    /// Delivered, waiting for earlier messages still in flight (sends run
+    /// concurrently and may finish out of order).
+    sent: Option<ChatMessage>,
+}
+
 pub struct ChatPanel {
     client: RoomClient,
     messages: Vec<ChatMessage>,
-    /// Sent, waiting for the room's echo.
-    pending: Vec<String>,
+    /// Sending or failed, in send order.
+    pending: Vec<Outgoing>,
+    next_id: u64,
     input: Entity<InputState>,
     scroll: ScrollHandle,
     /// Messages received while the panel was hidden.
@@ -58,6 +71,7 @@ impl ChatPanel {
             client,
             messages: Vec::new(),
             pending: Vec::new(),
+            next_id: 0,
             input,
             scroll: ScrollHandle::new(),
             unread: 0,
@@ -77,11 +91,64 @@ impl ChatPanel {
         if text.is_empty() || !self.online {
             return;
         }
-        self.client.send(Command::SendChat(text.clone()));
-        self.pending.push(text);
+        self.send_text(text, cx);
         self.input.update(cx, |i, cx| i.set_value("", window, cx));
+    }
+
+    /// Sends `text` and shows it as "发送中…" until confirmed.
+    pub fn send_text(&mut self, text: String, cx: &mut Context<Self>) {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.client.send(Command::SendChat { id, text: text.clone() });
+        self.pending.push(Outgoing {
+            id,
+            text,
+            failed: None,
+            sent: None,
+        });
         self.scroll.scroll_to_bottom();
         cx.notify();
+    }
+
+    fn retry(&mut self, id: u64, cx: &mut Context<Self>) {
+        if !self.online {
+            return;
+        }
+        if let Some(ix) = self.pending.iter().position(|p| p.id == id) {
+            let text = self.pending.remove(ix).text;
+            self.send_text(text, cx);
+        }
+    }
+
+    fn discard(&mut self, id: u64, cx: &mut Context<Self>) {
+        self.pending.retain(|p| p.id != id);
+        cx.notify();
+    }
+
+    /// Our message `id` was delivered.
+    pub fn sent(&mut self, id: u64, msg: ChatMessage, cx: &mut Context<Self>) {
+        if let Some(p) = self.pending.iter_mut().find(|p| p.id == id) {
+            p.sent = Some(msg);
+        }
+        self.flush_sent(cx);
+        cx.notify();
+    }
+
+    /// Moves delivered messages into the history in send order: one waits
+    /// while an earlier one is still sending (a failed one does not block).
+    fn flush_sent(&mut self, cx: &mut Context<Self>) {
+        let mut i = 0;
+        while i < self.pending.len() {
+            if self.pending[i].sent.is_some() {
+                if let Some(msg) = self.pending.remove(i).sent {
+                    self.push(msg, cx);
+                }
+            } else if self.pending[i].failed.is_none() {
+                break;
+            } else {
+                i += 1;
+            }
+        }
     }
 
     pub fn push(&mut self, msg: ChatMessage, cx: &mut Context<Self>) {
@@ -89,11 +156,6 @@ impl ChatPanel {
             // Same stream id = an edit.
             old.text = msg.text;
         } else {
-            if msg.is_local
-                && let Some(ix) = self.pending.iter().position(|p| *p == msg.text)
-            {
-                self.pending.remove(ix);
-            }
             if !self.visible && !msg.is_local {
                 self.unread += 1;
             }
@@ -103,18 +165,21 @@ impl ChatPanel {
         cx.notify();
     }
 
-    /// The room could not send `text`: put it back as the draft (unless the
-    /// user already typed something new).
-    pub fn send_failed(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(ix) = self.pending.iter().position(|p| *p == text) {
-            self.pending.remove(ix);
+    /// Our message `id` was not sent: it stays, marked, with 重试 / 复制.
+    pub fn send_failed(&mut self, id: u64, text: String, error: String, cx: &mut Context<Self>) {
+        let failed = Some(SharedString::from(error));
+        match self.pending.iter_mut().find(|p| p.id == id) {
+            Some(p) => p.failed = failed,
+            None => self.pending.push(Outgoing {
+                id,
+                text,
+                failed,
+                sent: None,
+            }),
         }
-        if self.draft(cx).is_empty() {
-            self.input.update(cx, |i, cx| {
-                i.set_value(text, window, cx);
-                i.focus(window, cx);
-            });
-        }
+        // Later messages no longer wait for this one.
+        self.flush_sent(cx);
+        self.scroll.scroll_to_bottom();
         cx.notify();
     }
 
@@ -328,23 +393,87 @@ impl Render for ChatPanel {
                     ),
             );
         }
-        for (ix, text) in self.pending.iter().enumerate() {
-            list = list.child(
-                h_flex()
-                    .id(("chat-pending", ix))
-                    .px_1()
-                    .py_0p5()
-                    .gap_2()
-                    .opacity(0.55)
-                    .child(div().flex_1().min_w_0().text_sm().child(text.clone()))
-                    .child(
-                        div()
+        for p in &self.pending {
+            let id = p.id;
+            // Delivered ones show as sending until they can take their place.
+            let row = h_flex()
+                .id(("chat-pending", id as usize))
+                .px_1()
+                .py_0p5()
+                .gap_2()
+                .items_start()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_sm()
+                        .when(p.failed.is_none(), |d| d.opacity(0.55))
+                        .child(p.text.clone()),
+                );
+            let row = match &p.failed {
+                None => row.child(
+                    div()
+                        .flex_none()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child("发送中…"),
+                ),
+                Some(error) => {
+                    let text = p.text.clone();
+                    row.child(
+                        h_flex()
                             .flex_none()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child("发送中…"),
-                    ),
-            );
+                            .gap_0p5()
+                            .items_center()
+                            .child(
+                                div()
+                                    .id(("chat-failed", id as usize))
+                                    .text_xs()
+                                    .text_color(theme.danger)
+                                    .child("未发送")
+                                    .tooltip({
+                                        let error = error.clone();
+                                        move |window, cx| {
+                                            gpui_kit::component::tooltip::Tooltip::new(error.clone()).build(window, cx)
+                                        }
+                                    }),
+                            )
+                            .child(
+                                Button::new(("chat-retry", id as usize))
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(Lucide::RotateCw)
+                                    .tooltip(if self.online {
+                                        "重试"
+                                    } else {
+                                        "连接恢复后可重试"
+                                    })
+                                    .disabled(!self.online)
+                                    .on_click(cx.listener(move |this, _, _, cx| this.retry(id, cx))),
+                            )
+                            .child(
+                                Button::new(("chat-copy-failed", id as usize))
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(Lucide::Copy)
+                                    .tooltip("复制")
+                                    .on_click(move |_, window, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                                        window.push_notification(Notification::success("已复制消息"), cx);
+                                    }),
+                            )
+                            .child(
+                                Button::new(("chat-discard", id as usize))
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::Close)
+                                    .tooltip("删除")
+                                    .on_click(cx.listener(move |this, _, _, cx| this.discard(id, cx))),
+                            ),
+                    )
+                }
+            };
+            list = list.child(row);
         }
         if self.messages.is_empty() && self.pending.is_empty() {
             list = list.child(
@@ -406,7 +535,23 @@ impl Render for ChatPanel {
                     .child(
                         h_flex()
                             .gap_2()
-                            .child(div().flex_1().min_w_0().child(Input::new(&self.input)))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    // Esc leaves the composer, nothing more (it would
+                                    // otherwise also exit the stage focus mode).
+                                    .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                                        if ev.keystroke.key == "escape"
+                                            && !ev.keystroke.modifiers.modified()
+                                            && this.input.read(cx).focus_handle(cx).is_focused(window)
+                                        {
+                                            window.blur(cx);
+                                            cx.stop_propagation();
+                                        }
+                                    }))
+                                    .child(Input::new(&self.input)),
+                            )
                             .child(
                                 Button::new("chat-send")
                                     .when(can_send, |b| b.primary())

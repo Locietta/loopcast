@@ -79,15 +79,15 @@ pub fn set_always_on_top(h: isize, on_top: bool) {
 }
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use windows::Win32::Foundation::{LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DefWindowProcW, GetClientRect, GetCursorPos, GetWindowRect, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTLEFT, HTRIGHT,
-    HTTOP, HTTOPLEFT, HTTOPRIGHT, IDC_ARROW, IsIconic, IsWindowArranged, IsZoomed, LoadCursorW, SetCursor,
-    WM_NCDESTROY, WM_NCHITTEST, WM_SIZING, WMSZ_BOTTOM, WMSZ_BOTTOMLEFT, WMSZ_BOTTOMRIGHT, WMSZ_LEFT, WMSZ_RIGHT,
-    WMSZ_TOP, WMSZ_TOPLEFT, WMSZ_TOPRIGHT, WindowFromPoint,
+    DefWindowProcW, GetClientRect, GetCursorPos, GetWindowRect, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCLIENT,
+    HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IDC_ARROW, IsIconic, IsWindowArranged, IsZoomed, LoadCursorW,
+    SetCursor, WM_NCDESTROY, WM_NCHITTEST, WM_SETCURSOR, WM_SIZING, WMSZ_BOTTOM, WMSZ_BOTTOMLEFT, WMSZ_BOTTOMRIGHT,
+    WMSZ_LEFT, WMSZ_RIGHT, WMSZ_TOP, WMSZ_TOPLEFT, WMSZ_TOPRIGHT, WindowFromPoint,
 };
 
 pub const MIN_CLIENT: (u32, u32) = (320, 180);
@@ -113,11 +113,20 @@ pub fn set_cursor_hidden(handle: isize, hidden: bool) {
     }
 }
 
-pub struct StreamAspect(Arc<AtomicU64>);
+/// State the pop-out's window subclass reads.
+#[derive(Default)]
+struct PopoutState {
+    /// Stream size, `width << 32 | height`.
+    aspect: AtomicU64,
+    /// Fullscreen idle: no cursor over the client area.
+    cursor_hidden: AtomicBool,
+}
+
+pub struct StreamAspect(Arc<PopoutState>);
 
 impl StreamAspect {
     pub fn install(handle: isize, width: u32, height: u32) -> Self {
-        let aspect = Self(Arc::new(AtomicU64::default()));
+        let aspect = Self(Arc::new(PopoutState::default()));
         aspect.set(width, height);
         let data = Box::into_raw(Box::new(aspect.0.clone()));
         // The HWND owns this reference until WM_NCDESTROY, even if gpui has
@@ -133,7 +142,71 @@ impl StreamAspect {
 
     pub fn set(&self, width: u32, height: u32) {
         self.0
+            .aspect
             .store((u64::from(width) << 32) | u64::from(height), Ordering::Relaxed);
+    }
+
+    /// While hidden, `WM_SETCURSOR` over the client area keeps the cursor
+    /// hidden (gpui restores its own cursor on every one that is not a
+    /// mouse move). Call [`set_cursor_hidden`] as well for the change itself.
+    pub fn set_cursor_hidden(&self, hidden: bool) {
+        self.0.cursor_hidden.store(hidden, Ordering::Relaxed);
+    }
+}
+
+/// Lets the resize borders win over a cached gpui Drag hitbox (the main
+/// window's title bar), as the pop-out does.
+pub fn install_border_hit_test(handle: isize) {
+    // SAFETY: our own HWND, on its UI thread; no reference data.
+    unsafe {
+        if !SetWindowSubclass(hwnd(handle), Some(border_proc), 2, 0).as_bool() {
+            log::warn!("could not install the resize border hit test");
+        }
+    }
+}
+
+/// The native resize border under the cursor, if any (not when maximized).
+///
+/// # Safety
+/// `h` must be our window, on its UI thread.
+unsafe fn border_hit(h: HWND, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+    unsafe {
+        if IsZoomed(h).as_bool() {
+            return None;
+        }
+        // gpui checks the top grip, but a cached Drag hitbox can win
+        // before DefWindowProc gets the side and bottom grips.
+        let native = DefWindowProcW(h, WM_NCHITTEST, wp, lp);
+        matches!(
+            native.0 as u32,
+            HTLEFT | HTRIGHT | HTBOTTOM | HTBOTTOMLEFT | HTBOTTOMRIGHT | HTTOP | HTTOPLEFT | HTTOPRIGHT
+        )
+        .then_some(native)
+    }
+}
+
+unsafe extern "system" fn border_proc(
+    h: HWND,
+    message: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+    id: usize,
+    _data: usize,
+) -> LRESULT {
+    // SAFETY: only attached to our own HWND on its UI thread.
+    unsafe {
+        match message {
+            WM_NCHITTEST => {
+                if let Some(hit) = border_hit(h, wp, lp) {
+                    return hit;
+                }
+            }
+            WM_NCDESTROY => {
+                let _ = RemoveWindowSubclass(h, Some(border_proc), id);
+            }
+            _ => {}
+        }
+        DefSubclassProc(h, message, wp, lp)
     }
 }
 
@@ -150,7 +223,7 @@ unsafe extern "system" fn popout_proc(
     unsafe {
         match message {
             WM_SIZING if lp.0 != 0 => {
-                let packed = (*(data as *const Arc<AtomicU64>)).load(Ordering::Relaxed);
+                let packed = (&*(data as *const Arc<PopoutState>)).aspect.load(Ordering::Relaxed);
                 let mut outer = RECT::default();
                 let mut client = RECT::default();
                 if GetWindowRect(h, &mut outer).is_ok() && GetClientRect(h, &mut client).is_ok() {
@@ -169,20 +242,23 @@ unsafe extern "system" fn popout_proc(
                     }
                 }
             }
-            WM_NCHITTEST if !IsZoomed(h).as_bool() => {
-                // gpui checks the top grip, but a cached Drag hitbox can win
-                // before DefWindowProc gets the side and bottom grips.
-                let native = DefWindowProcW(h, message, wp, lp);
-                if matches!(
-                    native.0 as u32,
-                    HTLEFT | HTRIGHT | HTBOTTOM | HTBOTTOMLEFT | HTBOTTOMRIGHT | HTTOP | HTTOPLEFT | HTTOPRIGHT
-                ) {
-                    return native;
+            WM_NCHITTEST => {
+                if let Some(hit) = border_hit(h, wp, lp) {
+                    return hit;
                 }
+            }
+            WM_SETCURSOR
+                if (lp.0 as u32 & 0xffff) == HTCLIENT
+                    && (&*(data as *const Arc<PopoutState>))
+                        .cursor_hidden
+                        .load(Ordering::Relaxed) =>
+            {
+                SetCursor(None);
+                return LRESULT(1);
             }
             WM_NCDESTROY => {
                 let _ = RemoveWindowSubclass(h, Some(popout_proc), id);
-                drop(Box::from_raw(data as *mut Arc<AtomicU64>));
+                drop(Box::from_raw(data as *mut Arc<PopoutState>));
             }
             _ => {}
         }

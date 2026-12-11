@@ -1,5 +1,6 @@
 // Settings dialog: 语音 / 直播 / 快捷键 / 常规. Every change is emitted as a
-// full `Settings` copy; the app applies it live and persists it.
+// full `Settings` copy; the app applies it live and persists it (text fields
+// after a short pause, on blur or when the dialog closes).
 
 use std::time::Duration;
 
@@ -27,6 +28,9 @@ pub enum SettingsEvent {
 }
 
 impl EventEmitter<SettingsEvent> for SettingsView {}
+
+/// Typing pause after which a text field edit is saved.
+const TEXT_SAVE_DELAY: Duration = Duration::from_millis(400);
 
 const MODES: [(VoiceMode, &str); 3] = [
     (VoiceMode::VoiceActivity, "自由麦（按音量自动开麦）"),
@@ -62,40 +66,7 @@ fn bitrate_value(text: &str) -> Result<Option<f32>, &'static str> {
 }
 
 fn meet_url(text: &str) -> Result<String, &'static str> {
-    const ERROR: &str = "请输入 Meet 服务器地址，例如 meet.example.com。";
-    let text = text.trim();
-    if text.is_empty() || text.contains(char::is_whitespace) || text.contains('\\') || text.starts_with('/') {
-        return Err(ERROR);
-    }
-    let address = if text.contains("://") {
-        text.to_owned()
-    } else {
-        format!("https://{text}")
-    };
-    let authority = address
-        .split_once("://")
-        .ok_or(ERROR)?
-        .1
-        .split('/')
-        .next()
-        .unwrap_or_default();
-    if authority.is_empty() || authority.ends_with(':') {
-        return Err(ERROR);
-    }
-    let url = http_client::Url::parse(&address).map_err(|_| ERROR)?;
-    if !matches!(url.scheme(), "http" | "https")
-        || !url.has_host()
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.query().is_some()
-        || url.fragment().is_some()
-    {
-        return Err(ERROR);
-    }
-    if url.path_segments().is_some_and(|mut path| path.next() == Some("rooms")) {
-        return Ok(url.origin().ascii_serialization());
-    }
-    Ok(url.as_str().trim_end_matches('/').to_string())
+    crate::meet_url::normalize(text).ok_or("请输入 Meet 服务器地址，例如 meet.example.com。")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -261,6 +232,8 @@ pub struct SettingsView {
 
     meet: Entity<InputState>,
     name: Entity<InputState>,
+    /// A text edit waiting for [`TEXT_SAVE_DELAY`] before it is saved.
+    save_timer: Option<Task<()>>,
 
     _subs: Vec<Subscription>,
     _devices: Task<()>,
@@ -375,16 +348,18 @@ impl SettingsView {
                 this.changed(true, cx);
             },
         ));
-        subs.push(cx.subscribe(&bitrate, |this, input, ev: &InputEvent, cx| {
-            if matches!(ev, InputEvent::Change) {
+        subs.push(cx.subscribe(&bitrate, |this, input, ev: &InputEvent, cx| match ev {
+            InputEvent::Change => {
                 if let Ok(value) = bitrate_value(&input.read(cx).value())
                     && value != this.settings.share.bitrate_mbps
                 {
                     this.settings.share.bitrate_mbps = value;
-                    this.changed(true, cx);
+                    this.text_changed(cx);
                 }
                 cx.notify();
             }
+            InputEvent::Blur => this.flush(cx),
+            _ => {}
         }));
         subs.push(
             cx.subscribe_in(&meet, window, |this, input, ev: &InputEvent, window, cx| {
@@ -394,27 +369,31 @@ impl SettingsView {
                         && url != this.settings.meet_url
                     {
                         this.settings.meet_url = url;
-                        this.changed(true, cx);
+                        this.text_changed(cx);
                     }
                     cx.notify();
-                } else if matches!(ev, InputEvent::Blur | InputEvent::PressEnter { .. })
-                    && let Ok(url) = meet_url(&raw)
-                    && url != raw.as_ref()
-                {
-                    input.update(cx, |i, cx| i.set_value(url, window, cx));
+                } else if matches!(ev, InputEvent::Blur | InputEvent::PressEnter { .. }) {
+                    if let Ok(url) = meet_url(&raw)
+                        && url != raw.as_ref()
+                    {
+                        input.update(cx, |i, cx| i.set_value(url, window, cx));
+                    }
+                    this.flush(cx);
                 }
             }),
         );
-        subs.push(cx.subscribe(&name, |this, input, ev: &InputEvent, cx| {
-            if matches!(ev, InputEvent::Change) {
+        subs.push(cx.subscribe(&name, |this, input, ev: &InputEvent, cx| match ev {
+            InputEvent::Change => {
                 let raw = input.read(cx).value();
                 let name = raw.trim();
                 if !name.is_empty() && name != this.settings.display_name {
                     this.settings.display_name = name.to_owned();
-                    this.changed(true, cx);
+                    this.text_changed(cx);
                 }
                 cx.notify();
             }
+            InputEvent::Blur | InputEvent::PressEnter { .. } => this.flush(cx),
+            _ => {}
         }));
         let capture_focus = cx.focus_handle();
         subs.push(cx.on_blur(&capture_focus, window, |this, _, cx| this.cancel_capture(cx)));
@@ -450,6 +429,7 @@ impl SettingsView {
             capture_capslock: false,
             meet,
             name,
+            save_timer: None,
             _subs: subs,
             _devices: Self::load_devices(window, cx),
             _meter: Self::poll_meter(cx),
@@ -589,11 +569,35 @@ impl SettingsView {
     }
 
     fn changed(&mut self, persist: bool, cx: &mut Context<Self>) {
+        if persist {
+            // This save includes any pending text edit.
+            self.save_timer = None;
+        }
         cx.emit(SettingsEvent::Changed {
             settings: self.settings.clone(),
             persist,
         });
         cx.notify();
+    }
+
+    /// A text field changed: applied now, saved once typing pauses.
+    fn text_changed(&mut self, cx: &mut Context<Self>) {
+        self.changed(false, cx);
+        self.save_timer = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(TEXT_SAVE_DELAY).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.save_timer.take().is_some() {
+                    this.changed(true, cx);
+                }
+            });
+        }));
+    }
+
+    /// Saves a text edit that is still waiting for its typing pause.
+    pub fn flush(&mut self, cx: &mut Context<Self>) {
+        if self.save_timer.take().is_some() {
+            self.changed(true, cx);
+        }
     }
 
     /// The app rejected the hotkeys (e.g. already taken by another program)
@@ -948,6 +952,18 @@ impl SettingsView {
             ))
             .track_focus(&self.capture_focus)
             .tab_stop(self.capturing.is_some())
+            // The dialog binds Enter to Confirm, which is dispatched before
+            // key-down listeners: bind Enter itself while capturing.
+            .on_action(cx.listener(|this, _: &Confirm, window, cx| {
+                if let Some(field) = this.capturing
+                    && this.capture_focus.is_focused(window)
+                {
+                    cx.stop_propagation();
+                    this.capture(field, "Enter".into(), cx);
+                } else {
+                    cx.propagate();
+                }
+            }))
             .on_key_down(cx.listener(Self::on_capture_key))
             .on_modifiers_changed(cx.listener(Self::on_capture_modifiers))
             .on_mouse_down(

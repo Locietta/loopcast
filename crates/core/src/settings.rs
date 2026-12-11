@@ -8,7 +8,8 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -255,7 +256,20 @@ impl Settings {
         let mut file = tempfile::NamedTempFile::new_in(dir).context("无法创建临时配置文件")?;
         file.write_all(text.as_bytes()).context("无法写入配置")?;
         file.as_file().sync_all().context("无法同步配置")?;
-        file.persist(path).context("无法替换配置文件")?;
+        // A virus scanner or indexer may briefly hold the old file open
+        // (ACCESS_DENIED / SHARING_VIOLATION on Windows): retry a little.
+        let mut file = file;
+        for attempt in 1.. {
+            match file.persist(path) {
+                Ok(_) => break,
+                Err(e) if attempt < 5 => {
+                    log::debug!("replacing {} (attempt {attempt}): {}", path.display(), e.error);
+                    file = e.file;
+                    std::thread::sleep(Duration::from_millis(50 * attempt));
+                }
+                Err(e) => return Err(e.error).context("无法替换配置文件"),
+            }
+        }
         Ok(())
     }
 
@@ -264,6 +278,100 @@ impl Settings {
         self.recent_rooms.retain(|old| old != room);
         self.recent_rooms.insert(0, room.to_owned());
         self.recent_rooms.truncate(10);
+    }
+}
+
+/// Writes settings on one background thread, latest wins: a save replaces
+/// any save that has not started yet, so an older snapshot can never land
+/// after a newer one and writes never race each other.
+#[derive(Clone)]
+pub struct SettingsWriter {
+    inner: Arc<WriterInner>,
+}
+
+struct WriterInner {
+    state: Mutex<WriterState>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct WriterState {
+    pending: Option<Settings>,
+    writing: bool,
+    /// Completed writes (tests).
+    written: u64,
+}
+
+impl SettingsWriter {
+    /// Writer for [`Settings::path`].
+    pub fn new() -> Self {
+        Self::with_path(Settings::path())
+    }
+
+    fn with_path(path: PathBuf) -> Self {
+        let inner = Arc::new(WriterInner {
+            state: Mutex::default(),
+            changed: Condvar::new(),
+        });
+        let worker = inner.clone();
+        let spawned = std::thread::Builder::new()
+            .name("loopcast-settings".into())
+            .spawn(move || worker.run(&path));
+        if let Err(e) = spawned {
+            log::error!("settings writer thread: {e}");
+        }
+        Self { inner }
+    }
+
+    /// Queues `settings` for writing, replacing a queued older version.
+    pub fn save(&self, settings: Settings) {
+        self.inner.state.lock().unwrap().pending = Some(settings);
+        self.inner.changed.notify_all();
+    }
+
+    /// Waits until everything queued is on disk; false on timeout.
+    pub fn flush(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut state = self.inner.state.lock().unwrap();
+        while state.pending.is_some() || state.writing {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            state = self.inner.changed.wait_timeout(state, left).unwrap().0;
+        }
+        true
+    }
+}
+
+impl Default for SettingsWriter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WriterInner {
+    fn run(&self, path: &Path) {
+        loop {
+            let settings = {
+                let mut state = self.state.lock().unwrap();
+                loop {
+                    if let Some(s) = state.pending.take() {
+                        state.writing = true;
+                        break s;
+                    }
+                    state = self.changed.wait(state).unwrap();
+                }
+            };
+            if let Err(e) = settings.save_to(path) {
+                log::warn!("saving settings: {e:#}");
+            }
+            let mut state = self.state.lock().unwrap();
+            state.writing = false;
+            state.written += 1;
+            drop(state);
+            self.changed.notify_all();
+        }
     }
 }
 
@@ -308,6 +416,32 @@ mod tests {
             assert!(backup.file_name().to_string_lossy().starts_with("config.toml.bad-"));
             assert_eq!(fs::read(backup.path()).unwrap(), bytes);
         }
+    }
+
+    #[test]
+    fn writer_is_latest_wins() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let writer = SettingsWriter::with_path(path.clone());
+        let mut settings = Settings::default();
+        for i in 0..200 {
+            settings.last_room = format!("room-{i}");
+            writer.save(settings.clone());
+        }
+        assert!(writer.flush(Duration::from_secs(10)));
+        assert_eq!(Settings::load_from(&path).last_room, "room-199");
+        let written = writer.inner.state.lock().unwrap().written;
+        assert!(
+            (1..200).contains(&written),
+            "saves queued while writing coalesce ({written} writes)"
+        );
+        // Still works after going idle.
+        settings.last_room = "again".into();
+        writer.save(settings);
+        assert!(writer.flush(Duration::from_secs(10)));
+        assert_eq!(Settings::load_from(&path).last_room, "again");
+        // Only the config file is left (no temp files).
+        assert_eq!(dir.path().read_dir().unwrap().count(), 1);
     }
 
     #[test]

@@ -116,6 +116,18 @@ struct Shared {
     input_level: AtomicU32,
     rendered: AtomicU64,
     captured: AtomicU64,
+    /// Device failure markers: `progress + 1` when the device was declared
+    /// failed (see `devices::supervise`), 0 when healthy. Progress past the
+    /// marker means it recovered.
+    capture_failed: AtomicU64,
+    render_failed: AtomicU64,
+}
+
+impl Shared {
+    fn device_ok(failed: &AtomicU64, progress: &AtomicU64) -> bool {
+        let marker = failed.load(Relaxed);
+        marker == 0 || progress.load(Relaxed).wrapping_add(1) != marker
+    }
 }
 
 struct Engine {
@@ -170,6 +182,8 @@ impl VoiceEngine {
             input_level: 0.into(),
             rendered: 0.into(),
             captured: 0.into(),
+            capture_failed: 0.into(),
+            render_failed: 0.into(),
         });
         let source = NativeAudioSource::new(
             AudioSourceOptions {
@@ -241,6 +255,17 @@ impl VoiceEngine {
     pub fn rendered_blocks(&self) -> u64 {
         self.0.state.rendered.load(Relaxed)
     }
+    /// False while the microphone keeps failing (missing, unplugged or
+    /// unusable) and has not delivered audio since.
+    pub fn input_ok(&self) -> bool {
+        let s = &self.0.state;
+        Shared::device_ok(&s.capture_failed, &s.captured)
+    }
+    /// False while the playback device keeps failing.
+    pub fn output_ok(&self) -> bool {
+        let s = &self.0.state;
+        Shared::device_ok(&s.render_failed, &s.rendered)
+    }
     pub fn add_remote(&self, key: PlaybackKey, track: RemoteAudioTrack) {
         self.0.state.mixer.lock().add(key, track, &self.0.rt);
     }
@@ -294,6 +319,21 @@ mod tests {
             assert!(Instant::now() < deadline, "audio worker timed out");
             thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    #[test]
+    fn device_health_follows_progress() {
+        let (failed, progress) = (AtomicU64::new(0), AtomicU64::new(0));
+        assert!(Shared::device_ok(&failed, &progress));
+        // Failed before delivering anything.
+        failed.store(1, Relaxed);
+        assert!(!Shared::device_ok(&failed, &progress));
+        // Recovered: audio flows again.
+        progress.store(3, Relaxed);
+        assert!(Shared::device_ok(&failed, &progress));
+        // Failed again later.
+        failed.store(4, Relaxed);
+        assert!(!Shared::device_ok(&failed, &progress));
     }
 
     #[test]

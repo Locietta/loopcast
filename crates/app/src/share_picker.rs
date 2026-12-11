@@ -373,9 +373,14 @@ impl Render for SharePicker {
             .w_full()
             .gap_3()
             .track_focus(&self.focus)
-            .on_action(cx.listener(|this, _: &Confirm, _, cx| {
+            // Enter starts the share only from the source grid (clicking a
+            // card focuses the picker itself). On 刷新, a tab or a select it
+            // activates that control instead; never let it reach the dialog.
+            .on_action(cx.listener(|this, _: &Confirm, window, cx| {
                 cx.stop_propagation();
-                this.try_start(cx);
+                if this.focus.is_focused(window) {
+                    this.try_start(cx);
+                }
             }))
             .child(
                 h_flex()

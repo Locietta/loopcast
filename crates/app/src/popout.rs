@@ -14,12 +14,34 @@ use crate::win32::{self, MIN_CLIENT, StreamAspect};
 
 const IDLE: Duration = Duration::from_millis(2500);
 const LEAVE_DELAY: Duration = Duration::from_millis(150);
-// TODO(merge): dispatch StreamEnded on WatchEnded / ShareStopped before releasing the stream.
-actions!(popout, [StreamEnded]);
 
-struct Popout {
+/// An open pop-out window.
+pub struct PopoutWindow {
+    pub handle: AnyWindowHandle,
+    pub view: Entity<Popout>,
+}
+
+pub struct Popout {
     video: Entity<VideoView>,
     controls: Entity<Controls>,
+}
+
+impl Popout {
+    /// The stream ended on the streamer's side: drop the last frame, say
+    /// "直播已结束" and hide the live badge. Works without focus (the app
+    /// calls it directly; the window may be in the background).
+    pub fn stream_ended(&mut self, cx: &mut Context<Self>) {
+        self.controls.update(cx, |c, cx| {
+            c.ended = true;
+            cx.notify();
+        });
+        self.video.update(cx, VideoView::stream_ended);
+    }
+
+    #[cfg(test)]
+    fn video(&self) -> &Entity<VideoView> {
+        &self.video
+    }
 }
 
 impl Render for Popout {
@@ -45,11 +67,7 @@ fn fitted_size(frame: (u32, u32), width: f32, limit: Size<Pixels>) -> Size<Pixel
     size(px(w), px(w / ratio))
 }
 
-pub fn open(
-    name: String,
-    mailbox: FrameMailbox,
-    cx: &mut App,
-) -> Task<anyhow::Result<(AnyWindowHandle, Entity<VideoView>)>> {
+pub fn open(name: String, mailbox: FrameMailbox, cx: &mut App) -> Task<anyhow::Result<PopoutWindow>> {
     let frame = mailbox
         .latest()
         .map(|(_, f)| (f.width, f.height))
@@ -80,9 +98,9 @@ pub fn open(
         let controls = cx.new(|cx| Controls::new(name.into(), frame, video.clone(), window, cx));
         cx.new(|_| Popout { video, controls })
     });
-    cx.spawn(async move |cx| {
-        let (handle, popout) = opened.await?;
-        Ok((handle, popout.read_with(cx, |p, _| p.video.clone())))
+    cx.spawn(async move |_| {
+        let (handle, view) = opened.await?;
+        Ok(PopoutWindow { handle, view })
     })
 }
 
@@ -116,10 +134,14 @@ impl Controls {
             win32::enable_dark_frame(h);
             StreamAspect::install(h, frame.0, frame.1)
         });
+        // gpui re-applies the OS theme to the frame right after this
+        // callback (`configure_dwm_dark_mode`): ours goes in on the next frame.
         cx.observe_window_appearance(window, |_, window, _| {
-            if let Some(h) = win32::window_hwnd(window) {
-                win32::enable_dark_frame(h);
-            }
+            window.on_next_frame(|window, _| {
+                if let Some(h) = win32::window_hwnd(window) {
+                    win32::enable_dark_frame(h);
+                }
+            });
         })
         .detach();
         cx.subscribe_in(&video, window, |this, _, &FrameSize(w, h), window, cx| {
@@ -196,10 +218,13 @@ impl Controls {
     }
 
     fn restore_cursor(&mut self, window: &Window) {
-        if std::mem::take(&mut self.cursor_hidden)
-            && let Some(h) = win32::window_hwnd(window)
-        {
-            win32::set_cursor_hidden(h, false);
+        if std::mem::take(&mut self.cursor_hidden) {
+            if let Some(aspect) = &self.aspect {
+                aspect.set_cursor_hidden(false);
+            }
+            if let Some(h) = win32::window_hwnd(window) {
+                win32::set_cursor_hidden(h, false);
+            }
         }
     }
 
@@ -221,6 +246,11 @@ impl Controls {
                         && window.is_window_hovered()
                         && let Some(h) = win32::window_hwnd(window)
                     {
+                        // The subclass keeps it hidden on later WM_SETCURSOR
+                        // (gpui would restore its own cursor there).
+                        if let Some(aspect) = &this.aspect {
+                            aspect.set_cursor_hidden(true);
+                        }
                         win32::set_cursor_hidden(h, true);
                         this.cursor_hidden = true;
                     }
@@ -355,12 +385,6 @@ impl Render for Controls {
                     this.leave(window, cx);
                 }
             }))
-            .on_action(cx.listener(|this, _: &StreamEnded, _, cx| {
-                this.ended = true;
-                this.video.update(cx, VideoView::stream_ended);
-                cx.stop_propagation();
-                cx.notify();
-            }))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, ev: &MouseDownEvent, window, cx| {
@@ -435,7 +459,7 @@ impl Render for Controls {
 
 #[cfg(test)]
 mod tests {
-    use super::{StreamEnded, open};
+    use super::open;
     use loopcast_core::view::{FrameMailbox, VideoFrame};
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
@@ -452,7 +476,9 @@ mod tests {
                 let opened = open("画面尺寸测试".into(), mailbox.clone(), cx);
                 cx.spawn(async move |cx| {
                     let outcome: anyhow::Result<()> = async {
-                        let (window, video) = opened.await?;
+                        let popout = opened.await?;
+                        let window = popout.handle;
+                        let video = popout.view.read_with(cx, |p, _| p.video().clone());
                         for (w, h) in [(480, 360), (360, 480), (640, 360)] {
                             mailbox.push(VideoFrame {
                                 width: w,
@@ -474,7 +500,7 @@ mod tests {
                                 anyhow::ensure!(Instant::now() < deadline, "frame {w}×{h}, client stayed {cw}×{ch}");
                             }
                         }
-                        window.update(cx, |_, window, cx| window.dispatch_action(Box::new(StreamEnded), cx))?;
+                        popout.view.update(cx, |p, cx| p.stream_ended(cx));
                         let deadline = Instant::now() + Duration::from_secs(3);
                         while video.read_with(cx, |v, _| v.info().has_frame) {
                             cx.background_executor().timer(Duration::from_millis(50)).await;
