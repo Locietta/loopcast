@@ -1,79 +1,80 @@
 # loopcast
 
-在 Windows 上把屏幕或某个窗口连同它的声音推到 [LiveKit](https://livekit.io) 房间，观看端直接用浏览器打开 LiveKit Meet 网页即可。为朋友之间自建的直播 / 屏幕共享而写，用来替代 Discord / QQ 的共享屏幕。
+自建 [LiveKit](https://livekit.io) 上的语音频道 + 屏幕直播桌面客户端（Windows）。为朋友之间开黑、看直播、开远程会议而写，用来替代 Discord / QQ 的语音和共享屏幕；与浏览器端 [LiveKit Meet](https://github.com/livekit-examples/meet) 互通。
 
-*Share a Windows screen or a single window, with that app's audio only, to a LiveKit room. Hardware H.264 (NVENC / AMF / Quick Sync via Media Foundation), WASAPI process loopback, GPUI desktop UI.*
+*Discord-style voice channels and Go Live screen sharing on your own LiveKit server. Rust + GPUI, hardware H.264 (NVENC / AMF / Quick Sync via Media Foundation), WebRTC audio processing, WASAPI per-process loopback.*
 
-## 和浏览器共享屏幕相比
+## 功能
 
-| | 浏览器（Chrome / Edge） | loopcast |
-|---|---|---|
-| 共享单个窗口时的声音 | 没有 | 只采集这个程序（及其子进程）的声音 |
-| 共享整个屏幕时的声音 | 系统全部声音，语音通话的声音也会被传回去造成回声 | 可以排除浏览器，只传其余声音 |
-| 视频编码 | 浏览器决定，屏幕共享默认 1080p 15 帧 | 显卡硬件编码 H.264，1080p30 / 720p60 / 1080p60，几乎不占 CPU |
-| 声音质量 | 默认按语音处理（降噪、自动增益） | 48 kHz 立体声，不做语音处理 |
+- **语音**：回声消除 / 降噪 / 自动增益（WebRTC APM）；自由麦（阈值可调、带电平表）/ 按键说话 / 常开；静音、闭麦；麦克风测试；输入输出设备选择与热切换；每人音量 0–200%（按昵称记住）；进出房间、开关麦等提示音。
+- **直播**：带缩略图的屏幕 / 窗口选择；720p30 / 720p60 / 1080p30 / 1080p60 / 原始分辨率（最高 1440p60）；显卡硬件编码，几乎不占 CPU；声音可选「被共享的程序」或「整个系统」——两种都不会把别人的语音再传回去；本地预览和实时帧率 / 码率；被共享窗口关闭时自动停止。
+- **观看**：别人开播后出现「观看直播」卡片，点了才订阅（省带宽）；网格 / 聚焦 / 弹出独立窗口 / 全屏；小窗口自动降低解码输出分辨率。
+- **房间**：参与者列表（说话高亮、静音 / 闭麦、直播中、连接质量）；文字聊天（与网页 Meet 的聊天互通）；断线自动重连，必要时换新令牌重新进房；复制邀请链接。
+- **桌面**：托盘图标、全局快捷键（按键说话在全屏游戏里也有效，支持鼠标侧键）、单实例、设置自动保存（`%APPDATA%\loopcast\config.toml`）、日志（`%LOCALAPPDATA%\loopcast\logs`）。
 
-推流的人照常用浏览器进房间语音和看别人；loopcast 以另一个身份（默认「某某 的屏幕」）进入同一个房间，只负责推画面和声音。
+浏览器用户用 Meet 网页进同一个房间即可互相听到、看到。
 
 ## 使用
 
-1. 打开 `loopcast.exe`，确认「服务器」是你们的 LiveKit Meet 地址。
-2. 填房间名（或直接用默认的），选择要共享的屏幕或窗口、声音来源和画质。
-3. 点「开始共享」，再点「复制观看链接」发给朋友，朋友用浏览器打开即可。
+1. 打开 `loopcast.exe`，第一次填写服务器（你们的 LiveKit Meet 地址）、昵称和房间名，点「加入」。
+2. 底栏：麦克风 / 闭麦 / 共享屏幕 / 设置 / 邀请链接 / 聊天 / 离开。
+3. 快捷键在「设置 → 快捷键」里绑定。
 
-命令行版 `loopcast-cli` 功能相同，另有诊断用的子命令：
+命令行版 `loopcast-cli` 用于诊断和无界面推流：
 
 ```powershell
 loopcast-cli list                                    # 列出屏幕、窗口、硬件编码器
+loopcast-cli thumbs out\                             # 把所有窗口的缩略图存成 PNG
 loopcast-cli record --window 游戏名 --seconds 5       # 只编码到本地 .h264 文件，不联网
 loopcast-cli publish --room abc --window 游戏名 --profile 720p60 --audio app
-loopcast-cli watch --room abc                        # 以观众身份进房间，报告实际解码出的帧率和声音
+loopcast-cli watch --room abc                        # 以观众身份进房间，报告解码帧率和声音
+loopcast-cli voice-test --local                      # 麦克风自测
 ```
 
-`--audio` 可选 `app`（所选窗口的程序）、`system`、`exclude:msedge.exe`、`none`。
+Meet 地址用 `--meet` 或环境变量 `LOOPCAST_MEET_URL` 指定。
 
 ## 要求
 
-- Windows 10 2004 或更新（按进程采集声音需要）；无边框采集和限制采集帧率需要 Windows 11。
+- Windows 10 2004 或更新（按进程采集声音需要）；无边框采集需要 Windows 11。
 - 有 H.264 硬件编码器的显卡（NVIDIA GTX 600 以后、AMD、Intel 核显基本都有）。
-- 一个 LiveKit 服务器和一个提供 `/api/connection-details` 的 [LiveKit Meet](https://github.com/livekit-examples/meet) 站点，loopcast 从那里拿加入房间的令牌，本身不保存任何密钥。
+- 一个 LiveKit 服务器和一个提供 `/api/connection-details` 的 LiveKit Meet 站点。loopcast 从那里拿令牌，本身不保存任何密钥。令牌需要带 `canUpdateOwnMetadata` 才能广播闭麦状态（没有也能用，只是别人看不到闭麦图标）。
 
 ## 构建
 
-需要 Rust（MSVC 工具链）和 Visual Studio C++ 生成工具。第一次构建会下载 LiveKit 预编译的 libwebrtc。
+需要 Rust（MSVC 工具链）和 Visual Studio C++ 生成工具。第一次构建会下载 LiveKit 预编译的 libwebrtc，约 6 分钟。
 
 ```powershell
 cargo build --release
 # target\release\loopcast.exe、target\release\loopcast-cli.exe
 ```
 
-LiveKit 的 libwebrtc 使用静态 CRT，仓库里的 `.cargo/config.toml` 已经为 MSVC 打开了 `+crt-static`。
+LiveKit 的 libwebrtc 使用静态 CRT，仓库里的 `.cargo/config.toml` 已经为 MSVC 打开了 `+crt-static`。推送 `v*` 标签时 GitHub Actions 会打包 zip 发布。
 
 ## 实现
 
 ```
-WGC 采集（D3D11 BGRA 纹理）
-  → D3D11 视频处理器：缩放 + 转 NV12（BT.601 limited，GPU 上完成）
-  → Media Foundation 硬件 H.264 编码器（低延迟、CBR、无 B 帧）
-  → LiveKit Rust SDK 预编码直通（NativeVideoSource::new_encoded）
-WASAPI 进程环回（包含 / 排除某个进程树）→ 48 kHz 立体声 → Opus（libwebrtc）
+直播：WGC 采集 → D3D11 视频处理器缩放并转 NV12 → Media Foundation 硬件 H.264（低延迟、CBR、无 B 帧）
+      → LiveKit Rust SDK 预编码直通（NativeVideoSource::new_encoded）
+      WASAPI 进程环回（包含 / 排除进程树）→ Opus
+语音：WASAPI 麦克风 → WebRTC APM（AEC3 / NS / AGC2，参考信号来自自己的混音输出）→ 门限 / PTT → Opus
+      远端 NativeAudioStream → 抖动缓冲 + 重采样 + 每人增益 + 限幅 → WASAPI 输出
+观看：libwebrtc 软件解码 → I420 转 BGRA（只转最新一帧）→ GPUI RenderImage
 ```
 
-- 收到 PLI 时强制编码器出关键帧；拥塞控制给出的目标码率直接设置到编码器上。画面静止时会重复上一帧来响应关键帧请求，并每秒补一帧保活。
-- 只走内网：启动时清掉 `HTTPS_PROXY` 等环境变量（LiveKit 的信令连接会使用它，但不看 `NO_PROXY`），HTTP 请求也不走系统代理。
+设计、接口约定和已核实的 SDK 细节见 [docs/DESIGN.md](docs/DESIGN.md)。
 
 | crate | 内容 |
 |---|---|
-| `crates/core` | 采集、转换、编码、声音、LiveKit 会话 |
+| `crates/core` | 采集、编码、语音引擎、远端解码、房间客户端（`RoomClient`）、设置 |
 | `crates/cli` | `loopcast-cli` |
 | `crates/app` | `loopcast`，[GPUI](https://www.gpui.rs) + [GPUI Kit](https://github.com/longbridge/gpui-kit) 界面 |
 
-## 已知问题 / 计划
+## 已知限制
 
-- 720p60 实测约 55 帧，帧节奏还有待调整。
-- 只发一路，不做 simulcast；网络差的观众只能靠降码率。
-- 设置还不会保存；没有托盘图标和快捷键。
-- 多显卡笔记本上，采集和编码都在编码器所在的显卡上进行，跨卡拷贝的开销未测。
+- 只发一路画质（预编码直通不支持 simulcast），网络差的观众靠拥塞控制降码率。
+- Windows 版 libwebrtc 只有软件 H.264 解码，同时看多路 1080p60 会比较吃 CPU。
+- 只支持 Windows；没有摄像头。
+- 回声消除、物理拔插设备、独占全屏游戏里的按键说话还需要更多实机验证。
 
 ## 许可证
 
