@@ -1,15 +1,28 @@
-//! Screen sharing inside an already-joined room: publish a hardware-encoded
-//! screen/window track (+ optional loopback audio) as the local participant,
-//! with a local preview and live stats.
-//!
-//! CONTRACT (see docs/DESIGN.md). Bodies are owned by the "share" work package.
+//! Publish a screen share and capture source-picker thumbnails on Windows.
 
-use anyhow::Result;
-use livekit::prelude::LocalParticipant;
+use std::sync::atomic::Ordering::Relaxed;
+use std::sync::{Mutex, mpsc};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::audio::AudioTarget;
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use livekit::options::{AudioEncoding, TrackPublishOptions, VideoCodec, VideoEncoderBackend, VideoEncoding};
+use livekit::prelude::*;
+use livekit::webrtc::audio_frame::AudioFrame;
+use livekit::webrtc::audio_source::{AudioSourceOptions, native::NativeAudioSource};
+use livekit::webrtc::video_frame::{EncodedFrameType, EncodedVideoCodec, EncodedVideoFrame};
+use livekit::webrtc::video_source::{RtcVideoSource, VideoResolution, native::NativeVideoSource};
+use tokio::sync::watch;
+use windows::Win32::Foundation::{HWND, RPC_E_CHANGED_MODE};
+use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
+use windows::Win32::UI::WindowsAndMessaging::IsIconic;
+
+use crate::audio::{AudioCapture, AudioTarget, CHANNELS, CHUNK_SAMPLES, SAMPLE_RATE};
+use crate::capture::{Capture, SourceClosed};
+use crate::convert::{BgraReadback, fit_bgra};
+use crate::encoder::EncodedFrame;
+use crate::gpu::Gpu;
 use crate::sources::CaptureTarget;
-use crate::video::{VideoInfo, VideoOptions};
+use crate::video::{VideoInfo, VideoOptions, VideoPipeline, VideoSink};
 use crate::view::{FrameMailbox, VideoFrame};
 
 #[derive(Debug, Clone)]
@@ -38,62 +51,287 @@ pub enum ShareEnd {
     Error(String),
 }
 
+struct LiveKitSink {
+    source: NativeVideoSource,
+}
+
+impl VideoSink for LiveKitSink {
+    fn frame(&mut self, f: &EncodedFrame, timestamp_us: i64, width: u32, height: u32) {
+        let frame = EncodedVideoFrame {
+            codec: EncodedVideoCodec::H264,
+            payload: &f.data,
+            timestamp_us,
+            frame_type: if f.keyframe {
+                EncodedFrameType::Key
+            } else {
+                EncodedFrameType::Delta
+            },
+            resolution: VideoResolution { width, height },
+            frame_metadata: None,
+        };
+        self.source.capture_encoded_frame(&frame);
+    }
+
+    fn keyframe_requested(&mut self) -> bool {
+        self.source.take_keyframe_request()
+    }
+
+    fn target_bitrate(&mut self) -> Option<u32> {
+        self.source
+            .take_rate_control_request()
+            .filter(|r| r.target_bitrate_bps > 0)
+            .map(|r| r.target_bitrate_bps.min(u32::MAX as u64) as u32)
+    }
+}
+
+fn report_end(tx: &watch::Sender<Option<ShareEnd>>, reason: ShareEnd) {
+    tx.send_if_modified(|value| {
+        if value.is_some() {
+            return false;
+        }
+        *value = Some(reason);
+        true
+    });
+}
+
+struct CaptureWorkers {
+    video: VideoPipeline,
+    audio: Option<AudioCapture>,
+}
+
+impl CaptureWorkers {
+    async fn stop(self) -> Result<()> {
+        tokio::task::spawn_blocking(move || {
+            drop(self.audio);
+            self.video.stop()
+        })
+        .await?
+    }
+}
+
 pub struct ScreenShare {
-    // Implementation-defined fields.
+    workers: CaptureWorkers,
+    tracks: Vec<LocalTrack>,
+    preview: FrameMailbox,
+    ended: watch::Receiver<Option<ShareEnd>>,
+    previous: Mutex<(Instant, u64, u64)>,
 }
 
 impl ScreenShare {
-    /// Starts capture + encode and publishes `TrackSource::Screenshare`
-    /// (and `ScreenshareAudio` when `opts.audio` is set).
-    pub async fn start(_participant: &LocalParticipant, _opts: ShareOptions) -> Result<Self> {
-        todo!("work package: share")
+    /// Starts capturing and publishes both tracks as the supplied participant.
+    pub async fn start(participant: &LocalParticipant, opts: ShareOptions) -> Result<Self> {
+        let video_publish = TrackPublishOptions {
+            source: TrackSource::Screenshare,
+            video_codec: VideoCodec::H264,
+            video_encoder: VideoEncoderBackend::PreEncoded,
+            simulcast: false,
+            video_encoding: Some(VideoEncoding {
+                max_bitrate: opts.video.max_bitrate_bps as u64,
+                max_framerate: opts.video.fps as f64,
+            }),
+            ..Default::default()
+        };
+        let audio_publish = TrackPublishOptions {
+            source: TrackSource::ScreenshareAudio,
+            audio_encoding: Some(AudioEncoding {
+                max_bitrate: opts.audio_bitrate_bps as u64,
+            }),
+            dtx: false,
+            red: false,
+            ..Default::default()
+        };
+        let preview = FrameMailbox::new();
+        let worker_preview = preview.clone();
+        let (tx, ended) = watch::channel(None);
+        let rt = tokio::runtime::Handle::current();
+        let (workers, video, audio) = tokio::task::spawn_blocking(move || -> Result<_> {
+            let (source_tx, source_rx) = mpsc::channel();
+            let video_end = tx.clone();
+            let video = VideoPipeline::start_observed(
+                opts.video,
+                Some(worker_preview),
+                move |info| {
+                    let source = NativeVideoSource::new_encoded(VideoResolution {
+                        width: info.width,
+                        height: info.height,
+                    });
+                    let _ = source_tx.send(source.clone());
+                    LiveKitSink { source }
+                },
+                move |result| {
+                    if let Err(e) = result {
+                        let reason = if e.is::<SourceClosed>() {
+                            ShareEnd::SourceClosed
+                        } else {
+                            ShareEnd::Error(format!("{e:#}"))
+                        };
+                        report_end(&video_end, reason);
+                    }
+                },
+            )?;
+            let video_track = LocalTrack::Video(LocalVideoTrack::create_video_track(
+                "screen",
+                RtcVideoSource::Native(source_rx.recv()?),
+            ));
+            let mut audio_track = None;
+            let audio = if let Some(target) = opts.audio {
+                let source = NativeAudioSource::new(
+                    AudioSourceOptions {
+                        echo_cancellation: false,
+                        noise_suppression: false,
+                        auto_gain_control: false,
+                    },
+                    SAMPLE_RATE,
+                    CHANNELS,
+                    0,
+                );
+                audio_track = Some(LocalTrack::Audio(LocalAudioTrack::create_audio_track(
+                    "screen-audio",
+                    RtcAudioSource::Native(source.clone()),
+                )));
+                Some(AudioCapture::start_observed(
+                    target,
+                    move |chunk| {
+                        // With queue_size_ms = 0 capture completes synchronously on this WASAPI thread.
+                        rt.block_on(source.capture_frame(&AudioFrame {
+                            data: chunk.into(),
+                            sample_rate: SAMPLE_RATE,
+                            num_channels: CHANNELS,
+                            samples_per_channel: (CHUNK_SAMPLES / CHANNELS as usize) as u32,
+                        }))
+                        .context("submitting screen audio")
+                    },
+                    move |err| report_end(&tx, ShareEnd::Error(format!("{err:#}"))),
+                )?)
+            } else {
+                None
+            };
+            Ok((CaptureWorkers { video, audio }, video_track, audio_track))
+        })
+        .await??;
+
+        let mut tracks = Vec::with_capacity(2);
+        for (track, options) in [(Some(video), video_publish), (audio, audio_publish)] {
+            let Some(track) = track else { continue };
+            if let Err(e) = participant.publish_track(track.clone(), options).await {
+                let rollback = unpublish(participant, &tracks).await;
+                let _ = workers.stop().await;
+                rollback.context(format!("rolling back failed publication ({e})"))?;
+                return Err(e).context("publishing screen share");
+            }
+            tracks.push(track);
+        }
+        let stats = &workers.video.stats;
+        let previous = Mutex::new((Instant::now(), stats.frames.load(Relaxed), stats.bytes.load(Relaxed)));
+        Ok(Self {
+            workers,
+            tracks,
+            preview,
+            ended,
+            previous,
+        })
     }
 
     pub fn info(&self) -> &VideoInfo {
-        todo!("work package: share")
+        &self.workers.video.info
     }
 
-    /// Stats since the previous call (call about once per second).
+    /// Stats since the previous call.
     pub fn stats(&self) -> ShareStats {
-        todo!("work package: share")
+        let stats = &self.workers.video.stats;
+        let mut previous = self.previous.lock().unwrap();
+        let now = Instant::now();
+        let frames = stats.frames.load(Relaxed);
+        let bytes = stats.bytes.load(Relaxed);
+        let dt = now.duration_since(previous.0).as_secs_f64().max(f64::EPSILON);
+        let result = ShareStats {
+            fps: (frames - previous.1) as f64 / dt,
+            video_kbps: (bytes - previous.2) as f64 * 0.008 / dt,
+            target_kbps: (stats.bitrate_bps.load(Relaxed) / 1000) as u32,
+            keyframes: stats.keyframes.load(Relaxed),
+            audio: self.workers.audio.is_some(),
+        };
+        *previous = (now, frames, bytes);
+        result
     }
 
-    /// Low-rate (about 5 fps, at most 640 px wide) BGRA preview of what is being sent.
     pub fn preview(&self) -> FrameMailbox {
-        todo!("work package: share")
+        self.preview.clone()
     }
 
-    /// `Some` once the share ended on its own; the caller should then `stop` it.
     pub fn ended(&self) -> Option<ShareEnd> {
-        todo!("work package: share")
+        self.ended.borrow().clone()
     }
 
-    /// Resolves when the share ends on its own (cancel-safe, for `select!`).
     pub async fn wait_ended(&self) -> ShareEnd {
-        todo!("work package: share")
+        let mut rx = self.ended.clone();
+        match rx.wait_for(Option::is_some).await {
+            Ok(reason) => reason.clone().unwrap(),
+            Err(_) => ShareEnd::Error("capture worker exited".into()),
+        }
     }
 
-    /// Unpublishes the tracks and stops capture. Must work after a reconnect
-    /// (track SIDs change on republish, so keep the `LocalTrack`s, not SIDs).
-    pub async fn stop(self, _participant: &LocalParticipant) -> Result<()> {
-        todo!("work package: share")
+    pub async fn stop(self, participant: &LocalParticipant) -> Result<()> {
+        let unpublished = unpublish(participant, &self.tracks).await;
+        let stopped = self.workers.stop().await;
+        self.preview.clear();
+        unpublished?;
+        match stopped {
+            Err(e) if e.is::<SourceClosed>() => Ok(()),
+            result => result,
+        }
     }
 }
 
-/// Source-picker thumbnails. Owns one reusable D3D11 device; blocking, use
-/// from a worker thread. Minimized windows produce no frames and must fail fast
-/// (or return a placeholder) instead of hanging.
+async fn unpublish(participant: &LocalParticipant, tracks: &[LocalTrack]) -> Result<()> {
+    let mut first_error = None;
+    for track in tracks.iter().rev() {
+        // Full reconnect updates the SID on the same track handle.
+        if let Err(e) = participant.unpublish_track(&track.sid()).await {
+            first_error.get_or_insert(e);
+        }
+    }
+    first_error.map_or(Ok(()), |e| Err(e).context("unpublishing screen share"))
+}
+
+/// Owns a reusable D3D11 device. Run captures on a blocking worker.
 pub struct Thumbnailer {
-    // Implementation-defined fields.
+    gpu: Gpu,
 }
 
 impl Thumbnailer {
     pub fn new() -> Result<Self> {
-        todo!("work package: share")
+        Ok(Self { gpu: Gpu::new(None)? })
     }
 
-    /// One frame of `target`, scaled to fit `max_width` x `max_height`.
-    pub fn capture(&mut self, _target: CaptureTarget, _max_width: u32, _max_height: u32) -> Result<VideoFrame> {
-        todo!("work package: share")
+    pub fn capture(&mut self, target: CaptureTarget, max_width: u32, max_height: u32) -> Result<VideoFrame> {
+        ensure!(max_width > 0 && max_height > 0, "empty thumbnail bounds");
+        if let CaptureTarget::Window(h) = target
+            && unsafe { IsIconic(HWND(h as *mut _)) }.as_bool()
+        {
+            bail!("window is minimized");
+        }
+
+        // Scope the apartment to this call so callers may reuse the GPU on another worker.
+        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        struct Apartment;
+        impl Drop for Apartment {
+            fn drop(&mut self) {
+                unsafe { CoUninitialize() };
+            }
+        }
+        let _apartment = if hr == RPC_E_CHANGED_MODE {
+            None
+        } else {
+            hr.ok()?;
+            Some(Apartment)
+        };
+        let capture = Capture::start(&self.gpu, target, false, 0)?;
+        let frame = capture.slot.take(Duration::from_millis(180));
+        capture.slot.check_error()?;
+        let frame = frame.ok_or_else(|| anyhow!("no thumbnail frame within 180 ms"))?;
+        let size = (frame.content_width, frame.content_height);
+        let mut reader = BgraReadback::new(&self.gpu, size, fit_bgra(size, (max_width, max_height)))?;
+        reader.read(&frame, SystemTime::now().duration_since(UNIX_EPOCH)?.as_micros() as i64)
     }
 }

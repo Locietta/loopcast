@@ -46,6 +46,7 @@ pub struct FrameSlot {
     frame: Mutex<Option<Frame>>,
     cv: Condvar,
     closed: AtomicBool,
+    error: Mutex<Option<windows::core::Error>>,
 }
 
 impl FrameSlot {
@@ -65,10 +66,32 @@ impl FrameSlot {
         guard.take()
     }
 
+    pub(crate) fn take_latest(&self) -> Option<Frame> {
+        self.frame.lock().unwrap().take()
+    }
+
+    pub(crate) fn check_error(&self) -> Result<()> {
+        if let Some(err) = self.error.lock().unwrap().take() {
+            return Err(err).context("WGC frame callback");
+        }
+        Ok(())
+    }
+
     pub fn is_closed(&self) -> bool {
         self.closed.load(Ordering::Relaxed)
     }
 }
+
+#[derive(Debug)]
+pub(crate) struct SourceClosed;
+
+impl std::fmt::Display for SourceClosed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("capture target was closed")
+    }
+}
+
+impl std::error::Error for SourceClosed {}
 
 pub struct Capture {
     session: GraphicsCaptureSession,
@@ -110,11 +133,10 @@ impl Capture {
         let _ = session.SetIsCursorCaptureEnabled(cursor);
         // Both are optional: borderless needs Windows 11, the interval 24H2.
         let _ = session.SetIsBorderRequired(false);
-        if max_fps > 0 {
-            let _ = session.SetMinUpdateInterval(TimeSpan {
-                Duration: 10_000_000 / max_fps as i64,
-            });
-        }
+        // A zero interval lets the encoder clock sample the latest compositor frame.
+        let _ = session.SetMinUpdateInterval(TimeSpan {
+            Duration: 10_000_000i64.checked_div(max_fps as i64).unwrap_or(0),
+        });
 
         let slot = Arc::new(FrameSlot::default());
         let last_size = Mutex::new(size);
@@ -132,30 +154,38 @@ impl Capture {
             let device = AgileDevice(device.clone());
             pool.FrameArrived(&TypedEventHandler::<Direct3D11CaptureFramePool, IInspectable>::new(
                 move |pool, _| {
-                    let Some(pool) = pool.as_ref() else { return Ok(()) };
-                    let frame = pool.TryGetNextFrame()?;
-                    let content = frame.ContentSize()?;
-                    {
-                        let mut last = last_size.lock().unwrap();
-                        if content.Width != last.Width || content.Height != last.Height {
-                            // Resize: rebuild the buffers; this frame is still usable.
-                            *last = content;
-                            let s = SizeInt32 {
-                                Width: content.Width.max(2),
-                                Height: content.Height.max(2),
-                            };
-                            pool.Recreate(device.get(), PIXEL_FORMAT, POOL_BUFFERS, s)?;
+                    let result: windows::core::Result<()> = (|| {
+                        let Some(pool) = pool.as_ref() else { return Ok(()) };
+                        let frame = pool.TryGetNextFrame()?;
+                        let content = frame.ContentSize()?;
+                        {
+                            let mut last = last_size.lock().unwrap();
+                            if content.Width != last.Width || content.Height != last.Height {
+                                // Resize: rebuild the buffers; this frame is still usable.
+                                *last = content;
+                                let s = SizeInt32 {
+                                    Width: content.Width.max(2),
+                                    Height: content.Height.max(2),
+                                };
+                                pool.Recreate(device.get(), PIXEL_FORMAT, POOL_BUFFERS, s)?;
+                            }
                         }
+                        let access: IDirect3DDxgiInterfaceAccess = frame.Surface()?.cast()?;
+                        let texture: ID3D11Texture2D = unsafe { access.GetInterface()? };
+                        slot.put(Frame {
+                            texture,
+                            content_width: content.Width.max(2) as u32,
+                            content_height: content.Height.max(2) as u32,
+                            arrived: Instant::now(),
+                            _frame: frame,
+                        });
+                        Ok(())
+                    })();
+                    if let Err(err) = result {
+                        *slot.error.lock().unwrap() = Some(err);
+                        slot.closed.store(true, Ordering::Release);
+                        slot.cv.notify_all();
                     }
-                    let access: IDirect3DDxgiInterfaceAccess = frame.Surface()?.cast()?;
-                    let texture: ID3D11Texture2D = unsafe { access.GetInterface()? };
-                    slot.put(Frame {
-                        texture,
-                        content_width: content.Width.max(2) as u32,
-                        content_height: content.Height.max(2) as u32,
-                        arrived: Instant::now(),
-                        _frame: frame,
-                    });
                     Ok(())
                 },
             ))?;

@@ -6,8 +6,8 @@ use anyhow::{Context, Result};
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P601, DXGI_FORMAT_NV12,
-    DXGI_RATIONAL, DXGI_SAMPLE_DESC,
+    DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P601, DXGI_FORMAT,
+    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
 };
 use windows::core::Interface;
 
@@ -32,10 +32,15 @@ pub struct Converter {
     pub out_height: u32,
     outputs: Vec<(ID3D11Texture2D, ID3D11VideoProcessorOutputView)>,
     next: usize,
+    format: DXGI_FORMAT,
 }
 
 impl Converter {
     pub fn new(gpu: &Gpu, input: (u32, u32), output: (u32, u32), ring: usize) -> Result<Self> {
+        Self::with_format(gpu, input, output, ring, DXGI_FORMAT_NV12)
+    }
+
+    fn with_format(gpu: &Gpu, input: (u32, u32), output: (u32, u32), ring: usize, format: DXGI_FORMAT) -> Result<Self> {
         let vdev: ID3D11VideoDevice = gpu.device.cast().context("no ID3D11VideoDevice")?;
         let vctx: ID3D11VideoContext = gpu.context.cast()?;
         let (enumerator, processor) = Self::make_processor(&vdev, input, output)?;
@@ -46,7 +51,7 @@ impl Converter {
                 Height: output.1,
                 MipLevels: 1,
                 ArraySize: 1,
-                Format: DXGI_FORMAT_NV12,
+                Format: format,
                 SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
                 Usage: D3D11_USAGE_DEFAULT,
                 BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32 | D3D11_BIND_SHADER_RESOURCE.0 as u32,
@@ -54,7 +59,8 @@ impl Converter {
                 MiscFlags: 0,
             };
             let mut tex = None;
-            unsafe { gpu.device.CreateTexture2D(&desc, None, Some(&mut tex)) }.context("NV12 texture")?;
+            unsafe { gpu.device.CreateTexture2D(&desc, None, Some(&mut tex)) }
+                .context("video processor output texture")?;
             let tex = tex.unwrap();
             let ov_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
                 ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
@@ -77,6 +83,7 @@ impl Converter {
             out_height: output.1,
             outputs,
             next: 0,
+            format,
         };
         c.configure();
         Ok(c)
@@ -117,7 +124,12 @@ impl Converter {
             // do not always write VUI, so match what browsers assume.
             if let Ok(vctx1) = self.vctx.cast::<ID3D11VideoContext1>() {
                 vctx1.VideoProcessorSetStreamColorSpace1(vp, 0, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
-                vctx1.VideoProcessorSetOutputColorSpace1(vp, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P601);
+                let output_space = if self.format == DXGI_FORMAT_NV12 {
+                    DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P601
+                } else {
+                    DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
+                };
+                vctx1.VideoProcessorSetOutputColorSpace1(vp, output_space);
             }
             self.vctx
                 .VideoProcessorSetStreamFrameFormat(vp, 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
@@ -146,11 +158,22 @@ impl Converter {
             // The source was resized. Output views are tied to the enumerator,
             // so rebuild everything; the output size (encoder size) stays fixed.
             let ring = self.outputs.len();
-            *self = Self::new(&self.gpu, tex_size, (self.out_width, self.out_height), ring)?;
+            *self = Self::with_format(
+                &self.gpu,
+                tex_size,
+                (self.out_width, self.out_height),
+                ring,
+                self.format,
+            )?;
         }
         let cw = content.0.min(tex_size.0);
         let ch = content.1.min(tex_size.1);
-        let (dw, dh) = fit_size((cw, ch), (self.out_width, self.out_height));
+        let bounds = (self.out_width, self.out_height);
+        let (dw, dh) = if self.format == DXGI_FORMAT_NV12 {
+            fit_size((cw, ch), bounds)
+        } else {
+            fit_bgra((cw, ch), bounds)
+        };
         let dx = (self.out_width - dw) / 2;
         let dy = (self.out_height - dh) / 2;
 
@@ -204,5 +227,70 @@ impl Converter {
             r.context("VideoProcessorBlt")?;
         }
         Ok(out_tex)
+    }
+}
+
+/// RGB textures have no chroma-alignment constraint, including one-pixel thumbnails.
+pub(crate) fn fit_bgra(src: (u32, u32), bounds: (u32, u32)) -> (u32, u32) {
+    let scale = (bounds.0 as f64 / src.0 as f64)
+        .min(bounds.1 as f64 / src.1 as f64)
+        .min(1.0);
+    (
+        ((src.0 as f64 * scale).round() as u32).max(1),
+        ((src.1 as f64 * scale).round() as u32).max(1),
+    )
+}
+
+pub(crate) struct BgraReadback {
+    converter: Converter,
+    staging: ID3D11Texture2D,
+}
+
+impl BgraReadback {
+    pub fn new(gpu: &Gpu, input: (u32, u32), output: (u32, u32)) -> Result<Self> {
+        let converter = Converter::with_format(gpu, input, output, 1, DXGI_FORMAT_B8G8R8A8_UNORM)?;
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: output.0,
+            Height: output.1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            MipLevels: 1,
+            ArraySize: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_STAGING,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            ..Default::default()
+        };
+        let mut staging = None;
+        unsafe { gpu.device.CreateTexture2D(&desc, None, Some(&mut staging)) }?;
+        Ok(Self {
+            converter,
+            staging: staging.context("BGRA staging texture")?,
+        })
+    }
+
+    pub fn read(&mut self, frame: &crate::capture::Frame, timestamp_us: i64) -> Result<crate::view::VideoFrame> {
+        let tex = self
+            .converter
+            .convert(&frame.texture, (frame.content_width, frame.content_height))?;
+        let ctx = &self.converter.gpu.context;
+        let (width, height) = (self.converter.out_width, self.converter.out_height);
+        let row = width as usize * 4;
+        let mut bgra = Vec::with_capacity(row * height as usize);
+        unsafe {
+            ctx.CopyResource(&self.staging, &tex);
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            ctx.Map(&self.staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+            for y in 0..height as usize {
+                let ptr = mapped.pData.cast::<u8>().add(y * mapped.RowPitch as usize);
+                bgra.extend_from_slice(std::slice::from_raw_parts(ptr, row));
+            }
+            ctx.Unmap(&self.staging, 0);
+        }
+        Ok(crate::view::VideoFrame {
+            width,
+            height,
+            bgra,
+            timestamp_us,
+        })
     }
 }

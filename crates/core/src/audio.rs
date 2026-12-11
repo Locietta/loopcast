@@ -18,8 +18,16 @@ pub const CHUNK_SAMPLES: usize = (SAMPLE_RATE / 100 * CHANNELS) as usize;
 pub enum AudioTarget {
     /// Only this process and its children (e.g. the shared window's app).
     IncludeTree(u32),
-    /// Everything except this process tree (own pid = whole system).
+    /// WASAPI excludes one tree. System audio excludes our own PID to avoid
+    /// sending remote playback back into the room. Excluding a different
+    /// process tree cannot also exclude loopcast.
     ExcludeTree(u32),
+}
+
+impl AudioTarget {
+    pub fn system() -> Self {
+        Self::ExcludeTree(std::process::id())
+    }
 }
 
 pub struct AudioCapture {
@@ -31,6 +39,21 @@ impl AudioCapture {
     /// Starts capturing; `on_chunk` receives 10 ms blocks of interleaved
     /// 48 kHz stereo i16 on the capture thread.
     pub fn start(target: AudioTarget, mut on_chunk: impl FnMut(Vec<i16>) + Send + 'static) -> Result<Self> {
+        Self::start_observed(
+            target,
+            move |chunk| {
+                on_chunk(chunk);
+                Ok(())
+            },
+            |_| {},
+        )
+    }
+
+    pub(crate) fn start_observed(
+        target: AudioTarget,
+        mut on_chunk: impl FnMut(Vec<i16>) -> Result<()> + Send + 'static,
+        on_error: impl FnOnce(&anyhow::Error) + Send + 'static,
+    ) -> Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<()>>();
         let thread = {
@@ -85,7 +108,7 @@ impl AudioCapture {
                             }
                             let mut start = 0;
                             while pending.len() - start >= CHUNK_SAMPLES {
-                                on_chunk(pending[start..start + CHUNK_SAMPLES].to_vec());
+                                on_chunk(pending[start..start + CHUNK_SAMPLES].to_vec())?;
                                 start += CHUNK_SAMPLES;
                             }
                             pending.drain(..start);
@@ -94,6 +117,7 @@ impl AudioCapture {
                         Ok(())
                     })();
                     if let Err(e) = r {
+                        on_error(&e);
                         warn!("audio capture stopped: {e:#}");
                         let _ = ready_tx.send(Err(e));
                     }

@@ -246,6 +246,7 @@ impl H264Encoder {
                 Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => break,
                 Err(e) => return Err(e).context("encoder GetEvent"),
             };
+            unsafe { event.GetStatus()?.ok() }.context("encoder event failed")?;
             let kind = unsafe { event.GetType()? };
             if kind == METransformNeedInput.0 as u32 {
                 self.need_input += 1;
