@@ -1,14 +1,17 @@
-//! "共享屏幕" dialog: screens / windows with thumbnails, quality preset and
-//! audio choice. Enumeration and thumbnails run on a worker thread.
+// "共享屏幕" dialog: screens / windows with thumbnails, quality preset and
+// audio choice. Enumeration and thumbnails run on a worker thread.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use futures::StreamExt;
+use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::select::{Select, SelectState};
+use gpui_kit::component::dialog::Confirm;
+use gpui_kit::component::select::{Select, SelectEvent, SelectState};
 use gpui_kit::component::tab::{Tab, TabBar};
-use gpui_kit::component::{ActiveTheme, Disableable, IconName, IndexPath, Sizable, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme, Disableable, Icon, IconName, IndexPath, Sizable, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use log::warn;
 use loopcast_core::settings::{ShareAudio, ShareSettings};
@@ -25,6 +28,7 @@ const THUMB_H: u32 = 180;
 #[derive(Debug, Clone)]
 struct SourceEntry {
     screen: bool,
+    primary: bool,
     title: String,
     subtitle: String,
     picked: PickedSource,
@@ -46,6 +50,8 @@ enum Msg {
     },
 }
 
+type ScanSources = dyn Fn(u64, Option<String>, futures::channel::mpsc::UnboundedSender<Msg>) + Send + Sync;
+
 pub enum PickerEvent {
     Start {
         options: ShareOptions,
@@ -58,26 +64,65 @@ impl EventEmitter<PickerEvent> for SharePicker {}
 
 pub struct SharePicker {
     settings: ShareSettings,
+    scan: Arc<ScanSources>,
     tab: usize,
     sources: Vec<SourceEntry>,
     thumbs: HashMap<usize, Arc<RenderImage>>,
-    selected: Option<usize>,
+    selected: [Option<PickedSource>; 2],
+    focus: FocusHandle,
+    focus_on_open: bool,
+    scanning: bool,
     encoder: Option<usize>,
     loading: bool,
     generation: u64,
     quality: Entity<SelectState<Vec<SharedString>>>,
     audio: Entity<SelectState<Vec<SharedString>>>,
+    screen_audio: Entity<SelectState<Vec<SharedString>>>,
+    _subscriptions: Vec<Subscription>,
     _task: Option<Task<()>>,
 }
 
 impl SharePicker {
     pub fn new(settings: ShareSettings, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let quality_labels: Vec<SharedString> = PRESETS.iter().map(|p| p.title.into()).collect();
+        Self::with_scanner(settings, Arc::new(enumerate), window, cx)
+    }
+
+    fn with_scanner(
+        settings: ShareSettings,
+        scan: Arc<ScanSources>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let quality_labels = PRESETS
+            .iter()
+            .map(|p| {
+                let description = match p.key {
+                    "720p30" => "节省带宽",
+                    "720p60" => "适合游戏",
+                    "1080p30" => "文字清晰",
+                    "1080p60" => "高清游戏",
+                    _ => "保留更多细节",
+                };
+                format!("{} · {description}", p.title).into()
+            })
+            .collect::<Vec<SharedString>>();
         let quality_ix = preset_index(&settings.profile);
         let quality = cx.new(|cx| SelectState::new(quality_labels, Some(IndexPath::new(quality_ix)), window, cx));
         let audio_labels: Vec<SharedString> = AUDIO_CHOICES.iter().map(|(_, l)| (*l).into()).collect();
         let audio_ix = audio_index(settings.audio);
         let audio = cx.new(|cx| SelectState::new(audio_labels, Some(IndexPath::new(audio_ix)), window, cx));
+        let screen_audio = cx.new(|cx| {
+            SelectState::new(
+                vec!["系统声音（整屏共享）".into(), "无".into()],
+                Some(IndexPath::new(usize::from(settings.audio == ShareAudio::None))),
+                window,
+                cx,
+            )
+        });
+        let subscriptions = [&audio, &screen_audio]
+            .into_iter()
+            .map(|select| cx.subscribe(select, |_, _, _: &SelectEvent<Vec<SharedString>>, cx| cx.notify()))
+            .collect();
         // Closing the dialog by starting a share skips `Dialog::on_close`;
         // release the thumbnails whichever way the picker goes away.
         cx.on_release_in(window, |this: &mut Self, window, _| {
@@ -86,21 +131,27 @@ impl SharePicker {
             }
         })
         .detach();
-        let mut this = Self {
+        let mut picker = Self {
             settings,
+            scan,
             tab: 0,
             sources: Vec::new(),
             thumbs: HashMap::new(),
-            selected: None,
+            selected: [None, None],
+            focus: cx.focus_handle(),
+            focus_on_open: true,
+            scanning: true,
             encoder: None,
             loading: false,
             generation: 0,
             quality,
             audio,
+            screen_audio,
+            _subscriptions: subscriptions,
             _task: None,
         };
-        this.refresh(window, cx);
-        this
+        picker.refresh(window, cx);
+        picker
     }
 
     /// Thumbnail images, for the owner to release with `Window::drop_image`.
@@ -114,13 +165,21 @@ impl SharePicker {
         }
         self.generation += 1;
         self.loading = true;
+        self.scanning = true;
         let generation = self.generation;
         let encoder_name = self.settings.encoder.clone();
         let (tx, mut rx) = futures::channel::mpsc::unbounded::<Msg>();
-        std::thread::Builder::new()
+        let scan = self.scan.clone();
+        if let Err(error) = std::thread::Builder::new()
             .name("loopcast-thumbs".into())
-            .spawn(move || enumerate(generation, encoder_name, tx))
-            .ok();
+            .spawn(move || scan(generation, encoder_name, tx))
+        {
+            warn!("source scan: {error}");
+            self.loading = false;
+            self.scanning = false;
+            self.sources.clear();
+            self.selected = [None, None];
+        }
         self._task = Some(cx.spawn(async move |this, cx| {
             while let Some(msg) = rx.next().await {
                 if this.update(cx, |this, cx| this.on_msg(msg, cx)).is_err() {
@@ -138,11 +197,19 @@ impl SharePicker {
                 list,
                 encoder,
             } if generation == self.generation => {
-                // Keep the selection if the same source is still there.
-                let previous = self.selected.and_then(|i| self.sources.get(i)).map(|s| s.picked);
+                for selection in &mut self.selected {
+                    *selection = selection.filter(|p| list.iter().any(|s| s.picked == *p));
+                }
+                if self.selected[0].is_none() {
+                    self.selected[0] = list
+                        .iter()
+                        .find(|s| s.primary)
+                        .or_else(|| list.iter().find(|s| s.screen))
+                        .map(|s| s.picked);
+                }
                 self.sources = list;
+                self.scanning = false;
                 self.encoder = encoder;
-                self.selected = previous.and_then(|p| self.sources.iter().position(|s| s.picked == p));
             }
             Msg::Thumb {
                 generation,
@@ -159,14 +226,40 @@ impl SharePicker {
         cx.notify();
     }
 
-    fn start(&mut self, cx: &mut Context<Self>) {
-        let Some(source) = self.selected.and_then(|i| self.sources.get(i)) else {
+    fn current(&self) -> Option<&SourceEntry> {
+        let selection = self.selected[self.tab]?;
+        self.sources
+            .iter()
+            .find(|s| !self.scanning && s.picked == selection && s.screen == (self.tab == 0))
+    }
+
+    fn audio_choice(&self, cx: &App) -> ShareAudio {
+        if self.tab == 0 {
+            if self
+                .screen_audio
+                .read(cx)
+                .selected_index(cx)
+                .is_some_and(|i| i.row == 1)
+            {
+                ShareAudio::None
+            } else if self.settings.audio == ShareAudio::System {
+                ShareAudio::System
+            } else {
+                ShareAudio::App // Monitors use system audio; keep the default window preference.
+            }
+        } else {
+            let ix = self.audio.read(cx).selected_index(cx).map(|i| i.row).unwrap_or(0);
+            AUDIO_CHOICES[ix].0
+        }
+    }
+
+    pub fn try_start(&mut self, cx: &mut Context<Self>) {
+        let Some(source) = self.current() else {
             return;
         };
         let q = self.quality.read(cx).selected_index(cx).map(|i| i.row).unwrap_or(2);
         let preset = &PRESETS[q.min(PRESETS.len() - 1)];
-        let a = self.audio.read(cx).selected_index(cx).map(|i| i.row).unwrap_or(0);
-        let audio = AUDIO_CHOICES[a.min(AUDIO_CHOICES.len() - 1)].0;
+        let audio = self.audio_choice(cx);
         let options = share_options(
             &source.picked,
             preset,
@@ -184,7 +277,8 @@ impl SharePicker {
 
     fn source_card(&self, index: usize, s: &SourceEntry, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let t = cx.theme().clone();
-        let selected = self.selected == Some(index);
+        let selected = self.selected[self.tab] == Some(s.picked);
+        let picked = s.picked;
         let thumb = match self.thumbs.get(&index) {
             Some(image) => img(ImageSource::Render(image.clone()))
                 .size_full()
@@ -202,25 +296,28 @@ impl SharePicker {
         };
         v_flex()
             .id(("source", index))
-            .w(px(220.))
+            .w_full()
+            .min_w_0()
             .gap_1()
             .p_1p5()
             .rounded_md()
             .border_2()
-            .border_color(if selected { t.primary } else { t.transparent })
+            .bg(if selected { t.secondary } else { t.background })
+            .border_color(if selected { t.primary } else { t.border })
             .hover(|d| d.bg(t.secondary))
             .cursor_pointer()
-            .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
-                this.selected = Some(index);
+            .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
+                window.focus(&this.focus, cx);
+                this.selected[this.tab] = Some(picked);
                 if ev.click_count() >= 2 {
-                    this.start(cx);
+                    this.try_start(cx);
                 }
                 cx.notify();
             }))
             .child(
                 div()
                     .w_full()
-                    .h(px(118.))
+                    .aspect_ratio(16. / 9.)
                     .rounded_sm()
                     .overflow_hidden()
                     .bg(black())
@@ -247,30 +344,39 @@ impl SharePicker {
 }
 
 impl Render for SharePicker {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if std::mem::take(&mut self.focus_on_open) {
+            window.focus(&self.focus, cx);
+        }
         let t = cx.theme().clone();
         let screens = self.tab == 0;
-        let entries: Vec<(usize, SourceEntry)> = self
+        let entries: Vec<_> = self
             .sources
             .iter()
             .enumerate()
             .filter(|(_, s)| s.screen == screens)
-            .map(|(i, s)| (i, s.clone()))
             .collect();
-        let mut grid = h_flex().flex_wrap().gap_2();
-        for (i, s) in &entries {
-            grid = grid.child(self.source_card(*i, s, cx));
-        }
-        if entries.is_empty() && !self.loading {
-            grid = grid.child(div().p_4().text_color(t.muted_foreground).child(if screens {
-                "没有找到屏幕"
-            } else {
-                "没有可共享的窗口"
-            }));
-        }
-        let can_start = self.selected.is_some();
+        let cols = if window.viewport_size().width < px(700.) { 2 } else { 3 };
+        let grid = div()
+            .grid()
+            .grid_cols(cols)
+            .gap_2()
+            .children(entries.iter().map(|(i, s)| self.source_card(*i, s, cx)));
+        let source = self.current();
+        let audio_hint = match (screens, self.audio_choice(cx)) {
+            (_, ShareAudio::None) => "仅共享画面",
+            (false, ShareAudio::App) => "仅共享此应用的声音",
+            _ => "共享系统声音，自动排除房间语音",
+        };
+        let preview = source.map(|s| format!("{} · {}", s.title, s.subtitle));
         v_flex()
+            .w_full()
             .gap_3()
+            .track_focus(&self.focus)
+            .on_action(cx.listener(|this, _: &Confirm, _, cx| {
+                cx.stop_propagation();
+                this.try_start(cx);
+            }))
             .child(
                 h_flex()
                     .justify_between()
@@ -278,9 +384,17 @@ impl Render for SharePicker {
                         TabBar::new("share-tabs")
                             .segmented()
                             .selected_index(self.tab)
-                            .child(Tab::new().label("屏幕"))
-                            .child(Tab::new().label("窗口"))
-                            .on_click(cx.listener(|this, ix: &usize, _, cx| {
+                            .children(
+                                [(Lucide::Monitor, "屏幕"), (Lucide::AppWindow, "窗口")]
+                                    .into_iter()
+                                    .map(|(icon, label)| {
+                                        Tab::new()
+                                            .aria_label(label)
+                                            .child(h_flex().gap_2().child(Icon::from(icon).small()).child(label))
+                                    }),
+                            )
+                            .on_click(cx.listener(|this, ix: &usize, window, cx| {
+                                window.focus(&this.focus, cx);
                                 this.tab = *ix;
                                 cx.notify();
                             })),
@@ -296,49 +410,72 @@ impl Render for SharePicker {
                     ),
             )
             .child(
-                div()
-                    .id("sources")
-                    .h(px(360.))
-                    .overflow_y_scroll()
-                    .border_1()
-                    .border_color(t.border)
-                    .rounded_md()
-                    .p_2()
-                    .child(grid),
-            )
-            .child(
                 h_flex()
-                    .gap_3()
                     .items_end()
+                    .gap_3()
                     .child(
                         v_flex()
+                            .flex_1()
+                            .min_w_0()
                             .gap_1()
-                            .w(px(200.))
-                            .child(div().text_sm().text_color(t.muted_foreground).child("画质"))
+                            .child(div().text_xs().text_color(t.muted_foreground).child("画质"))
                             .child(Select::new(&self.quality)),
                     )
                     .child(
                         v_flex()
+                            .flex_1()
+                            .min_w_0()
                             .gap_1()
-                            .w(px(160.))
-                            .child(div().text_sm().text_color(t.muted_foreground).child("声音"))
-                            .child(Select::new(&self.audio)),
-                    )
-                    .child(div().flex_1())
-                    .child(
-                        Button::new("go-live")
-                            .primary()
-                            .label("开始直播")
-                            .disabled(!can_start)
-                            .on_click(cx.listener(|this, _, _, cx| this.start(cx))),
+                            .child(div().text_xs().text_color(t.muted_foreground).child("直播声音"))
+                            .child(Select::new(if screens { &self.screen_audio } else { &self.audio })),
                     ),
             )
             .child(
-                div()
-                    .text_xs()
-                    .text_color(t.muted_foreground)
-                    .child("「系统声音」会排除 loopcast 自己播放的声音，别人不会听到自己的回声；共享整个屏幕时「应用声音」等同于系统声音。"),
+                h_flex()
+                    .justify_between()
+                    .gap_3()
+                    .p_3()
+                    .rounded_md()
+                    .bg(t.secondary)
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(preview.unwrap_or_else(|| {
+                                        if self.scanning {
+                                            "正在扫描屏幕与窗口…".into()
+                                        } else {
+                                            "请选择要共享的窗口或屏幕".into()
+                                        }
+                                    })),
+                            )
+                            .child(div().text_xs().text_color(t.muted_foreground).child(audio_hint)),
+                    )
+                    .child(
+                        Button::new("go-live")
+                            .primary()
+                            .icon(Lucide::ScreenShare)
+                            .label("开始直播")
+                            .disabled(source.is_none())
+                            .on_click(cx.listener(|this, _, _, cx| this.try_start(cx))),
+                    ),
             )
+            .when(!self.scanning, |d| {
+                if entries.is_empty() {
+                    d.child(div().p_4().text_sm().text_color(t.muted_foreground).child(if screens {
+                        "没有找到屏幕。连接显示器后可点击刷新。"
+                    } else {
+                        "没有可共享的窗口。打开应用后可点击刷新。"
+                    }))
+                } else {
+                    d.child(grid)
+                }
+            })
     }
 }
 
@@ -349,6 +486,7 @@ fn enumerate(generation: u64, encoder_name: Option<String>, tx: futures::channel
     for (i, m) in sources::monitors().into_iter().enumerate() {
         list.push(SourceEntry {
             screen: true,
+            primary: m.primary,
             title: format!("屏幕 {}{}", i + 1, if m.primary { "（主屏）" } else { "" }),
             subtitle: format!("{}×{}", m.width, m.height),
             picked: PickedSource {
@@ -363,6 +501,7 @@ fn enumerate(generation: u64, encoder_name: Option<String>, tx: futures::channel
         }
         list.push(SourceEntry {
             screen: false,
+            primary: false,
             title: w.title.clone(),
             subtitle: w.exe.clone(),
             picked: PickedSource {
