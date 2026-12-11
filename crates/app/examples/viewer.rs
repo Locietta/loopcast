@@ -280,11 +280,9 @@ impl Viewer {
             let hint = if !self.downscale || t.popout.is_some() {
                 None
             } else {
-                // Some headroom so a slightly larger tile does not look blurry.
-                t.view
-                    .read(cx)
-                    .display_size()
-                    .map(|(w, h)| ((w + 64).max(320), (h + 64).max(180)))
+                // The converter only shrinks by whole factors that keep the frame at
+                // least this large, so the GPU never has to upscale.
+                t.view.read(cx).display_size()
             };
             if let Some(v) = &t.video {
                 v.set_max_size(hint);

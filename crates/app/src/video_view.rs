@@ -59,10 +59,16 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use futures::StreamExt;
 use futures::channel::mpsc;
+use futures::future::Either;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use image::{Frame, RgbaImage};
 use loopcast_core::view::{FrameMailbox, VideoFrame, WakerId};
+
+/// How often an idle view checks whether its stream stalled.
+const STALL_TIMEOUT: Duration = Duration::from_secs(1);
+/// After this long without a new frame the stream counts as stalled (0 fps).
+const STALL_AFTER: Duration = Duration::from_secs(2);
 
 /// What an overlay may want to show about the stream.
 #[derive(Debug, Clone, Copy, Default)]
@@ -81,8 +87,11 @@ pub type OverlayFn = Box<dyn Fn(&VideoInfo, &mut Window, &mut App) -> AnyElement
 pub struct VideoView {
     mailbox: FrameMailbox,
     focus: FocusHandle,
-    /// Newest converted frame, not painted yet.
+    /// Newest converted frame, not painted yet, and its mailbox generation.
     pending: Option<Arc<RenderImage>>,
+    pending_generation: u64,
+    /// Asks the frame loop to look at the mailbox again.
+    kick: Arc<dyn Fn() + Send + Sync>,
     /// The mailbox was cleared; drop the displayed frames on the next render.
     cleared: bool,
     /// Frame handed to the renderer by the last render, and the one before it.
@@ -107,16 +116,21 @@ impl VideoView {
         // the mailbox already holds (e.g. when a pop-out opens mid-stream).
         let signalled = Arc::new(AtomicBool::new(true));
         let _ = tx.unbounded_send(());
-        let waker: WakerId = {
+        let kick: Arc<dyn Fn() + Send + Sync> = {
             let signalled = signalled.clone();
-            mailbox.add_waker(move || {
-                // Runs on the producer thread: only one message per update,
-                // however many frames are pushed meanwhile.
+            Arc::new(move || {
+                // Only one message per update, however many frames are pushed
+                // meanwhile.
                 if !signalled.swap(true, Ordering::AcqRel) {
                     let _ = tx.unbounded_send(());
                 }
             })
         };
+        // Runs on the producer thread.
+        let waker: WakerId = mailbox.add_waker({
+            let kick = kick.clone();
+            move || kick()
+        });
         let mb = mailbox.clone();
         let frames = cx.spawn(async move |this, cx| frame_loop(this, mb, rx, signalled, cx).await);
 
@@ -136,6 +150,8 @@ impl VideoView {
             mailbox,
             focus: cx.focus_handle(),
             pending: None,
+            pending_generation: 0,
+            kick,
             cleared: false,
             current: None,
             previous: None,
@@ -210,7 +226,16 @@ impl VideoView {
         &self.focus
     }
 
-    fn on_frame(&mut self, image: Option<Arc<RenderImage>>, cx: &mut Context<Self>) {
+    fn check_stalled(&mut self, cx: &mut Context<Self>) {
+        if self.info.fps > 0.0 && self.fps_window.0.elapsed() >= STALL_AFTER {
+            self.info.fps = 0.0;
+            self.fps_window = (Instant::now(), 0);
+            cx.notify();
+        }
+    }
+
+    fn on_frame(&mut self, image: Option<Arc<RenderImage>>, generation: u64, cx: &mut Context<Self>) {
+        self.pending_generation = generation;
         match image {
             Some(image) => {
                 // A frame that was converted but never painted was never
@@ -234,6 +259,11 @@ impl VideoView {
             self.info = VideoInfo::default();
         }
         let Some(next) = self.pending.take() else { return };
+        // The frame loop skips conversion while a frame waits to be painted;
+        // ask for the newest one now that this one is taken.
+        if self.mailbox.generation() != self.pending_generation {
+            (self.kick)();
+        }
         if let Some(old) = self.previous.take() {
             let _ = window.drop_image(old);
         }
@@ -262,12 +292,33 @@ async fn frame_loop(
     cx: &mut AsyncApp,
 ) {
     let mut shown: Option<u64> = None;
-    while wakeups.next().await.is_some() {
+    loop {
+        // Wake at least once a second so the fps shown for a stalled stream
+        // drops to zero instead of freezing at the last value.
+        let tick = cx.background_executor().timer(STALL_TIMEOUT);
+        match futures::future::select(wakeups.next(), tick).await {
+            Either::Left((None, _)) => break,
+            Either::Left((Some(()), _)) => {}
+            Either::Right(_) => {
+                if this.update(cx, |view, cx| view.check_stalled(cx)).is_err() {
+                    break;
+                }
+                continue;
+            }
+        }
         // Re-arm before reading, so a push racing with us sends a new wakeup.
         signalled.store(false, Ordering::Release);
         let update = match mailbox.latest() {
             Some((generation, _)) if shown == Some(generation) => continue,
             Some((generation, frame)) => {
+                // Back-pressure: convert at most one frame ahead of painting, so
+                // a hidden or minimized window costs nothing. `advance` kicks
+                // us again once the pending frame is taken.
+                match this.read_with(cx, |view, _| view.pending.is_some()) {
+                    Ok(true) => continue,
+                    Ok(false) => {}
+                    Err(_) => break,
+                }
                 shown = Some(generation);
                 // Copy off the UI thread; `frame` is released right after, so the
                 // producer can recycle its buffer.
@@ -281,7 +332,11 @@ async fn frame_loop(
             }
             None => continue,
         };
-        if this.update(cx, |view, cx| view.on_frame(update, cx)).is_err() {
+        let generation = shown.unwrap_or_else(|| mailbox.generation());
+        if this
+            .update(cx, |view, cx| view.on_frame(update, generation, cx))
+            .is_err()
+        {
             break;
         }
     }
