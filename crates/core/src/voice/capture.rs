@@ -62,6 +62,10 @@ impl Processor<'_> {
         self.apm
             .set_stream_delay_ms((self.render_delay + capture_delay).min(500) as i32)?;
         self.apm.process_stream(block, RATE as i32, 1)?;
+        let gain = f32::from_bits(state.gain.load(Relaxed));
+        for sample in block.iter_mut() {
+            *sample = dsp::pcm(dsp::limit(f32::from(*sample) * gain / 32768.0));
+        }
         let level = dsp::rms(block);
         state.input_level.store(level.to_bits(), Relaxed);
         let monitoring = state.monitor.load(Relaxed);
@@ -139,11 +143,10 @@ pub(super) fn capture(
             if info.flags.data_discontinuity {
                 used = 0;
             }
-            let gain = f32::from_bits(state.gain.load(Relaxed));
             for (i, frame) in bytes[..frames as usize * stride].chunks_exact(stride).enumerate() {
                 let (samples, _) = frame.as_chunks::<2>();
                 let sum: i32 = samples.iter().map(|&s| i32::from(i16::from_le_bytes(s))).sum();
-                block[used] = dsp::pcm(sum as f32 * gain / (32768.0 * device.channels as f32));
+                block[used] = dsp::pcm(sum as f32 / (32768.0 * device.channels as f32));
                 used += 1;
                 if used == FRAMES {
                     let delay = device.latency_ms + (frames - i as u32 - 1) * 1000 / RATE;
