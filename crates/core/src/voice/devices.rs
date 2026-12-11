@@ -148,10 +148,14 @@ pub(super) fn supervise(state: &Shared, direction: Direction, mut stream: impl F
             return;
         }
     };
-    let mut attempts = 0;
+    let progress = match direction {
+        Direction::Capture => &state.captured,
+        Direction::Render => &state.rendered,
+    };
+    let mut attempts = 0u32;
     while !state.stop.load(Relaxed) {
         let config = state.config.read().clone();
-        let started = Instant::now();
+        let started_at_block = progress.load(Relaxed);
         let result = Endpoint::open(direction, &config)
             .with_context(|| format!("打开{label}"))
             .and_then(|mut device| stream(&mut device));
@@ -163,10 +167,10 @@ pub(super) fn supervise(state: &Shared, direction: Direction, mut stream: impl F
             Direction::Render => state.mixer.lock().reset_playout(),
         }
         if let Err(err) = result {
-            if started.elapsed() > Duration::from_secs(2) {
+            if progress.load(Relaxed) - started_at_block >= 100 {
                 attempts = 0;
             }
-            attempts += 1;
+            attempts = attempts.saturating_add(1);
             if attempts == 3 {
                 let message = format!("{label}设备不可用：{err:#}");
                 log::warn!("{message}");

@@ -123,10 +123,17 @@ pub(super) fn capture(
     let mut used = 0;
     device.client.start_stream()?;
     let mut last_packet = Instant::now();
-    while device.active(state)? {
+    'stream: loop {
         // Query the client even on timeout so invalidation is observed if events stop.
         let _ = device.event.wait_for_event(80);
-        while let Some(frames) = capture.get_next_packet_size()?.filter(|&n| n > 0) {
+        // Recheck control state between packets even if a busy endpoint never empties.
+        loop {
+            if !device.active(state)? {
+                break 'stream;
+            }
+            let Some(frames) = capture.get_next_packet_size()?.filter(|&n| n > 0) else {
+                break;
+            };
             bytes.resize(frames as usize * stride, 0);
             let (frames, info) = capture.read_from_device(&mut bytes)?;
             if info.flags.data_discontinuity {
