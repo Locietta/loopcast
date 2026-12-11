@@ -10,6 +10,7 @@
 //!
 //! `LOOPCAST_SYNTHETIC=1920x1080@60x4` skips the network and feeds 4 tiles with
 //! a generated 1080p60 test pattern, to measure the display path alone.
+//! `LOOPCAST_AUTO_POPOUT=1` pops out the first tile automatically (testing).
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -46,7 +47,15 @@ struct Tile {
     /// `None` for synthetic sources.
     video: Option<RemoteVideo>,
     view: Entity<VideoView>,
-    popout: Option<WeakEntity<VideoView>>,
+    /// Open pop-out window; while it exists the tile shows a placeholder, so
+    /// the stream is not converted and uploaded twice.
+    popout: Option<(AnyWindowHandle, WeakEntity<VideoView>)>,
+}
+
+impl Tile {
+    fn popped_out(&self) -> bool {
+        self.popout.as_ref().is_some_and(|(_, v)| v.upgrade().is_some())
+    }
 }
 
 struct Viewer {
@@ -234,6 +243,7 @@ impl Viewer {
                     );
                     v
                 });
+                let auto_popout = self.tiles.is_empty() && std::env::var_os("LOOPCAST_AUTO_POPOUT").is_some();
                 self.tiles.push(Tile {
                     sid,
                     name: label,
@@ -242,6 +252,9 @@ impl Viewer {
                     view,
                     popout: None,
                 });
+                if auto_popout {
+                    self.pop_out(0, cx);
+                }
             }
             Msg::Removed(sid) => {
                 for t in self.tiles.iter().filter(|t| t.sid == sid) {
@@ -257,7 +270,7 @@ impl Viewer {
 
     fn update_hints(&mut self, cx: &mut Context<Self>) {
         self.ticks += 1;
-        let log_stats = self.ticks % 5 == 0;
+        let log_stats = self.ticks.is_multiple_of(5);
         for t in &mut self.tiles {
             if log_stats {
                 let info = t.view.read(cx).info();
@@ -274,7 +287,7 @@ impl Viewer {
                     s.fps
                 );
             }
-            if t.popout.as_ref().is_some_and(|p| p.upgrade().is_none()) {
+            if !t.popped_out() {
                 t.popout = None;
             }
             let hint = if !self.downscale || t.popout.is_some() {
@@ -292,8 +305,8 @@ impl Viewer {
 
     fn pop_out(&mut self, index: usize, cx: &mut Context<Self>) {
         let Some(tile) = self.tiles.get(index) else { return };
-        if let Some(p) = tile.popout.as_ref().and_then(|p| p.upgrade()) {
-            let _ = p;
+        if let Some((window, _)) = tile.popout.as_ref().filter(|_| tile.popped_out()) {
+            let _ = window.update(cx, |_, window, _| window.activate_window());
             return;
         }
         if let Some(v) = &tile.video {
@@ -302,11 +315,14 @@ impl Viewer {
         let task = video_view::open_popout(tile.mailbox.clone(), tile.name.clone(), cx);
         let sid = tile.sid.clone();
         cx.spawn(async move |this, cx| {
-            if let Ok((_, view)) = task.await {
-                let _ = this.update(cx, |this, _| {
+            if let Ok((window, view)) = task.await {
+                let _ = this.update(cx, |this, cx| {
                     if let Some(t) = this.tiles.iter_mut().find(|t| t.sid == sid) {
-                        t.popout = Some(view.downgrade());
+                        t.popout = Some((window, view.downgrade()));
                     }
+                    // Show the tile again once the pop-out closes.
+                    cx.observe_release(&view, |_, _, cx| cx.notify()).detach();
+                    cx.notify();
                 });
             }
         })
@@ -336,7 +352,19 @@ impl Render for Viewer {
                             .overflow_hidden()
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, _, _, cx| this.pop_out(i, cx)))
-                            .child(t.view.clone()),
+                            .child(if t.popped_out() {
+                                div()
+                                    .size_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .bg(rgb(0x111214))
+                                    .text_color(rgb(0x9a9a9a))
+                                    .child(format!("{} · 正在独立窗口中观看", t.name))
+                                    .into_any_element()
+                            } else {
+                                t.view.clone().into_any_element()
+                            }),
                     )
             }));
         v_flex()
@@ -384,7 +412,7 @@ fn synthetic_source(mailbox: FrameMailbox, w: u32, h: u32, fps: u32, seed: usize
         [255, 255, 255, 255], // white
         [0, 0, 0, 255],       // black
     ];
-    for (i, px) in base.chunks_exact_mut(4).enumerate() {
+    for (i, px) in base.as_chunks_mut::<4>().0.iter_mut().enumerate() {
         let x = i as u32 % w;
         px.copy_from_slice(&BARS[(x * 5 / w) as usize]);
     }
@@ -394,11 +422,13 @@ fn synthetic_source(mailbox: FrameMailbox, w: u32, h: u32, fps: u32, seed: usize
             let interval = Duration::from_secs_f64(1.0 / fps as f64);
             let mut next = std::time::Instant::now();
             let bar = (w / 40).max(4) as usize;
-            for n in (seed * 37).. {
+            let mut n = seed * 37;
+            loop {
+                n += 1;
                 let mut bgra = base.clone();
                 let x0 = (n * 8) % (w as usize - bar);
                 for row in bgra.chunks_exact_mut(w as usize * 4) {
-                    for px in row[x0 * 4..(x0 + bar) * 4].chunks_exact_mut(4) {
+                    for px in row[x0 * 4..(x0 + bar) * 4].as_chunks_mut::<4>().0 {
                         px.copy_from_slice(&[128, 128, 128, 255]);
                     }
                 }

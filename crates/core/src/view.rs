@@ -448,7 +448,7 @@ fn decimate(src: &[u8], stride: usize, k: usize, dw: usize, dh: usize, dst: &mut
         let r0 = &src[y0 * stride..][..dw * k];
         let r1 = &src[(y0 + 1) * stride..][..dw * k];
         if k == 2 {
-            for ((o, a), b) in out.iter_mut().zip(r0.chunks_exact(2)).zip(r1.chunks_exact(2)) {
+            for ((o, a), b) in out.iter_mut().zip(r0.as_chunks::<2>().0).zip(r1.as_chunks::<2>().0) {
                 *o = ((a[0] as u16 + a[1] as u16 + b[0] as u16 + b[1] as u16 + 2) >> 2) as u8;
             }
         } else {

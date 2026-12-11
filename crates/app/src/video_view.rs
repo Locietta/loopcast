@@ -81,6 +81,9 @@ pub struct VideoInfo {
     pub has_frame: bool,
 }
 
+/// Bounds of the view and the window's scale factor.
+type LayoutSample = (Bounds<Pixels>, f32);
+
 /// Draws on top of the video; called on every render.
 pub type OverlayFn = Box<dyn Fn(&VideoInfo, &mut Window, &mut App) -> AnyElement + 'static>;
 
@@ -105,7 +108,7 @@ pub struct VideoView {
     overlay: Option<OverlayFn>,
     fullscreen_controls: bool,
     /// Bounds and scale factor of the last layout, for [`Self::display_size`].
-    layout: Rc<Cell<Option<(Bounds<Pixels>, f32)>>>,
+    layout: Rc<Cell<Option<LayoutSample>>>,
     _frames: Task<()>,
 }
 
@@ -366,10 +369,7 @@ impl Render for VideoView {
         self.advance(window);
         let info = self.info;
         let layout = self.layout.clone();
-        let overlay = match &self.overlay {
-            Some(f) => Some(f(&info, window, cx)),
-            None => None,
-        };
+        let overlay = self.overlay.as_ref().map(|f| f(&info, window, cx));
         let fullscreen = self.fullscreen_controls;
 
         div()
