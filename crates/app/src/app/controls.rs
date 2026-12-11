@@ -305,7 +305,7 @@ impl LoopcastApp {
             .icon(if copied {
                 Icon::from(Lucide::Check)
             } else {
-                Icon::from(Lucide::Link)
+                Icon::from(Lucide::UserPlus)
             })
             .when(!compact, |b| b.label(if copied { "已复制" } else { "邀请" }))
             .tooltip("复制邀请链接（朋友用 loopcast 或浏览器打开）")

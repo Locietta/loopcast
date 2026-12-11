@@ -17,6 +17,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
+/// How long a pop-out keeps showing "直播已结束" before it closes.
+const POPOUT_ENDED_LINGER: Duration = Duration::from_secs(4);
+
 use gpui_kit::component::ActiveTheme;
 use gpui_kit::component::WindowExt;
 use gpui_kit::component::button::ButtonVariant;
@@ -35,7 +38,7 @@ use loopcast_core::view::{FrameMailbox, RemoteVideo};
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::chat::{ChatEvent, ChatPanel};
-use crate::settings_view::{SettingsEvent, SettingsView};
+use crate::settings_view::{SettingsEvent, SettingsTab, SettingsView};
 use crate::share_picker::{PickerEvent, SharePicker};
 use crate::shell::{HotkeyEvent, Hotkeys, Tray, TrayEvent, TrayState};
 use crate::video_adapter::{open_popout, video_view};
@@ -473,7 +476,23 @@ impl LoopcastApp {
                 }
             }
             Event::WatchEnded { identity } => {
-                self.close_popout(&identity, cx);
+                // The streamer stopped (or left): let an open pop-out say so
+                // for a moment instead of vanishing. Our own unwatch closes it.
+                let remote_end = !self.state.participant(&identity).is_some_and(|p| p.streaming);
+                match self.popouts.remove(&identity) {
+                    Some(handle) if remote_end => {
+                        let _ = handle.update(cx, |_, window, cx| {
+                            window.dispatch_action(Box::new(crate::popout::StreamEnded), cx)
+                        });
+                        cx.spawn(async move |_, cx| {
+                            cx.background_executor().timer(POPOUT_ENDED_LINGER).await;
+                            cx.update(|cx| close_window(handle, cx));
+                        })
+                        .detach();
+                    }
+                    Some(handle) => close_window(handle, cx),
+                    None => {}
+                }
                 self.watched.remove(&identity);
                 if self.focus.as_deref() == Some(identity.as_str()) {
                     self.focus = None;
@@ -964,10 +983,17 @@ impl LoopcastApp {
         .detach();
         window.open_dialog(cx, move |dialog, _, _| {
             let images = picker.clone();
+            let confirm = picker.clone();
             dialog
                 .title("共享屏幕")
                 .w(px(780.))
                 .child(picker.clone())
+                // Enter starts the selected source; the picker closes the
+                // dialog itself once the share is requested.
+                .on_ok(move |_, _, cx| {
+                    confirm.update(cx, |p, cx| p.try_start(cx));
+                    false
+                })
                 .on_close(move |_, window, cx| {
                     for image in images.update(cx, |p, _| p.take_images()) {
                         let _ = window.drop_image(image);
@@ -977,6 +1003,10 @@ impl LoopcastApp {
     }
 
     fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_settings_at(None, window, cx);
+    }
+
+    fn open_settings_at(&mut self, tab: Option<SettingsTab>, window: &mut Window, cx: &mut Context<Self>) {
         let view = cx.new(|cx| SettingsView::new(self.settings.clone(), self.client.clone(), window, cx));
         cx.subscribe_in(&view, window, |this, view, ev: &SettingsEvent, window, cx| {
             if let Some((kept, error)) = this.apply_settings(ev, window, cx) {
@@ -984,6 +1014,9 @@ impl LoopcastApp {
             }
         })
         .detach();
+        if let Some(tab) = tab {
+            view.update(cx, |v, cx| v.select_tab(tab, cx));
+        }
         let client = self.client.clone();
         window.open_dialog(cx, move |dialog, _, _| {
             let client = client.clone();
@@ -991,14 +1024,15 @@ impl LoopcastApp {
                 .title("设置")
                 .w(px(640.))
                 .child(view.clone())
+                // Enter inside Settings never closes it (edits save as typed).
+                .on_ok(|_, _, _| false)
                 .on_close(move |_, _, _| client.send(Command::SetMicTest(false)))
         });
     }
 
     /// Settings opened where the push-to-talk key is bound.
     fn open_hotkey_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_settings(window, cx);
-        // TODO(merge): select_tab(SettingsTab::Hotkeys) on the new SettingsView.
+        self.open_settings_at(Some(SettingsTab::Hotkeys), window, cx);
     }
 
     /// Applies settings from the dialog. Hotkeys are registered before they

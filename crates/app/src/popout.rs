@@ -66,7 +66,7 @@ pub fn open(
         display_id: display.map(|d| d.id()),
         kind: WindowKind::Normal,
         titlebar: Some(TitlebarOptions {
-            title: Some(format!("{name} 的直播 — loopcast").into()),
+            title: Some(format!("{name} — loopcast").into()),
             appears_transparent: true,
             ..Default::default()
         }),

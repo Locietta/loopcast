@@ -38,7 +38,8 @@ gpui_kit::assets::icon_assets!(
         RefreshCw,
         ChartNoAxesColumn,
         Info,
-        Check
+        Check,
+        UserPlus
     ]
 );
 
