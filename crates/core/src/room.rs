@@ -856,7 +856,11 @@ impl Actor {
                 }
             }
             if let Some(room) = room {
-                let _ = tokio::time::timeout(Duration::from_secs(3), room.close()).await;
+                match tokio::time::timeout(Duration::from_secs(3), room.close()).await {
+                    Ok(Ok(())) => info!("room closed"),
+                    Ok(Err(e)) => warn!("closing room: {e}"),
+                    Err(_) => warn!("closing room timed out"),
+                }
             }
         });
         self.track_cleanup(task);

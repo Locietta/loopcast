@@ -152,9 +152,8 @@ impl LoopcastApp {
 
         let hwnd = window_hwnd(window);
         let weak = cx.entity().downgrade();
-        window.on_window_should_close(cx, move |window, cx| {
-            weak.update(cx, |this, cx| this.should_close(window, cx))
-                .unwrap_or(true)
+        window.on_window_should_close(cx, move |_, cx| {
+            weak.update(cx, |this, _| this.should_close()).unwrap_or(true)
         });
 
         let mut this = Self {
@@ -356,7 +355,7 @@ impl LoopcastApp {
 
     // -- window / shell ----------------------------------------------------------
 
-    fn should_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    fn should_close(&mut self) -> bool {
         // Hiding needs a tray icon to come back from.
         if !self.quitting
             && self.state.in_room()
@@ -364,8 +363,8 @@ impl LoopcastApp {
             && self.tray.is_some()
             && let Some(hwnd) = self.hwnd
         {
+            // No toast here: nobody would see it on the hidden window.
             set_window_visible(hwnd, false);
-            window.push_notification(Notification::info("loopcast 仍在后台运行，可从托盘图标打开"), cx);
             return false;
         }
         self.quitting = true;
@@ -377,6 +376,7 @@ impl LoopcastApp {
         if let Some(hwnd) = self.hwnd {
             set_window_visible(hwnd, true);
         }
+        // gpui defers this to its executor (and handles the foreground lock).
         window.activate_window();
     }
 
@@ -1343,15 +1343,23 @@ fn window_hwnd(window: &Window) -> Option<isize> {
     }
 }
 
+/// Shows or hides the window without re-entering gpui: `ShowWindow` sends
+/// `WM_SHOWWINDOW`/paint messages synchronously, and gpui handles those by
+/// borrowing the app, which the caller (an `update`) already holds. The async
+/// variant only posts the request to our message queue.
 fn set_window_visible(hwnd: isize, visible: bool) {
     use windows::Win32::Foundation::HWND;
-    use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_RESTORE, SetForegroundWindow, ShowWindow};
+    use windows::Win32::UI::WindowsAndMessaging::{IsIconic, SW_HIDE, SW_RESTORE, SW_SHOW, ShowWindowAsync};
     let hwnd = HWND(hwnd as *mut std::ffi::c_void);
     // SAFETY: plain Win32 calls on our own top-level window handle.
     unsafe {
-        let _ = ShowWindow(hwnd, if visible { SW_RESTORE } else { SW_HIDE });
-        if visible {
-            let _ = SetForegroundWindow(hwnd);
-        }
+        let cmd = if !visible {
+            SW_HIDE
+        } else if IsIconic(hwnd).as_bool() {
+            SW_RESTORE
+        } else {
+            SW_SHOW
+        };
+        let _ = ShowWindowAsync(hwnd, cmd);
     }
 }
