@@ -28,7 +28,6 @@ use loopcast_core::view::{FrameMailbox, RemoteVideo};
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::chat::ChatPanel;
-use crate::hotkeys_shim::HotkeysShim as _; // TEMPORARY, see hotkeys_shim.rs
 use crate::settings_view::{SettingsEvent, SettingsView};
 use crate::share_picker::{PickerEvent, SharePicker};
 use crate::shell::{HotkeyEvent, Hotkeys, Tray, TrayEvent, TrayState};

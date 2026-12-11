@@ -3,7 +3,6 @@
 mod app;
 mod assets;
 mod chat;
-mod hotkeys_shim;
 mod presets;
 mod settings_view;
 mod share_picker;
