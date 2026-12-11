@@ -11,6 +11,7 @@ pub mod convert;
 pub mod encoder;
 pub mod gpu;
 pub mod h264;
+pub mod room;
 pub mod session;
 pub mod settings;
 pub mod share;

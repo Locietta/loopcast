@@ -4616,6 +4616,7 @@ name = "loopcast"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "chrono",
  "dirs 6.0.0",
  "embed-resource",
  "env_logger",
@@ -4624,8 +4625,11 @@ dependencies = [
  "image",
  "log",
  "loopcast-core",
+ "raw-window-handle",
+ "smallvec",
  "tokio",
  "tray-icon",
+ "windows 0.62.2",
  "windows-sys 0.61.2",
 ]
 

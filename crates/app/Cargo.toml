@@ -1,6 +1,6 @@
 [package]
 name = "loopcast"
-description = "Share a screen or window with its audio to a LiveKit room (desktop app)"
+description = "Voice channels and low-latency screen sharing for self-hosted LiveKit (desktop app)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -24,8 +24,12 @@ windows-sys = { version = "0.61", features = [
     "Win32_Foundation", "Win32_Security", "Win32_System_LibraryLoader",
     "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging",
 ] }
+windows.workspace = true
 # Frame type of gpui's RenderImage (same major as gpui-pre uses).
 image = { version = "0.25", default-features = false }
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+smallvec = "1"
+raw-window-handle = "0.6"
 
 [build-dependencies]
 embed-resource = "3"
