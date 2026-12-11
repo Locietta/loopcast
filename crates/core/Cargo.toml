@@ -11,6 +11,7 @@ anyhow.workspace = true
 log.workspace = true
 serde.workspace = true
 tokio.workspace = true
+futures-util = "0.3"
 reqwest.workspace = true
 livekit.workspace = true
 wasapi.workspace = true

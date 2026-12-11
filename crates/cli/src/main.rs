@@ -85,48 +85,46 @@ async fn watch(room: String, meet: String, seconds: u64) -> Result<()> {
     use futures_util::StreamExt;
     use loopcast_core::livekit::prelude::*;
     use loopcast_core::livekit::webrtc::audio_stream::native::NativeAudioStream;
-    use loopcast_core::livekit::webrtc::video_stream::native::NativeVideoStream;
+    use loopcast_core::view::RemoteVideo;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
     let d = loopcast_core::token::fetch(&meet, &room, "loopcast-watch").await?;
     let (_room, mut events) = Room::connect(&d.server_url, &d.participant_token, RoomOptions::default()).await?;
     eprintln!("watching {room} for {seconds}s");
-    let video_frames = Arc::new(AtomicU64::new(0));
-    let video_size = Arc::new(AtomicU64::new(0));
+    let rt = tokio::runtime::Handle::current();
+    let mut videos: Vec<(String, RemoteVideo)> = Vec::new();
     let audio_samples = Arc::new(AtomicU64::new(0));
     let audio_peak = Arc::new(AtomicU64::new(0));
     let deadline = tokio::time::sleep(Duration::from_secs(seconds));
     tokio::pin!(deadline);
     let mut tick = tokio::time::interval(Duration::from_secs(2));
-    let (mut lf, mut la) = (0u64, 0u64);
+    let mut la = 0u64;
     loop {
         tokio::select! {
             _ = &mut deadline => break,
             _ = tick.tick() => {
-                let f = video_frames.load(Relaxed);
+                videos.retain(|(_, v)| !v.is_ended());
+                for (who, v) in &videos {
+                    let s = v.stats();
+                    eprintln!(
+                        "video {who}: {:5.1} fps decoded, {:5.1} fps converted, {}x{}",
+                        s.decoded_fps, s.fps, s.width, s.height
+                    );
+                }
                 let a = audio_samples.load(Relaxed);
-                let s = video_size.load(Relaxed);
                 eprintln!(
-                    "video {:5.1} fps {}x{} | audio {:6.0} samples/s peak {:.3}",
-                    (f - lf) as f64 / 2.0, s >> 32, s & 0xffff_ffff,
+                    "audio {:6.0} samples/s peak {:.3}",
                     (a - la) as f64 / 2.0, audio_peak.swap(0, Relaxed) as f64 / i16::MAX as f64,
                 );
-                (lf, la) = (f, a);
+                la = a;
             }
             ev = events.recv() => match ev {
                 Some(RoomEvent::TrackSubscribed { track, publication, participant }) => {
                     eprintln!("subscribed {:?} {} from {} ({})", publication.source(), publication.mime_type(), participant.identity(), publication.sid());
                     match track {
                         RemoteTrack::Video(v) => {
-                            let (frames, size) = (video_frames.clone(), video_size.clone());
-                            tokio::spawn(async move {
-                                let mut s = NativeVideoStream::new(v.rtc_track());
-                                while let Some(f) = s.next().await {
-                                    frames.fetch_add(1, Relaxed);
-                                    size.store(((f.buffer.width() as u64) << 32) | f.buffer.height() as u64, Relaxed);
-                                }
-                            });
+                            videos.push((format!("{} {}", participant.identity(), publication.sid()), RemoteVideo::start(v, &rt)));
                         }
                         RemoteTrack::Audio(a) => {
                             let (samples, peak) = (audio_samples.clone(), audio_peak.clone());
@@ -139,6 +137,12 @@ async fn watch(room: String, meet: String, seconds: u64) -> Result<()> {
                                 }
                             });
                         }
+                    }
+                }
+                Some(RoomEvent::TrackUnsubscribed { publication, .. }) => {
+                    let sid = publication.sid().to_string();
+                    for (_, v) in videos.iter().filter(|(who, _)| who.ends_with(&sid)) {
+                        v.end();
                     }
                 }
                 Some(RoomEvent::Disconnected { reason }) => bail!("disconnected: {reason:?}"),

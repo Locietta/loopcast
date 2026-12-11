@@ -18,3 +18,5 @@ env_logger.workspace = true
 tokio.workspace = true
 futures = "0.3"
 gpui-kit = "0.13.0"
+# Frame type of gpui's RenderImage (same major as gpui-pre uses).
+image = { version = "0.25", default-features = false }
