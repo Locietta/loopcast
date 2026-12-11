@@ -15,3 +15,6 @@ reqwest.workspace = true
 livekit.workspace = true
 wasapi.workspace = true
 windows.workspace = true
+futures-util = "0.3"
+parking_lot = "0.12"
+rtrb = "0.3"
