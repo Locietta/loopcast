@@ -86,13 +86,9 @@ impl Mixer {
         }
         let mic = self.monitor.pop_front().filter(|_| monitor && !deafened);
         let mut block = [0; FRAMES * 2];
-        for (i, (dst, src)) in block
-            .as_chunks_mut::<2>()
-            .0
-            .iter_mut()
-            .zip(sum.as_chunks::<2>().0)
-            .enumerate()
-        {
+        let (output, _) = block.as_chunks_mut::<2>();
+        let (mixed, _) = sum.as_chunks::<2>();
+        for (i, (dst, src)) in output.iter_mut().zip(mixed).enumerate() {
             let local = self.cues.pop_front().unwrap_or_default() + mic.as_ref().map_or(0., |m| m[i] as f32 / 32768.);
             for (out, remote) in dst.iter_mut().zip(src) {
                 *out = dsp::pcm(dsp::limit(remote + local));
@@ -141,7 +137,8 @@ pub(super) fn render(state: &Shared, device: &mut Endpoint, reverse: &mut Produc
                 // On a mono speaker AEC must see the same downmix as the physical output.
                 if device.channels == 1 {
                     for frame in reference.as_chunks_mut::<2>().0 {
-                        frame.fill(((i32::from(frame[0]) + i32::from(frame[1])) / 2) as i16);
+                        let mono = ((i32::from(frame[0]) + i32::from(frame[1])) / 2) as i16;
+                        *frame = [mono; 2];
                     }
                 }
                 offset = 0;
