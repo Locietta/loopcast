@@ -5,7 +5,9 @@ use std::sync::{Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use livekit::options::{AudioEncoding, TrackPublishOptions, VideoCodec, VideoEncoderBackend, VideoEncoding};
+use livekit::options::{
+    AudioEncoding, DegradationPreference, TrackPublishOptions, VideoCodec, VideoEncoderBackend, VideoEncoding,
+};
 use livekit::prelude::*;
 use livekit::webrtc::audio_frame::AudioFrame;
 use livekit::webrtc::audio_source::{AudioSourceOptions, native::NativeAudioSource};
@@ -125,6 +127,9 @@ impl ScreenShare {
             video_codec: VideoCodec::H264,
             video_encoder: VideoEncoderBackend::PreEncoded,
             simulcast: false,
+            // Dropping an encoded delta frame breaks the downstream reference
+            // chain. Apply congestion feedback at the MFT before encoding.
+            degradation_preference: Some(DegradationPreference::MaintainFramerateAndResolution),
             video_encoding: Some(VideoEncoding {
                 max_bitrate: opts.video.max_bitrate_bps as u64,
                 max_framerate: opts.video.fps as f64,
