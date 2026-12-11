@@ -32,6 +32,7 @@ use crate::settings_view::{SettingsEvent, SettingsView};
 use crate::share_picker::{PickerEvent, SharePicker};
 use crate::shell::{HotkeyEvent, Hotkeys, Tray, TrayEvent, TrayState};
 use crate::video_adapter::{open_popout, video_view};
+use crate::video_view::VideoView;
 
 const SIDEBAR_W: f32 = 248.;
 const CHAT_W: f32 = 300.;
@@ -52,12 +53,14 @@ enum Tile {
 
 struct Watched {
     video: RemoteVideo,
-    view: AnyView,
+    view: Entity<VideoView>,
+    /// Last value passed to `RemoteVideo::set_max_size`.
+    max_size: Option<Option<(u32, u32)>>,
 }
 
 struct Preview {
     mailbox: FrameMailbox,
-    view: AnyView,
+    view: Entity<VideoView>,
 }
 
 struct VolumeSliders {
@@ -82,12 +85,15 @@ pub struct LoopcastApp {
     focus: Option<Tile>,
     sliders: HashMap<String, VolumeSliders>,
     input_level: f32,
+    /// Pop-out video windows by stream identity (local identity = preview).
+    popouts: HashMap<String, AnyWindowHandle>,
 
     tray: Option<Tray>,
     hotkeys: Option<Hotkeys>,
     hwnd: Option<isize>,
     quitting: bool,
     _tasks: Vec<Task<()>>,
+    _window_closed: Subscription,
 }
 
 /// Room client preferences from the saved settings.
@@ -155,6 +161,21 @@ impl LoopcastApp {
         window.on_window_should_close(cx, move |_, cx| {
             weak.update(cx, |this, _| this.should_close()).unwrap_or(true)
         });
+        let weak = cx.entity().downgrade();
+        // gpui runs these synchronously inside `update_window`, possibly while
+        // we are being updated (closing a pop-out ourselves): defer.
+        let window_closed = cx.on_window_closed(move |cx, closed| {
+            let weak = weak.clone();
+            cx.defer(move |cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    let before = this.popouts.len();
+                    this.popouts.retain(|_, h| h.window_id() != closed);
+                    if this.popouts.len() != before {
+                        cx.notify();
+                    }
+                });
+            });
+        });
 
         let mut this = Self {
             client,
@@ -170,11 +191,13 @@ impl LoopcastApp {
             focus: None,
             sliders: HashMap::new(),
             input_level: 0.0,
+            popouts: HashMap::new(),
             tray,
             hotkeys,
             hwnd,
             quitting: false,
             _tasks: tasks,
+            _window_closed: window_closed,
         };
         this.update_tray();
         // Debug builds: `LOOPCAST_DEV_AUTOJOIN=<room>` joins right away (UI testing).
@@ -220,14 +243,15 @@ impl LoopcastApp {
         })
     }
 
-    /// Mic meter refresh while the audio engine runs.
+    /// Mic meter refresh while the audio engine runs, and decode sizes of
+    /// watched streams.
     fn poll_levels(cx: &mut Context<Self>) -> Task<()> {
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_millis(80)).await;
                 let alive = this.update(cx, |this, cx| {
+                    this.update_video_sizes(cx);
                     let level = this.client.input_level();
-
                     if (level - this.input_level).abs() > 0.02 || (level == 0.0) != (this.input_level == 0.0) {
                         this.input_level = level;
                         if this.state.in_room() {
@@ -242,6 +266,52 @@ impl LoopcastApp {
         })
     }
 
+    /// Small tiles get downscaled frames (cheaper conversion and upload); the
+    /// focused tile and pop-outs get the full stream.
+    fn update_video_sizes(&mut self, cx: &App) {
+        for (identity, w) in &mut self.watched {
+            let full =
+                self.popouts.contains_key(identity) || self.focus.as_ref() == Some(&Tile::Stream(identity.clone()));
+            let want = if full { None } else { w.view.read(cx).display_size() };
+            if w.max_size != Some(want) {
+                log::debug!("max decode size for {identity}: {want:?}");
+                w.video.set_max_size(want);
+                w.max_size = Some(want);
+            }
+        }
+    }
+
+    fn open_popout(&mut self, identity: String, title: String, mailbox: FrameMailbox, cx: &mut Context<Self>) {
+        if let Some(handle) = self.popouts.get(&identity) {
+            let _ = handle.update(cx, |_, window, _| window.activate_window());
+            return;
+        }
+        let task = open_popout(title, mailbox, cx);
+        cx.spawn(async move |this, cx| {
+            let Ok((handle, _)) = task.await else { return };
+            let _ = this.update(cx, |this, cx| {
+                // The stream may have ended while the window opened.
+                let live = this.watched.contains_key(&identity)
+                    || (identity == this.state.local_identity && this.preview.is_some());
+                if live {
+                    if let Some(old) = this.popouts.insert(identity, handle) {
+                        close_window(old, cx);
+                    }
+                } else {
+                    close_window(handle, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn close_popout(&mut self, identity: &str, cx: &mut App) {
+        if let Some(handle) = self.popouts.remove(identity) {
+            close_window(handle, cx);
+        }
+    }
+
     // -- events ----------------------------------------------------------------
 
     fn on_event(&mut self, ev: Event, window: &mut Window, cx: &mut Context<Self>) {
@@ -250,6 +320,7 @@ impl LoopcastApp {
                 self.state = self.client.state();
                 self.prune();
                 self.update_tray();
+                self.dev_autowatch();
             }
             Event::Joined { room } => {
                 info!("joined {room}");
@@ -259,6 +330,9 @@ impl LoopcastApp {
             }
             Event::Left { error } => {
                 self.join_error = error.map(Into::into);
+                for (_, handle) in self.popouts.drain() {
+                    close_window(handle, cx);
+                }
                 self.watched.clear();
                 self.preview = None;
                 self.focus = None;
@@ -267,13 +341,33 @@ impl LoopcastApp {
             }
             Event::Chat(m) => self.chat.update(cx, |c, cx| c.push(m, cx)),
             Event::WatchStarted { identity, video } => {
+                // A new subscription has a new mailbox; a pop-out of the old one would freeze.
+                self.close_popout(&identity, cx);
                 let view = video_view(video.mailbox.clone(), window, cx);
-                self.watched.insert(identity.clone(), Watched { video, view });
-                if self.focus.is_none() {
+                self.watched.insert(
+                    identity.clone(),
+                    Watched {
+                        video,
+                        view,
+                        max_size: None,
+                    },
+                );
+                if cfg!(debug_assertions)
+                    && std::env::var("LOOPCAST_DEV_AUTOWATCH").is_ok_and(|v| v == "popout")
+                    && let Some(w) = self.watched.get(&identity)
+                {
+                    let mailbox = w.video.mailbox.clone();
+                    self.open_popout(identity.clone(), format!("{identity} 的直播 — loopcast"), mailbox, cx);
+                }
+                let dev_grid =
+                    cfg!(debug_assertions) && std::env::var("LOOPCAST_DEV_AUTOWATCH").is_ok_and(|v| v == "grid");
+                if self.focus.is_none() && !dev_grid {
                     self.focus = Some(Tile::Stream(identity));
                 }
             }
+
             Event::WatchEnded { identity } => {
+                self.close_popout(&identity, cx);
                 self.watched.remove(&identity);
                 if self.focus == Some(Tile::Stream(identity)) {
                     self.focus = None;
@@ -285,7 +379,10 @@ impl LoopcastApp {
             }
             Event::ShareStopped { reason } => {
                 self.preview = None;
-                let local = Tile::Stream(self.state.local_identity.clone());
+                let local_identity = self.state.local_identity.clone();
+                self.close_popout(&local_identity, cx);
+                let local = Tile::Stream(local_identity);
+
                 if self.focus.as_ref() == Some(&local) {
                     self.focus = None;
                 }
@@ -304,6 +401,20 @@ impl LoopcastApp {
             Event::Notice(e) => window.push_notification(Notification::warning(e), cx),
         }
         cx.notify();
+    }
+
+    /// Debug builds: `LOOPCAST_DEV_AUTOWATCH=1` watches every stream as it
+    /// appears, `=popout` also pops it out, `=grid` keeps it out of focus
+    /// (UI testing without clicking).
+    fn dev_autowatch(&mut self) {
+        if !cfg!(debug_assertions) || std::env::var_os("LOOPCAST_DEV_AUTOWATCH").is_none() {
+            return;
+        }
+        for p in &self.state.participants {
+            if p.streaming && !p.is_local && !p.watched {
+                self.client.send(Command::Watch(p.identity.clone()));
+            }
+        }
     }
 
     /// Drops per-participant UI state for people who left.
@@ -995,11 +1106,40 @@ impl LoopcastApp {
             .overflow_hidden()
             .bg(black());
 
-        // Content: local preview, a watched stream, or the "watch" card.
+        // Content: local preview, a watched stream, or the "watch" card. A
+        // popped-out stream is only drawn in its window (two views of one
+        // mailbox would halve the frame rate of both).
+        let popped = self.popouts.contains_key(&identity);
+        let popped_card = |cx: &mut Context<Self>| {
+            let id = identity.clone();
+            v_flex()
+                .size_full()
+                .items_center()
+                .justify_center()
+                .gap_2()
+                .bg(t.secondary)
+                .text_color(t.muted_foreground)
+                .when(size != TileSize::Strip, |d| d.child("正在独立窗口中播放"))
+                .child(
+                    Button::new(SharedString::from(format!("popin-{id}")))
+                        .small()
+                        .icon(Lucide::PictureInPicture2)
+                        .label("在这里显示")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.close_popout(&id, cx);
+                            cx.notify();
+                        })),
+                )
+        };
         let mut stats_line: Option<String> = None;
         if p.is_local {
             if let Some(pv) = &self.preview {
-                el = el.child(pv.view.clone());
+                if popped {
+                    el = el.child(popped_card(cx));
+                } else {
+                    el = el.child(pv.view.clone());
+                }
             }
             if let ShareState::Live { info, stats } = &self.state.share {
                 stats_line = Some(format!(
@@ -1021,7 +1161,11 @@ impl LoopcastApp {
                 );
             }
         } else if let Some(w) = self.watched.get(&identity) {
-            el = el.child(w.view.clone());
+            if popped {
+                el = el.child(popped_card(cx));
+            } else {
+                el = el.child(w.view.clone());
+            }
             let s = w.video.stats();
             if s.width > 0 {
                 stats_line = Some(format!("{}×{} · {:.0} fps", s.width, s.height, s.fps));
@@ -1084,16 +1228,23 @@ impl LoopcastApp {
             self.watched.get(&identity).map(|w| w.video.mailbox.clone())
         };
         let mut actions = h_flex().absolute().top_2().right_2().gap_1();
-        if let Some(mailbox) = mailbox {
+        if let Some(mailbox) = mailbox
+            && !popped
+        {
             let title = format!("{name} 的直播 — loopcast");
+            let id = identity.clone();
             actions = actions.child(
                 Button::new(SharedString::from(format!("popout-{identity}")))
                     .small()
                     .icon(Lucide::PictureInPicture2)
                     .tooltip("在新窗口中打开")
-                    .on_click(move |_, _, cx| open_popout(title.clone(), mailbox.clone(), cx)),
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.open_popout(id.clone(), title.clone(), mailbox.clone(), cx);
+                    })),
             );
         }
+
         if !p.is_local {
             let id = identity.clone();
             actions = actions.child(
@@ -1362,4 +1513,9 @@ fn set_window_visible(hwnd: isize, visible: bool) {
         };
         let _ = ShowWindowAsync(hwnd, cmd);
     }
+}
+
+/// Closes a pop-out window (no-op if the user already closed it).
+fn close_window(handle: AnyWindowHandle, cx: &mut App) {
+    let _ = handle.update(cx, |_, window, _| window.remove_window());
 }

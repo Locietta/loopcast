@@ -10,18 +10,21 @@ use loopcast_core::view::{FrameMailbox, VideoFrame};
 use crate::video_view::{self, VideoView};
 
 /// A view rendering the newest frame of `mailbox` (letterboxed).
-pub fn video_view(mailbox: FrameMailbox, window: &mut Window, cx: &mut App) -> AnyView {
+pub fn video_view(mailbox: FrameMailbox, window: &mut Window, cx: &mut App) -> Entity<VideoView> {
     cx.new(|cx| {
         let mut view = VideoView::new(mailbox, window, cx);
         view.set_placeholder("等待画面…".into(), cx);
         view
     })
-    .into()
 }
 
 /// Opens `mailbox` in its own resizable window (double-click / F11 = fullscreen).
-pub fn open_popout(title: String, mailbox: FrameMailbox, cx: &mut App) {
-    video_view::open_popout(mailbox, title.into(), cx).detach();
+pub fn open_popout(
+    title: String,
+    mailbox: FrameMailbox,
+    cx: &mut App,
+) -> Task<anyhow::Result<(AnyWindowHandle, Entity<VideoView>)>> {
+    video_view::open_popout(mailbox, title.into(), cx)
 }
 
 pub fn frame_to_image(frame: &VideoFrame) -> Option<Arc<RenderImage>> {
