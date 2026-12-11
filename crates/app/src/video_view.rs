@@ -10,7 +10,7 @@
 //!
 //! view.update(cx, |v, cx| {
 //!     v.set_label(Some("小明的屏幕".into()), cx);   // bottom-left name tag
-//!     v.set_show_stats(true, cx);                   // top-right "1920×1080 · 60 帧/秒"
+//!     v.set_show_stats(true, cx);                   // bottom-right "1920×1080 · 60 帧/秒"
 //!     v.set_placeholder("等待画面…".into(), cx);     // shown until the first frame
 //!     // Or draw your own overlay on top of the video (replaces label/stats):
 //!     v.set_overlay(Some(Box::new(|info: &VideoInfo, _window, _cx| {
@@ -81,6 +81,10 @@ pub struct VideoInfo {
     pub has_frame: bool,
 }
 
+/// Sent only on the first frame and when the decoded dimensions change.
+pub struct FrameSize(pub u32, pub u32);
+impl EventEmitter<FrameSize> for VideoView {}
+
 /// Bounds of the view and the window's scale factor.
 type LayoutSample = (Bounds<Pixels>, f32);
 
@@ -101,6 +105,10 @@ pub struct VideoView {
     current: Option<Arc<RenderImage>>,
     previous: Option<Arc<RenderImage>>,
     info: VideoInfo,
+    last_frame: Option<Instant>,
+    stalled: bool,
+    ended: bool,
+    rounded: bool,
     fps_window: (Instant, u32),
     label: Option<SharedString>,
     show_stats: bool,
@@ -109,7 +117,7 @@ pub struct VideoView {
     fullscreen_controls: bool,
     /// Bounds and scale factor of the last layout, for [`Self::display_size`].
     layout: Rc<Cell<Option<LayoutSample>>>,
-    _frames: Task<()>,
+    frames: Option<Task<()>>,
 }
 
 impl VideoView {
@@ -159,14 +167,18 @@ impl VideoView {
             current: None,
             previous: None,
             info: VideoInfo::default(),
+            last_frame: None,
+            stalled: false,
+            ended: false,
+            rounded: false,
             fps_window: (Instant::now(), 0),
             label: None,
             show_stats: false,
-            placeholder: "等待画面…".into(),
+            placeholder: "正在等待画面…".into(),
             overlay: None,
             fullscreen_controls: false,
             layout: Rc::default(),
-            _frames: frames,
+            frames: Some(frames),
         }
     }
 
@@ -229,8 +241,26 @@ impl VideoView {
         &self.focus
     }
 
+    pub fn round_corners(&mut self) {
+        self.rounded = true;
+    }
+
+    pub fn stream_ended(&mut self, cx: &mut Context<Self>) {
+        self.frames.take();
+        self.clear_frames();
+        cx.notify();
+    }
+
+    fn clear_frames(&mut self) {
+        self.ended = true;
+        self.pending = None;
+        self.cleared = true;
+        self.last_frame = None;
+    }
+
     fn check_stalled(&mut self, cx: &mut Context<Self>) {
-        if self.info.fps > 0.0 && self.fps_window.0.elapsed() >= STALL_AFTER {
+        if !self.stalled && self.last_frame.is_some_and(|at| at.elapsed() >= STALL_AFTER) {
+            self.stalled = true;
             self.info.fps = 0.0;
             self.fps_window = (Instant::now(), 0);
             cx.notify();
@@ -243,12 +273,20 @@ impl VideoView {
             Some(image) => {
                 // A frame that was converted but never painted was never
                 // uploaded either, so replacing it just drops its memory.
+                let size = image.size(0);
+                let (w, h) = (size.width.0 as u32, size.height.0 as u32);
+                if (self.info.width, self.info.height) != (w, h) {
+                    cx.emit(FrameSize(w, h));
+                }
+                if self.stalled || self.last_frame.is_none() {
+                    self.fps_window = (Instant::now(), 0);
+                }
+                self.last_frame = Some(Instant::now());
+                self.stalled = false;
+                self.ended = false;
                 self.pending = Some(image);
             }
-            None => {
-                self.pending = None;
-                self.cleared = true;
-            }
+            None => self.clear_frames(),
         }
         cx.notify();
     }
@@ -329,7 +367,7 @@ async fn frame_loop(
                     .spawn(async move { render_image(&frame) })
                     .await
             }
-            None if shown.is_some() => {
+            None if shown.is_some() || mailbox.generation() > 0 => {
                 shown = None;
                 None
             }
@@ -378,6 +416,7 @@ impl Render for VideoView {
             .relative()
             .size_full()
             .overflow_hidden()
+            .when(self.rounded, |d| d.rounded_lg())
             .bg(black())
             .child(
                 canvas(
@@ -387,12 +426,13 @@ impl Render for VideoView {
                 .absolute()
                 .size_full(),
             )
-            .child(match &self.current {
+            .child(match self.current.as_ref().filter(|_| !self.stalled) {
                 Some(image) => img(ImageSource::Render(image.clone()))
                     .absolute()
                     .top_0()
                     .left_0()
                     .size_full()
+                    .when(self.rounded, |i| i.rounded_lg())
                     .object_fit(ObjectFit::Contain)
                     .into_any_element(),
                 None => div()
@@ -401,17 +441,21 @@ impl Render for VideoView {
                     .items_center()
                     .justify_center()
                     .text_color(rgb(0x9a9a9a))
-                    .child(self.placeholder.clone())
+                    .child(if self.ended {
+                        "直播已结束".into()
+                    } else {
+                        self.placeholder.clone()
+                    })
                     .into_any_element(),
             })
             .when_some(overlay, |d, o| d.child(div().absolute().size_full().child(o)))
             .when(self.overlay.is_none(), |d| {
                 d.when_some(self.label.clone(), |d, l| d.child(tag(l).left_2().bottom_2()))
-                    .when(self.show_stats && info.has_frame, |d| {
+                    .when(self.show_stats && info.has_frame && !self.stalled, |d| {
                         d.child(
                             tag(format!("{}×{} · {:.0} 帧/秒", info.width, info.height, info.fps))
                                 .right_2()
-                                .top_2(),
+                                .bottom_2(),
                         )
                     })
             })
@@ -421,6 +465,7 @@ impl Render for VideoView {
                     move |ev: &MouseDownEvent, window, cx| {
                         window.focus(&focus, cx);
                         if ev.click_count == 2 {
+                            cx.stop_propagation();
                             window.toggle_fullscreen();
                         }
                     }

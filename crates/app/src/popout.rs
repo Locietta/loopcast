@@ -1,0 +1,493 @@
+//! Native stream window. Video and controls are sibling views so painting the
+//! next frame can reuse the entire controls subtree.
+use std::time::{Duration, Instant};
+
+use gpui_kit::assets::IconName as Lucide;
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::{IconName, Selectable, Sizable, h_flex};
+use gpui_kit::prelude::FluentBuilder;
+use gpui_kit::*;
+use loopcast_core::view::FrameMailbox;
+
+use crate::video_view::{FrameSize, VideoView};
+use crate::win32::{self, MIN_CLIENT, StreamAspect};
+
+const IDLE: Duration = Duration::from_millis(2500);
+const LEAVE_DELAY: Duration = Duration::from_millis(150);
+// TODO(merge): dispatch StreamEnded on WatchEnded / ShareStopped before releasing the stream.
+actions!(popout, [StreamEnded]);
+
+struct Popout {
+    video: Entity<VideoView>,
+    controls: Entity<Controls>,
+}
+
+impl Render for Popout {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let layer = StyleRefinement::default().absolute().size_full();
+        div()
+            .relative()
+            .size_full()
+            .child(self.video.clone().cached(layer.clone()))
+            .child(self.controls.clone().cached(layer))
+    }
+}
+
+// Keep the current width on source changes. A portrait source may instead hit
+// the available height. Both the viewport and work area are logical pixels.
+fn fitted_size(frame: (u32, u32), width: f32, limit: Size<Pixels>) -> Size<Pixels> {
+    let ratio = frame.0 as f32 / frame.1 as f32;
+    let min_width = (MIN_CLIENT.0 as f32).max(MIN_CLIENT.1 as f32 * ratio);
+    let w = width
+        .max(min_width)
+        .min(limit.width.into())
+        .min(f32::from(limit.height) * ratio);
+    size(px(w), px(w / ratio))
+}
+
+pub fn open(
+    name: String,
+    mailbox: FrameMailbox,
+    cx: &mut App,
+) -> Task<anyhow::Result<(AnyWindowHandle, Entity<VideoView>)>> {
+    let frame = mailbox
+        .latest()
+        .map(|(_, f)| (f.width, f.height))
+        .filter(|(w, h)| *w > 0 && *h > 0)
+        .unwrap_or((16, 9));
+    let display = cx.active_display().or_else(|| cx.primary_display());
+    let work = display
+        .as_ref()
+        .map(|d| d.visible_bounds())
+        .unwrap_or_else(|| Bounds::centered(None, size(px(1280.), px(720.)), cx));
+    let content = fitted_size(frame, 960., work.size.map(|p| p * 0.75));
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds::centered_at(work.center(), content))),
+        display_id: display.map(|d| d.id()),
+        kind: WindowKind::Normal,
+        titlebar: Some(TitlebarOptions {
+            title: Some(format!("{name} 的直播 — loopcast").into()),
+            appears_transparent: true,
+            ..Default::default()
+        }),
+        window_min_size: Some(size(px(MIN_CLIENT.0 as f32), px(MIN_CLIENT.1 as f32))),
+        inactive_frame_interval: None,
+        is_resizable: true,
+        ..Default::default()
+    };
+    let opened = gpui_kit::open_window(options, cx, move |window, cx| {
+        let video = cx.new(|cx| VideoView::new(mailbox, window, cx));
+        let controls = cx.new(|cx| Controls::new(name.into(), frame, video.clone(), window, cx));
+        cx.new(|_| Popout { video, controls })
+    });
+    cx.spawn(async move |cx| {
+        let (handle, popout) = opened.await?;
+        Ok((handle, popout.read_with(cx, |p, _| p.video.clone())))
+    })
+}
+
+struct Controls {
+    name: SharedString,
+    video: Entity<VideoView>,
+    aspect: Option<StreamAspect>,
+    focus: FocusHandle,
+    pinned: bool,
+    stats: bool,
+    visible: bool,
+    ended: bool,
+    over_buttons: bool,
+    keep_controls: bool,
+    first_frame: bool,
+    pending_fit: Option<(u32, u32)>,
+    cursor_hidden: bool,
+    deadline: Instant,
+    timer: Option<Task<()>>,
+}
+
+impl Controls {
+    fn new(
+        name: SharedString,
+        frame: (u32, u32),
+        video: Entity<VideoView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let aspect = win32::window_hwnd(window).map(|h| {
+            win32::enable_dark_frame(h);
+            StreamAspect::install(h, frame.0, frame.1)
+        });
+        cx.observe_window_appearance(window, |_, window, _| {
+            if let Some(h) = win32::window_hwnd(window) {
+                win32::enable_dark_frame(h);
+            }
+        })
+        .detach();
+        cx.subscribe_in(&video, window, |this, _, &FrameSize(w, h), window, cx| {
+            if let Some(aspect) = &this.aspect {
+                aspect.set(w, h);
+            }
+            this.pending_fit = Some((w, h));
+            this.fit_window(window, cx);
+        })
+        .detach();
+        cx.observe_window_bounds(window, |this, window, cx| {
+            this.fit_window(window, cx);
+            if !window.is_fullscreen() {
+                this.restore_cursor(window);
+            }
+            cx.notify();
+        })
+        .detach();
+        let focus = cx.focus_handle();
+        window.focus(&focus, cx);
+        let screenshot = cfg!(debug_assertions) && std::env::var_os("LOOPCAST_DEV_POPOUT_CONTROLS").is_some();
+        if screenshot {
+            video.update(cx, |v, cx| v.set_show_stats(true, cx));
+        }
+        let mut this = Self {
+            name,
+            video,
+            aspect,
+            focus,
+            pinned: false,
+            stats: screenshot,
+            visible: true,
+            ended: false,
+            over_buttons: false,
+            keep_controls: screenshot,
+            first_frame: true,
+            pending_fit: None,
+            cursor_hidden: false,
+            deadline: Instant::now() + IDLE,
+            timer: None,
+        };
+        this.arm_timer(window, cx);
+        this
+    }
+
+    fn fit_window(&mut self, window: &mut Window, cx: &App) {
+        let Some(frame) = self.pending_fit else { return };
+        if window.is_fullscreen() || !win32::window_hwnd(window).is_some_and(win32::can_fit_stream) {
+            return;
+        }
+        let Some(display) = window.display(cx) else { return };
+        self.pending_fit = None;
+        let work = display.visible_bounds();
+        // Window::resize keeps the top-left corner. In particular, a landscape
+        // stream rotating to portrait should not grow underneath the taskbar.
+        let origin = window.bounds().origin;
+        let remaining = size(work.right() - origin.x, work.bottom() - origin.y);
+        let ratio = frame.0 as f32 / frame.1 as f32;
+        let minimum = size(
+            px((MIN_CLIENT.0 as f32).max(MIN_CLIENT.1 as f32 * ratio)),
+            px((MIN_CLIENT.1 as f32).max(MIN_CLIENT.0 as f32 / ratio)),
+        );
+        let room = work.size.min(&remaining.max(&minimum));
+        let limit = if std::mem::take(&mut self.first_frame) {
+            room.min(&work.size.map(|p| p * 0.75))
+        } else {
+            room
+        };
+        let current = window.viewport_size();
+        let next = fitted_size(frame, current.width.into(), limit);
+        if current.to_device_pixels(window.scale_factor()) != next.to_device_pixels(window.scale_factor()) {
+            window.resize(next);
+        }
+    }
+
+    fn restore_cursor(&mut self, window: &Window) {
+        if std::mem::take(&mut self.cursor_hidden)
+            && let Some(h) = win32::window_hwnd(window)
+        {
+            win32::set_cursor_hidden(h, false);
+        }
+    }
+
+    fn arm_timer(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.keep_controls || self.timer.is_some() || self.over_buttons {
+            return;
+        }
+        let mut delay = self.deadline.saturating_duration_since(Instant::now());
+        self.timer = Some(cx.spawn_in(window, async move |weak, cx| {
+            loop {
+                cx.background_executor().timer(delay).await;
+                let next = weak.update_in(cx, |this, window, cx| {
+                    let remaining = this.deadline.saturating_duration_since(Instant::now());
+                    if !remaining.is_zero() {
+                        return Some(remaining);
+                    }
+                    this.visible = false;
+                    if window.is_fullscreen()
+                        && window.is_window_hovered()
+                        && let Some(h) = win32::window_hwnd(window)
+                    {
+                        win32::set_cursor_hidden(h, true);
+                        this.cursor_hidden = true;
+                    }
+                    this.timer = None;
+                    cx.notify();
+                    None
+                });
+                match next {
+                    Ok(Some(next)) => delay = next,
+                    _ => break,
+                }
+            }
+        }));
+    }
+
+    fn moved(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.restore_cursor(window);
+        if !self.visible {
+            self.visible = true;
+            cx.notify();
+        }
+        self.deadline = Instant::now() + IDLE;
+        self.arm_timer(window, cx);
+    }
+
+    fn leave(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.over_buttons || !self.visible {
+            return;
+        }
+        self.timer = None;
+        self.deadline = Instant::now() + LEAVE_DELAY;
+        self.arm_timer(window, cx);
+    }
+
+    fn toggle_fullscreen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.moved(window, cx);
+        window.toggle_fullscreen();
+    }
+
+    fn buttons(&self, fullscreen: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        h_flex()
+            .id("stream-controls")
+            .occlude()
+            .gap_1()
+            .p_1()
+            .rounded_lg()
+            .bg(rgba(0x16181ee0))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_hover(cx.listener(|this, over, window, cx| {
+                this.over_buttons = *over;
+                if *over {
+                    this.timer = None;
+                }
+                this.moved(window, cx);
+            }))
+            .child(
+                Button::new("pin")
+                    .ghost()
+                    .small()
+                    .selected(self.pinned)
+                    .icon(if self.pinned { Lucide::PinOff } else { Lucide::Pin })
+                    .tooltip(if self.pinned { "取消置顶" } else { "窗口置顶" })
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        let pinned = !this.pinned;
+                        window.defer(cx, move |window, _| {
+                            if let Some(h) = win32::window_hwnd(window) {
+                                win32::set_always_on_top(h, pinned);
+                            }
+                        });
+                        this.pinned = pinned;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Button::new("stats")
+                    .ghost()
+                    .small()
+                    .selected(self.stats)
+                    .icon(Lucide::ChartNoAxesColumn)
+                    .tooltip(if self.stats {
+                        "隐藏播放统计"
+                    } else {
+                        "显示播放统计"
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.stats = !this.stats;
+                        this.video.update(cx, |v, cx| v.set_show_stats(this.stats, cx));
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Button::new("fullscreen")
+                    .ghost()
+                    .small()
+                    .icon(if fullscreen {
+                        Lucide::Minimize2
+                    } else {
+                        Lucide::Maximize2
+                    })
+                    .tooltip(if fullscreen {
+                        "退出全屏（Esc）"
+                    } else {
+                        "全屏（F）"
+                    })
+                    .on_click(cx.listener(|this, _, window, cx| this.toggle_fullscreen(window, cx))),
+            )
+            .child(
+                Button::new("close")
+                    .ghost()
+                    .small()
+                    .icon(IconName::Close)
+                    .tooltip("关闭独立窗口")
+                    .on_click(|_, window, _| window.remove_window()),
+            )
+    }
+}
+
+impl Render for Controls {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let full = window.is_fullscreen();
+        div()
+            .id("stream-surface")
+            .track_focus(&self.focus)
+            .size_full()
+            .relative()
+            .when(!full, |d| d.window_control_area(WindowControlArea::Drag))
+            .on_mouse_move(cx.listener(|this, _, window, cx| this.moved(window, cx)))
+            .on_hover(cx.listener(|this, over, window, cx| {
+                if *over {
+                    this.moved(window, cx);
+                } else {
+                    this.leave(window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &StreamEnded, _, cx| {
+                this.ended = true;
+                this.video.update(cx, VideoView::stream_ended);
+                cx.stop_propagation();
+                cx.notify();
+            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                    window.focus(&this.focus, cx);
+                    if ev.click_count == 2 {
+                        cx.stop_propagation();
+                        this.toggle_fullscreen(window, cx);
+                    }
+                }),
+            )
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                if ev.keystroke.modifiers != Modifiers::default() {
+                    return;
+                }
+                match ev.keystroke.key.as_str() {
+                    "f" | "f11" => {}
+                    "escape" if window.is_fullscreen() => {}
+                    _ => return,
+                }
+                cx.stop_propagation();
+                if !ev.is_held {
+                    this.toggle_fullscreen(window, cx);
+                }
+            }))
+            .when(self.visible, |d| {
+                d.child(
+                    h_flex()
+                        .absolute()
+                        .top_0()
+                        .w_full()
+                        .items_start()
+                        .justify_between()
+                        .gap_2()
+                        .px_3()
+                        .pt(px(12.))
+                        .pb(px(32.))
+                        .bg(linear_gradient(
+                            180.,
+                            linear_color_stop(rgba(0x101217ef), 0.),
+                            linear_color_stop(rgba(0x10121700), 1.),
+                        ))
+                        .child(
+                            h_flex()
+                                .min_w_0()
+                                .gap_2()
+                                .h(px(34.))
+                                .text_color(white())
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(self.name.clone()),
+                                )
+                                .when(!self.ended, |d| {
+                                    d.child(
+                                        div()
+                                            .flex_none()
+                                            .rounded_sm()
+                                            .px_1p5()
+                                            .bg(rgb(0xac3046))
+                                            .text_xs()
+                                            .child("直播"),
+                                    )
+                                }),
+                        )
+                        .child(self.buttons(full, cx)),
+                )
+            })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{StreamEnded, open};
+    use loopcast_core::view::{FrameMailbox, VideoFrame};
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    #[ignore = "opens a native window on an interactive Windows desktop"]
+    fn native_window_follows_mailbox_resolution() {
+        let (sent, result) = mpsc::channel();
+        gpui_kit::application()
+            .with_assets(crate::assets::AppAssets)
+            .run(move |cx| {
+                gpui_kit::init(cx);
+                let mailbox = FrameMailbox::new();
+                let opened = open("画面尺寸测试".into(), mailbox.clone(), cx);
+                cx.spawn(async move |cx| {
+                    let outcome: anyhow::Result<()> = async {
+                        let (window, video) = opened.await?;
+                        for (w, h) in [(480, 360), (360, 480), (640, 360)] {
+                            mailbox.push(VideoFrame {
+                                width: w,
+                                height: h,
+                                bgra: vec![128; (w * h * 4) as usize],
+                                timestamp_us: 0,
+                            });
+                            let deadline = Instant::now() + Duration::from_secs(5);
+                            loop {
+                                cx.background_executor().timer(Duration::from_millis(50)).await;
+                                let (cw, ch) = window.update(cx, |_, window, _| {
+                                    let client = window.viewport_size().to_device_pixels(window.scale_factor());
+                                    (client.width.0, client.height.0)
+                                })?;
+                                if (cw * h as i32 - ch * w as i32).abs() <= w.max(h) as i32 {
+                                    eprintln!("frame {w}×{h}, client {cw}×{ch}");
+                                    break;
+                                }
+                                anyhow::ensure!(Instant::now() < deadline, "frame {w}×{h}, client stayed {cw}×{ch}");
+                            }
+                        }
+                        window.update(cx, |_, window, cx| window.dispatch_action(Box::new(StreamEnded), cx))?;
+                        let deadline = Instant::now() + Duration::from_secs(3);
+                        while video.read_with(cx, |v, _| v.info().has_frame) {
+                            cx.background_executor().timer(Duration::from_millis(50)).await;
+                            anyhow::ensure!(Instant::now() < deadline, "ended pop-out kept its last frame");
+                        }
+                        Ok(())
+                    }
+                    .await;
+                    let _ = sent.send(outcome);
+                    cx.update(|cx| cx.quit());
+                })
+                .detach();
+            });
+        result.recv().unwrap().unwrap();
+    }
+}
