@@ -88,16 +88,48 @@ impl Press {
             self.held = false;
             self.release();
         } else if !self.held {
-            self.held = true;
             let modifiers = MOD_KEYS
                 .iter()
                 .filter(|&&(_, l, r)| down(l) || down(r))
                 .fold(0, |bits, (m, _, _)| bits | m);
-            if self.binding.modifiers == modifiers {
-                self.speaking = true;
-                let _ = self.tx.unbounded_send(HotkeyEvent::PushToTalk(true));
-            }
+            self.press(modifiers);
         }
+    }
+
+    fn press(&mut self, modifiers: u32) {
+        self.held = true;
+        if modifiers & self.binding.modifiers == self.binding.modifiers {
+            self.speaking = true;
+            let _ = self.tx.unbounded_send(HotkeyEvent::PushToTalk(true));
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn ptt_allows_unrelated_modifiers_but_requires_the_configured_chord() {
+    for (binding, modifiers, active) in [
+        ("F13", MOD_SHIFT, true),
+        ("Mouse4", MOD_CONTROL | MOD_SHIFT, true),
+        ("Alt+Mouse5", MOD_ALT | MOD_SHIFT, true),
+        ("Alt+Mouse5", MOD_SHIFT, false),
+    ] {
+        let (tx, mut events) = mpsc::unbounded();
+        let mut press = Press {
+            binding: Accelerator::parse(binding).unwrap(),
+            held: false,
+            speaking: false,
+            tx,
+        };
+        press.press(modifiers);
+        assert_eq!(press.speaking, active);
+        press.input(press.binding.key, false);
+        assert!(!press.held && !press.speaking);
+        if active {
+            assert_eq!(events.try_recv().unwrap(), HotkeyEvent::PushToTalk(true));
+            assert_eq!(events.try_recv().unwrap(), HotkeyEvent::PushToTalk(false));
+        }
+        assert!(events.try_recv().is_err());
     }
 }
 
