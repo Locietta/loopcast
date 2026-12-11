@@ -24,6 +24,8 @@ windows-sys = { version = "0.61", features = [
     "Win32_Foundation", "Win32_Security", "Win32_System_LibraryLoader",
     "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging",
 ] }
+# Frame type of gpui's RenderImage (same major as gpui-pre uses).
+image = { version = "0.25", default-features = false }
 
 [build-dependencies]
 embed-resource = "3"

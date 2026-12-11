@@ -4621,6 +4621,7 @@ dependencies = [
  "env_logger",
  "futures",
  "gpui-kit",
+ "image",
  "log",
  "loopcast-core",
  "tokio",
