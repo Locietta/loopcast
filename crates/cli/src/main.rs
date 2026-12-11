@@ -358,7 +358,7 @@ async fn publish(
 }
 
 fn write_png(path: &Path, mut frame: VideoFrame) -> Result<()> {
-    for px in frame.bgra.chunks_exact_mut(4) {
+    for px in frame.bgra.as_chunks_mut::<4>().0 {
         px.swap(0, 2);
     }
     let mut encoder = png::Encoder::new(BufWriter::new(File::create(path)?), frame.width, frame.height);
