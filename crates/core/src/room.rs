@@ -117,6 +117,12 @@ pub enum Event {
         error: Option<String>,
     },
     Chat(ChatMessage),
+    /// A chat message was not sent (offline, reconnecting or a network
+    /// error); `text` is the message, for the UI to put back as a draft.
+    ChatFailed {
+        text: String,
+        error: String,
+    },
     WatchStarted {
         identity: String,
         video: RemoteVideo,
@@ -146,6 +152,7 @@ impl std::fmt::Debug for Event {
             Event::Joined { room } => write!(f, "Joined({room})"),
             Event::Left { error } => write!(f, "Left({error:?})"),
             Event::Chat(m) => write!(f, "Chat({})", m.id),
+            Event::ChatFailed { error, .. } => write!(f, "ChatFailed({error})"),
             Event::WatchStarted { identity, .. } => write!(f, "WatchStarted({identity})"),
             Event::WatchEnded { identity } => write!(f, "WatchEnded({identity})"),
             Event::ShareStarted { info, .. } => write!(f, "ShareStarted({}x{})", info.width, info.height),
@@ -306,13 +313,25 @@ impl RoomClient {
     }
 
     /// Microphone level (0..=1) for a meter; 0 while the audio engine is not
-    /// running (outside a room and the mic test).
+    /// running (outside a room and the mic test). This is measured before the
+    /// mute / voice-activity / push-to-talk gate: see [`Self::is_transmitting`].
     pub fn input_level(&self) -> f32 {
         self.voice
             .lock()
             .unwrap()
             .as_ref()
             .map_or(0.0, VoiceEngine::input_level)
+    }
+
+    /// Whether the microphone gate is open right now, i.e. other people hear
+    /// us (not muted or deafened, and the voice-activity threshold is met or
+    /// the push-to-talk key is held). False while the audio engine is off.
+    pub fn is_transmitting(&self) -> bool {
+        self.voice
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(VoiceEngine::is_transmitting)
     }
 
     /// Leaves the room (stopping a share before closing the connection, so no
@@ -656,6 +675,8 @@ struct Joined {
     room: Room,
     events: mpsc::UnboundedReceiver<RoomEvent>,
     mic: Option<LocalTrackPublication>,
+    /// Why the microphone could not be published (the session works without it).
+    mic_error: Option<String>,
     room_name: String,
 }
 
@@ -1231,6 +1252,9 @@ impl Actor {
         self.local_identity = lp.identity().to_string();
         self.connection = Connection::Connected;
         let remotes = j.room.remote_participants();
+        if let Some(e) = &j.mic_error {
+            self.emit(Event::Notice(format!("麦克风发布失败，其他人听不到你：{e}")));
+        }
         self.session = Some(Session {
             room: Arc::new(j.room),
             events: j.events,
@@ -1776,8 +1800,9 @@ impl Actor {
             }
             Err(e) => {
                 if wanted {
+                    // One event only: the UI words it as a start failure
+                    // (it never saw `ShareStarted`).
                     self.share = Share::Off;
-                    self.emit(Event::Error(format!("无法开始直播：{e:#}")));
                     self.emit(Event::ShareStopped {
                         reason: Some(ShareEnd::Error(format!("{e:#}"))),
                     });
@@ -1823,11 +1848,17 @@ impl Actor {
             return;
         }
         let Some(s) = &self.session else {
-            self.emit(Event::Error("尚未连接到房间，消息未发送".into()));
+            self.emit(Event::ChatFailed {
+                text,
+                error: "尚未连接到房间".into(),
+            });
             return;
         };
         if self.connection != Connection::Connected {
-            self.emit(Event::Error("正在重新连接，消息未发送".into()));
+            self.emit(Event::ChatFailed {
+                text,
+                error: "正在重新连接".into(),
+            });
             return;
         }
         // `send_text` unwraps the SDK session, which lives as long as the
@@ -1858,9 +1889,9 @@ impl Actor {
                         is_local: true,
                     }));
                 }
-                Err(e) => {
-                    warn!("sending chat failed: {e}");
-                    let _ = events.send(Event::Error(format!("消息发送失败：{e}")));
+                Err(error) => {
+                    warn!("sending chat failed: {error}");
+                    let _ = events.send(Event::ChatFailed { text, error });
                 }
             }
         });
@@ -1915,11 +1946,14 @@ async fn connect(
     .map_err(|_| anyhow::anyhow!("连接 {} 超时", details.server_url))?
     .with_context(|| format!("连接 {} 失败", details.server_url))?;
 
-    let mut mic = None;
+    let (mut mic, mut mic_error) = (None, None);
     if let Some(source) = mic_source {
         match publish_mic(&room.local_participant(), source, mic_muted).await {
             Ok(publication) => mic = Some(publication),
-            Err(e) => warn!("publishing microphone failed: {e:#}"),
+            Err(e) => {
+                warn!("publishing microphone failed: {e:#}");
+                mic_error = Some(describe_error(&e));
+            }
         }
     }
     Ok(Joined {
@@ -1931,6 +1965,7 @@ async fn connect(
         room,
         events,
         mic,
+        mic_error,
     })
 }
 

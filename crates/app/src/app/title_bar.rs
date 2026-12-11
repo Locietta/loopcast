@@ -1,0 +1,163 @@
+//! Self-drawn dark title bar (the window uses `appears_transparent`).
+//!
+//! Windows-specific behaviour comes from gpui's `WM_NCHITTEST` handling:
+//! the `Drag` area reports `HTCAPTION` (drag, double-click maximize, Aero
+//! snap, system menu on right-click) and the caption buttons report
+//! `HTMINBUTTON`/`HTMAXBUTTON`/`HTCLOSE`, so Windows 11 snap layouts appear
+//! on the maximize button and close goes through `WM_CLOSE` (our
+//! close-to-tray handler). The top ~8 px stay a resize border while restored.
+
+use gpui_kit::assets::IconName as Lucide;
+use gpui_kit::component::{ActiveTheme, Icon, IconName, Sizable, h_flex};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use loopcast_core::room::{Connection, Quality};
+
+use super::LoopcastApp;
+use super::widgets::{brand_mark, small_icon};
+
+/// Same as gpui-component's `TITLE_BAR_HEIGHT`, which notifications and
+/// dialogs already keep clear of.
+pub const TITLE_BAR_H: Pixels = gpui_kit::component::TITLE_BAR_HEIGHT;
+/// Windows 11 caption button width.
+const CAPTION_W: f32 = 46.;
+const CLOSE_HOVER: u32 = 0xc42b1c;
+
+#[derive(Clone, Copy)]
+enum Caption {
+    Min,
+    Max,
+    Close,
+}
+
+fn caption_button(kind: Caption, maximized: bool, cx: &App) -> Stateful<Div> {
+    let t = cx.theme();
+    let (id, icon, area) = match kind {
+        Caption::Min => ("caption-min", IconName::WindowMinimize, WindowControlArea::Min),
+        Caption::Max if maximized => ("caption-max", IconName::WindowRestore, WindowControlArea::Max),
+        Caption::Max => ("caption-max", IconName::WindowMaximize, WindowControlArea::Max),
+        Caption::Close => ("caption-close", IconName::WindowClose, WindowControlArea::Close),
+    };
+    let (hover_bg, hover_fg, active_bg) = match kind {
+        Caption::Close => (rgb(CLOSE_HOVER).into(), white(), rgba(0xc42b1ccc).into()),
+        _ => (hsla(0., 0., 1., 0.08), t.foreground, hsla(0., 0., 1., 0.05)),
+    };
+    div()
+        .id(id)
+        .flex()
+        .flex_none()
+        .w(px(CAPTION_W))
+        .h_full()
+        .items_center()
+        .justify_center()
+        .text_color(t.muted_foreground)
+        .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
+        .active(move |s| s.bg(active_bg))
+        // Clicks are handled by the OS (non-client hit test), not by gpui.
+        .window_control_area(area)
+        .child(Icon::new(icon).small())
+}
+
+impl LoopcastApp {
+    pub(super) fn render_title_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let t = cx.theme().clone();
+        let s = self.state.clone();
+        let in_room = matches!(s.connection, Connection::Connected | Connection::Reconnecting { .. });
+        let maximized = window.is_maximized();
+
+        let status = in_room.then(|| {
+            let local_quality = s.participant(&s.local_identity).map(|p| p.quality);
+            let (dot, text): (Hsla, &str) = match (s.connection, local_quality) {
+                (Connection::Reconnecting { .. }, _) => (t.warning, "正在重新连接…"),
+                (_, Some(Quality::Poor)) => (t.warning, "语音已连接 · 网络较差"),
+                (_, Some(Quality::Lost)) => (t.danger, "语音已连接 · 网络中断"),
+                _ => (t.success, "语音已连接"),
+            };
+            h_flex()
+                .flex_none()
+                .gap_1p5()
+                .items_center()
+                .text_xs()
+                .text_color(dot)
+                .child(div().size(px(7.)).rounded_full().bg(dot))
+                .child(text)
+                .when_some(
+                    local_quality.and_then(|q| super::widgets::quality_icon(q, cx)),
+                    |d, i| d.child(i.xsmall()),
+                )
+        });
+        let sharing = !s.share.is_off();
+
+        h_flex()
+            .id("title-bar")
+            .flex_none()
+            .w_full()
+            .h(TITLE_BAR_H)
+            .bg(t.title_bar)
+            .border_b_1()
+            .border_color(t.title_bar_border)
+            .child(
+                // Everything here is display-only: the whole strip drags the
+                // window. Interactive children would need `.occlude()`.
+                h_flex()
+                    .id("title-drag")
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .pl_3()
+                    .pr_2()
+                    .gap_2()
+                    .items_center()
+                    .overflow_hidden()
+                    .window_control_area(WindowControlArea::Drag)
+                    .child(brand_mark(16.))
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.foreground)
+                            .child("loopcast"),
+                    )
+                    .when(in_room, |d| {
+                        d.child(div().flex_none().text_sm().text_color(t.muted_foreground).child("/"))
+                            .child(
+                                h_flex()
+                                    .min_w_0()
+                                    .gap_1p5()
+                                    .items_center()
+                                    .child(small_icon(Lucide::Volume2, t.muted_foreground).xsmall())
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .text_ellipsis()
+                                            .whitespace_nowrap()
+                                            .text_sm()
+                                            .text_color(t.foreground)
+                                            .child(s.room.clone()),
+                                    ),
+                            )
+                            .children(status)
+                            .when(sharing, |d| {
+                                d.child(
+                                    h_flex()
+                                        .flex_none()
+                                        .gap_1()
+                                        .px_1p5()
+                                        .rounded(px(4.))
+                                        .bg(t.danger)
+                                        .text_color(white())
+                                        .text_xs()
+                                        .font_weight(FontWeight::BOLD)
+                                        .child(Icon::new(Lucide::ScreenShare).xsmall())
+                                        .child("你正在直播"),
+                                )
+                            })
+                    }),
+            )
+            .child(caption_button(Caption::Min, maximized, cx))
+            .child(caption_button(Caption::Max, maximized, cx))
+            .child(caption_button(Caption::Close, maximized, cx))
+    }
+}

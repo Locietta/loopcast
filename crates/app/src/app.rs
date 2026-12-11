@@ -1,56 +1,46 @@
-//! Root view: join screen and the in-room layout (participants sidebar,
-//! stage with tiles, chat panel, bottom control bar) plus shell wiring
-//! (tray, hotkeys, single-instance activation, close-to-tray).
+//! Root view: the self-drawn title bar, the join screen and the in-room layout
+//! (participants sidebar, stage with tiles, chat panel, bottom control bar),
+//! plus shell wiring (tray, hotkeys, single-instance activation, close-to-tray).
+//!
+//! Rendering lives in the submodules; this file owns the state and actions.
 
+mod controls;
+mod join;
+mod sidebar;
+mod stage;
+mod title_bar;
+mod widgets;
+
+use std::cell::Cell;
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
-use gpui_kit::assets::IconName as Lucide;
-use gpui_kit::component::badge::Badge;
-use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::input::{Input, InputState};
-use gpui_kit::component::list::ListItem;
+use gpui_kit::component::ActiveTheme;
+use gpui_kit::component::WindowExt;
+use gpui_kit::component::button::ButtonVariant;
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::notification::Notification;
-use gpui_kit::component::popover::Popover;
-use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
-use gpui_kit::component::{ActiveTheme, Disableable, Icon, IconName, Sizable, WindowExt, h_flex, v_flex};
-use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::component::slider::{SliderEvent, SliderState};
+use gpui_kit::component::v_flex;
 use gpui_kit::*;
 use log::{info, warn};
 use loopcast_core::room::{
-    ClientConfig, Command, Connection, Event, JoinRequest, ParticipantInfo, Quality, RoomClient, RoomState, ShareState,
-    invite_url,
+    ClientConfig, Command, Connection, Event, ParticipantInfo, RoomClient, RoomState, invite_url,
 };
-use loopcast_core::settings::{HotkeySettings, Settings, VolumeSettings};
+use loopcast_core::settings::{HotkeySettings, Settings, VolumeSettings, dev_profile};
 use loopcast_core::share::ShareEnd;
 use loopcast_core::view::{FrameMailbox, RemoteVideo};
 use tokio::sync::mpsc::UnboundedReceiver;
 
-use crate::chat::ChatPanel;
+use crate::chat::{ChatEvent, ChatPanel};
 use crate::settings_view::{SettingsEvent, SettingsView};
 use crate::share_picker::{PickerEvent, SharePicker};
 use crate::shell::{HotkeyEvent, Hotkeys, Tray, TrayEvent, TrayState};
 use crate::video_adapter::{open_popout, video_view};
 use crate::video_view::VideoView;
-use crate::win32::{set_window_visible, window_hwnd};
-
-const SIDEBAR_W: f32 = 248.;
-const CHAT_W: f32 = 300.;
-const SPEAKING: u32 = 0x23a55a;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TileSize {
-    Focus,
-    Grid,
-    Strip,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Tile {
-    Person(String),
-    Stream(String),
-}
+use crate::win32::{enable_dark_frame, set_window_visible, window_hwnd};
 
 struct Watched {
     video: RemoteVideo,
@@ -74,27 +64,40 @@ pub struct LoopcastApp {
     client: RoomClient,
     pub settings: Settings,
     state: Arc<RoomState>,
+    /// Root focus target (Esc: cancel joining / leave focus mode).
+    focus_handle: FocusHandle,
 
     meet_input: Entity<InputState>,
     name_input: Entity<InputState>,
     room_input: Entity<InputState>,
     join_error: Option<SharedString>,
+    /// The Meet address is shown as an editable field (first run, or the
+    /// user clicked "更改"); otherwise it is a one-line summary.
+    editing_server: bool,
 
     chat: Entity<ChatPanel>,
     watched: HashMap<String, Watched>,
     preview: Option<Preview>,
-    focus: Option<Tile>,
+    /// Identity whose stream fills the stage.
+    focus: Option<String>,
     sliders: HashMap<String, VolumeSliders>,
     input_level: f32,
+    /// The microphone gate is open: other people hear us right now.
+    transmitting: bool,
     /// Pop-out video windows by stream identity (local identity = preview).
     popouts: HashMap<String, AnyWindowHandle>,
+    /// Stage content size measured during the last paint (tile layout).
+    stage_size: Rc<Cell<Option<Size<Pixels>>>>,
+    /// "已复制" feedback on the invite buttons; the counter expires old timers.
+    invite_copied: Option<u64>,
+    window_title: String,
 
     tray: Option<Tray>,
     hotkeys: Option<Hotkeys>,
     hwnd: Option<isize>,
     quitting: bool,
     _tasks: Vec<Task<()>>,
-    _window_closed: Subscription,
+    _subscriptions: Vec<Subscription>,
 }
 
 /// Room client preferences from the saved settings.
@@ -104,6 +107,28 @@ pub fn client_config(settings: &Settings) -> ClientConfig {
         input_gain: settings.voice.input_gain,
         volumes: settings.volumes.clone(),
         cues: settings.ui.notification_sounds,
+    }
+}
+
+/// OS window title (taskbar, Alt-Tab): `loopcast · <room>` while in a room.
+/// Debug builds with a dev profile append it, so test windows are easy to
+/// tell apart (and to find for screenshots).
+pub fn window_title(room: Option<&str>) -> String {
+    let mut title = match room {
+        Some(room) if !room.is_empty() => format!("loopcast · {room}"),
+        _ => "loopcast".to_string(),
+    };
+    if let Some(p) = dev_profile() {
+        title.push_str(&format!(" [dev:{p}]"));
+    }
+    title
+}
+
+fn dev_env(name: &str) -> Option<String> {
+    if cfg!(debug_assertions) {
+        std::env::var(name).ok()
+    } else {
+        None
     }
 }
 
@@ -124,10 +149,20 @@ impl LoopcastApp {
                     .default_value(value)
             })
         };
-        let meet_input = input(&settings.meet_url, "https://meet.example.com", window, cx);
+        let meet_input = input(&settings.meet_url, "https://meet.example.com 或邀请链接", window, cx);
         let name_input = input(&settings.display_name, "在房间里显示的名字", window, cx);
-        let room_input = input(&settings.last_room, "房间名", window, cx);
+        let room_input = input(&settings.last_room, "房间名，或粘贴邀请链接", window, cx);
         let chat = cx.new(|cx| ChatPanel::new(client.clone(), settings.ui.chat_open, window, cx));
+
+        let mut subscriptions = Vec::new();
+        for input in [&meet_input, &name_input, &room_input] {
+            subscriptions.push(cx.subscribe_in(input, window, Self::on_join_input));
+        }
+        subscriptions.push(
+            cx.subscribe_in(&chat, window, |this, _, ev: &ChatEvent, window, cx| match ev {
+                ChatEvent::Close => this.set_chat_open(false, window, cx),
+            }),
+        );
 
         let mut tasks = vec![Self::drain_events(events, window, cx), Self::poll_levels(cx)];
 
@@ -172,14 +207,28 @@ impl LoopcastApp {
         }
 
         let hwnd = window_hwnd(window);
+        // Our UI is always dark; gpui follows the OS theme for the DWM frame
+        // (border, shadow, snap preview) and re-applies it right after the
+        // appearance callback, so ours goes in on the next frame.
+        if let Some(h) = hwnd {
+            enable_dark_frame(h);
+        }
+        subscriptions.push(window.observe_window_appearance(|window, _| {
+            window.on_next_frame(|window, _| {
+                if let Some(h) = window_hwnd(window) {
+                    enable_dark_frame(h);
+                }
+            });
+        }));
         let weak = cx.entity().downgrade();
-        window.on_window_should_close(cx, move |_, cx| {
-            weak.update(cx, |this, _| this.should_close()).unwrap_or(true)
+        window.on_window_should_close(cx, move |window, cx| {
+            weak.update(cx, |this, cx| this.should_close(window, cx))
+                .unwrap_or(true)
         });
         let weak = cx.entity().downgrade();
         // gpui runs these synchronously inside `update_window`, possibly while
         // we are being updated (closing a pop-out ourselves): defer.
-        let window_closed = cx.on_window_closed(move |cx, closed| {
+        subscriptions.push(cx.on_window_closed(move |cx, closed| {
             let weak = weak.clone();
             cx.defer(move |cx| {
                 let _ = weak.update(cx, |this, cx| {
@@ -190,35 +239,42 @@ impl LoopcastApp {
                     }
                 });
             });
-        });
+        }));
 
+        let editing_server = join::normalize_meet_url(&settings.meet_url).is_none();
         let mut this = Self {
             client,
             settings,
             state: Arc::default(),
+            focus_handle: cx.focus_handle(),
             meet_input,
             name_input,
             room_input,
             join_error: None,
+            editing_server,
             chat,
             watched: HashMap::new(),
             preview: None,
             focus: None,
             sliders: HashMap::new(),
             input_level: 0.0,
+            transmitting: false,
             popouts: HashMap::new(),
+            stage_size: Rc::default(),
+            invite_copied: None,
+            window_title: String::new(),
             tray,
             hotkeys,
             hwnd,
             quitting: false,
             _tasks: tasks,
-            _window_closed: window_closed,
+            _subscriptions: subscriptions,
         };
         this.update_tray();
+        this.sync_window_title(window);
+        this.focus_join_field(window, cx);
         // Debug builds: `LOOPCAST_DEV_AUTOJOIN=<room>` joins right away (UI testing).
-        if cfg!(debug_assertions)
-            && let Ok(room) = std::env::var("LOOPCAST_DEV_AUTOJOIN")
-        {
+        if let Some(room) = dev_env("LOOPCAST_DEV_AUTOJOIN") {
             this.room_input.update(cx, |i, cx| i.set_value(room, window, cx));
             this.join(window, cx);
         }
@@ -258,8 +314,8 @@ impl LoopcastApp {
         })
     }
 
-    /// Mic meter refresh while the audio engine runs, and decode sizes of
-    /// watched streams.
+    /// Mic meter / transmit indicator refresh while the audio engine runs,
+    /// and decode sizes of watched streams.
     fn poll_levels(cx: &mut Context<Self>) -> Task<()> {
         cx.spawn(async move |this, cx| {
             loop {
@@ -267,8 +323,14 @@ impl LoopcastApp {
                 let alive = this.update(cx, |this, cx| {
                     this.update_video_sizes(cx);
                     let level = this.client.input_level();
-                    if (level - this.input_level).abs() > 0.02 || (level == 0.0) != (this.input_level == 0.0) {
+                    let transmitting = this.client.is_transmitting();
+                    let moved = (level - this.input_level).abs() > 0.02 || (level == 0.0) != (this.input_level == 0.0);
+                    if transmitting != this.transmitting {
+                        log::debug!("transmitting: {transmitting} (level {level:.3})");
+                    }
+                    if moved || transmitting != this.transmitting {
                         this.input_level = level;
+                        this.transmitting = transmitting;
                         if this.state.in_room() {
                             cx.notify();
                         }
@@ -285,8 +347,7 @@ impl LoopcastApp {
     /// focused tile and pop-outs get the full stream.
     fn update_video_sizes(&mut self, cx: &App) {
         for (identity, w) in &mut self.watched {
-            let full =
-                self.popouts.contains_key(identity) || self.focus.as_ref() == Some(&Tile::Stream(identity.clone()));
+            let full = self.popouts.contains_key(identity) || self.focus.as_deref() == Some(identity.as_str());
             let want = if full { None } else { w.view.read(cx).display_size() };
             if w.max_size != Some(want) {
                 log::debug!("max decode size for {identity}: {want:?}");
@@ -321,6 +382,26 @@ impl LoopcastApp {
         .detach();
     }
 
+    /// Pop-out of a stream, titled with the streamer's display name.
+    fn pop_out_stream(&mut self, identity: &str, cx: &mut Context<Self>) {
+        let Some(p) = self.state.participant(identity) else {
+            return;
+        };
+        let title = if p.is_local {
+            "我的直播预览".to_string()
+        } else {
+            format!("{} 的直播", p.name)
+        };
+        let mailbox = if p.is_local {
+            self.preview.as_ref().map(|p| p.mailbox.clone())
+        } else {
+            self.watched.get(identity).map(|w| w.video.mailbox.clone())
+        };
+        if let Some(mailbox) = mailbox {
+            self.open_popout(identity.to_string(), title, mailbox, cx);
+        }
+    }
+
     fn close_popout(&mut self, identity: &str, cx: &mut App) {
         if let Some(handle) = self.popouts.remove(identity) {
             close_window(handle, cx);
@@ -332,18 +413,29 @@ impl LoopcastApp {
     fn on_event(&mut self, ev: Event, window: &mut Window, cx: &mut Context<Self>) {
         match ev {
             Event::StateChanged => {
-                self.state = self.client.state();
+                let old = std::mem::replace(&mut self.state, self.client.state());
+                self.on_state_transition(&old, window, cx);
                 self.prune();
                 self.update_tray();
                 self.dev_autowatch();
+                self.sync_window_title(window);
+                let online = self.state.connection == Connection::Connected;
+                self.chat.update(cx, |c, cx| c.set_online(online, cx));
             }
             Event::Joined { room } => {
                 info!("joined {room}");
                 self.join_error = None;
                 self.settings.remember_room(&room);
                 self.save_settings(cx);
+                self.dev_after_join(window, cx);
             }
             Event::Left { error } => {
+                if let Some(e) = &error
+                    && e.contains("令牌")
+                {
+                    // Most likely a wrong Meet address: show it for editing.
+                    self.editing_server = true;
+                }
                 self.join_error = error.map(Into::into);
                 for (_, handle) in self.popouts.drain() {
                     close_window(handle, cx);
@@ -353,8 +445,13 @@ impl LoopcastApp {
                 self.focus = None;
                 self.sliders.clear();
                 self.chat.update(cx, |c, cx| c.clear(cx));
+                self.focus_join_field(window, cx);
             }
             Event::Chat(m) => self.chat.update(cx, |c, cx| c.push(m, cx)),
+            Event::ChatFailed { text, error } => {
+                window.push_notification(Notification::error(format!("消息未发送：{error}")), cx);
+                self.chat.update(cx, |c, cx| c.send_failed(text, window, cx));
+            }
             Event::WatchStarted { identity, video } => {
                 // A new subscription has a new mailbox; a pop-out of the old one would freeze.
                 self.close_popout(&identity, cx);
@@ -367,24 +464,18 @@ impl LoopcastApp {
                         max_size: None,
                     },
                 );
-                if cfg!(debug_assertions)
-                    && std::env::var("LOOPCAST_DEV_AUTOWATCH").is_ok_and(|v| v == "popout")
-                    && let Some(w) = self.watched.get(&identity)
-                {
-                    let mailbox = w.video.mailbox.clone();
-                    self.open_popout(identity.clone(), format!("{identity} 的直播 — loopcast"), mailbox, cx);
+                let dev_watch = dev_env("LOOPCAST_DEV_AUTOWATCH");
+                if dev_watch.as_deref() == Some("popout") {
+                    self.pop_out_stream(&identity, cx);
                 }
-                let dev_grid =
-                    cfg!(debug_assertions) && std::env::var("LOOPCAST_DEV_AUTOWATCH").is_ok_and(|v| v == "grid");
-                if self.focus.is_none() && !dev_grid {
-                    self.focus = Some(Tile::Stream(identity));
+                if self.focus.is_none() && dev_watch.as_deref() != Some("grid") {
+                    self.focus = Some(identity);
                 }
             }
-
             Event::WatchEnded { identity } => {
                 self.close_popout(&identity, cx);
                 self.watched.remove(&identity);
-                if self.focus == Some(Tile::Stream(identity)) {
+                if self.focus.as_deref() == Some(identity.as_str()) {
                     self.focus = None;
                 }
             }
@@ -393,22 +484,21 @@ impl LoopcastApp {
                 self.preview = Some(Preview { mailbox: preview, view });
             }
             Event::ShareStopped { reason } => {
-                self.preview = None;
+                // No preview yet: the share never went live.
+                let was_live = self.preview.take().is_some();
                 let local_identity = self.state.local_identity.clone();
                 self.close_popout(&local_identity, cx);
-                let local = Tile::Stream(local_identity);
-
-                if self.focus.as_ref() == Some(&local) {
+                if self.focus.as_deref() == Some(local_identity.as_str()) {
                     self.focus = None;
                 }
-                match reason {
-                    Some(ShareEnd::SourceClosed) => {
-                        window.push_notification(Notification::info("被共享的窗口已关闭，直播已停止"), cx)
-                    }
-                    Some(ShareEnd::Error(e)) => {
-                        window.push_notification(Notification::error(format!("直播已停止：{e}")), cx)
-                    }
-                    None => {}
+                let note = match reason {
+                    Some(ShareEnd::SourceClosed) => Some(Notification::info("被共享的窗口已关闭，直播已停止")),
+                    Some(ShareEnd::Error(e)) if was_live => Some(Notification::error(format!("直播已停止：{e}"))),
+                    Some(ShareEnd::Error(e)) => Some(Notification::error(format!("无法开始直播：{e}"))),
+                    None => None,
+                };
+                if let Some(note) = note {
+                    window.push_notification(note, cx);
                 }
             }
             Event::ShareStats(_) => {}
@@ -418,11 +508,48 @@ impl LoopcastApp {
         cx.notify();
     }
 
+    /// Toasts for changes the user did not cause: back online, a watched
+    /// stream ended.
+    fn on_state_transition(&mut self, old: &RoomState, window: &mut Window, cx: &mut Context<Self>) {
+        let new = self.state.clone();
+        if matches!(old.connection, Connection::Reconnecting { .. }) && new.connection == Connection::Connected {
+            window.push_notification(Notification::success("已重新连接"), cx);
+        }
+        for p in &old.participants {
+            if p.is_local || !p.streaming || !p.watched {
+                continue;
+            }
+            match new.participant(&p.identity) {
+                Some(now) if !now.streaming => {
+                    window.push_notification(Notification::info(format!("{} 已结束直播", p.name)), cx)
+                }
+                // Not after our own disconnect (everyone "leaves" then).
+                None if new.connection == Connection::Connected => {
+                    window.push_notification(Notification::info(format!("{} 已离开房间，直播已结束", p.name)), cx)
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn sync_window_title(&mut self, window: &mut Window) {
+        let room = matches!(
+            self.state.connection,
+            Connection::Connected | Connection::Reconnecting { .. }
+        )
+        .then_some(self.state.room.as_str());
+        let title = window_title(room);
+        if title != self.window_title {
+            window.set_window_title(&title);
+            self.window_title = title;
+        }
+    }
+
     /// Debug builds: `LOOPCAST_DEV_AUTOWATCH=1` watches every stream as it
     /// appears, `=popout` also pops it out, `=grid` keeps it out of focus
     /// (UI testing without clicking).
     fn dev_autowatch(&mut self) {
-        if !cfg!(debug_assertions) || std::env::var_os("LOOPCAST_DEV_AUTOWATCH").is_none() {
+        if dev_env("LOOPCAST_DEV_AUTOWATCH").is_none() {
             return;
         }
         for p in &self.state.participants {
@@ -432,19 +559,88 @@ impl LoopcastApp {
         }
     }
 
+    /// Debug builds, after joining (UI testing without clicking):
+    /// - `LOOPCAST_DEV_CHAT=fake` fills the chat with sample history;
+    ///   any other value is sent as real messages, separated by `|`.
+    /// - `LOOPCAST_DEV_PTT=<seconds>` holds push-to-talk for that long.
+    /// - `LOOPCAST_DEV_DIALOG=tray|leave` opens the close-to-tray notice or
+    ///   the leave confirmation.
+    /// - `LOOPCAST_DEV_SHARE=<title>` shares the first window whose title
+    ///   contains it (720p30, no audio).
+    fn dev_after_join(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match dev_env("LOOPCAST_DEV_CHAT").as_deref() {
+            None | Some("") => {}
+            Some("fake") => {
+                let local = self.state.local_identity.clone();
+                let me = self.settings.display_name.clone();
+                self.chat.update(cx, |c, cx| c.dev_fill(&local, &me, cx));
+            }
+            Some(messages) => {
+                for m in messages.split('|') {
+                    self.client.send(Command::SendChat(m.to_string()));
+                }
+            }
+        }
+        if let Some(secs) = dev_env("LOOPCAST_DEV_PTT").and_then(|s| s.parse::<u64>().ok()) {
+            self.client.send(Command::PushToTalk(true));
+            let client = self.client.clone();
+            cx.spawn(async move |_, cx| {
+                cx.background_executor().timer(Duration::from_secs(secs)).await;
+                client.send(Command::PushToTalk(false));
+            })
+            .detach();
+        }
+        // Windows only, never a monitor (the screen is private).
+        if let Some(title) = dev_env("LOOPCAST_DEV_SHARE")
+            && let Some(w) = loopcast_core::sources::windows()
+                .into_iter()
+                .find(|w| w.title.contains(&title))
+        {
+            use crate::presets::{PRESETS, PickedSource, preset_index, share_options};
+            let source = PickedSource {
+                target: loopcast_core::sources::CaptureTarget::Window(w.handle),
+                pid: Some(w.pid),
+            };
+            let preset = &PRESETS[preset_index("720p30")];
+            let options = share_options(
+                &source,
+                preset,
+                None,
+                None,
+                true,
+                loopcast_core::settings::ShareAudio::None,
+            );
+            self.client.send(Command::StartShare(options));
+        }
+        match dev_env("LOOPCAST_DEV_DIALOG").as_deref() {
+            Some("tray") => self.show_tray_notice(window, cx),
+            Some("leave") => self.confirm_leave(window, cx),
+            _ => {}
+        }
+    }
+
     /// Drops per-participant UI state for people who left.
     fn prune(&mut self) {
         let present: std::collections::HashSet<&str> =
             self.state.participants.iter().map(|p| p.identity.as_str()).collect();
         self.sliders.retain(|id, _| present.contains(id.as_str()));
-        let focus_gone = match &self.focus {
-            Some(Tile::Person(id)) => !present.contains(id.as_str()),
-            Some(Tile::Stream(id)) => !self.state.participant(id).is_some_and(|p| p.streaming),
-            None => false,
-        };
-        if focus_gone {
+        if let Some(id) = &self.focus
+            && !self.is_stream_tile(id)
+        {
             self.focus = None;
         }
+    }
+
+    /// Whether `identity` currently has a stream tile (a remote stream, or our
+    /// own share).
+    fn is_stream_tile(&self, identity: &str) -> bool {
+        self.state.participant(identity).is_some_and(|p| {
+            if p.is_local {
+                !self.state.share.is_off()
+            } else {
+                p.streaming
+            }
+        })
     }
 
     fn on_tray(&mut self, ev: TrayEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -481,7 +677,7 @@ impl LoopcastApp {
 
     // -- window / shell ----------------------------------------------------------
 
-    fn should_close(&mut self) -> bool {
+    fn should_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         // Hiding needs a tray icon to come back from.
         if !self.quitting
             && self.state.in_room()
@@ -489,13 +685,54 @@ impl LoopcastApp {
             && self.tray.is_some()
             && let Some(hwnd) = self.hwnd
         {
-            // No toast here: nobody would see it on the hidden window.
-            set_window_visible(hwnd, false);
+            if self.settings.ui.tray_notice_shown {
+                // No toast here: nobody would see it on the hidden window.
+                set_window_visible(hwnd, false);
+            } else {
+                // First time: explain where the window goes (the mic stays live).
+                self.show_tray_notice(window, cx);
+            }
             return false;
         }
         self.quitting = true;
         self.client.send(Command::Leave);
         true
+    }
+
+    /// One-time explanation of close-to-tray, shown instead of hiding.
+    fn show_tray_notice(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if window.has_active_dialog(cx) {
+            return;
+        }
+        let app = cx.entity().downgrade();
+        // From the client: right after `Joined` our snapshot may lag behind.
+        let room = self.client.state().room.clone();
+        window.defer(cx, move |window, cx| {
+            window.open_alert_dialog(cx, move |alert, _, _| {
+                let app = app.clone();
+                alert
+                    .title("loopcast 将最小化到托盘")
+                    .description(format!(
+                        "关闭窗口后你仍在「{room}」的语音中，麦克风保持当前状态。\n\
+                         可以从任务栏托盘图标重新打开窗口、静音或离开房间。\n\
+                         不想这样？可在 设置 → 通用 中关闭“关闭窗口时最小化到托盘”。"
+                    ))
+                    .width(px(440.))
+                    .show_cancel(true)
+                    .ok_text("最小化到托盘")
+                    .cancel_text("取消")
+                    .on_ok(move |_, _, cx| {
+                        let _ = app.update(cx, |this, cx| {
+                            this.settings.ui.tray_notice_shown = true;
+                            this.save_settings(cx);
+                            if let Some(hwnd) = this.hwnd {
+                                set_window_visible(hwnd, false);
+                            }
+                        });
+                        true
+                    })
+            });
+        });
     }
 
     fn show_window(&mut self, window: &mut Window, _cx: &mut Context<Self>) {
@@ -522,58 +759,190 @@ impl LoopcastApp {
         .detach();
     }
 
-    // -- actions -------------------------------------------------------------------
+    // -- join screen ----------------------------------------------------------------
 
-    fn join(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        let meet = self
-            .meet_input
-            .read(cx)
-            .value()
-            .trim()
-            .trim_end_matches('/')
-            .to_string();
-        let name = self.name_input.read(cx).value().trim().to_string();
-        let room = self.room_input.read(cx).value().trim().to_string();
-        let error = if meet.is_empty() {
-            Some("请填写 Meet 服务器地址")
-        } else if !(meet.starts_with("https://") || meet.starts_with("http://")) {
-            Some("Meet 地址需要以 https:// 开头")
-        } else if name.is_empty() {
-            Some("请填写昵称")
-        } else if room.is_empty() {
-            Some("请填写房间名")
+    fn on_join_input(
+        &mut self,
+        input: &Entity<InputState>,
+        ev: &InputEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match ev {
+            InputEvent::PressEnter { .. } => self.join(window, cx),
+            InputEvent::Change => {
+                // A pasted invite link fills both the server and the room.
+                let value = input.read(cx).value().to_string();
+                if *input != self.name_input
+                    && let Some((meet, room)) = join::parse_invite(&value)
+                {
+                    self.meet_input.update(cx, |i, cx| i.set_value(meet, window, cx));
+                    self.room_input.update(cx, |i, cx| i.set_value(room, window, cx));
+                    self.room_input.update(cx, |i, cx| i.focus(window, cx));
+                }
+                if self.join_error.take().is_some() {
+                    cx.notify();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Puts the cursor where the user most likely types next.
+    fn focus_join_field(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let empty = |i: &Entity<InputState>, cx: &App| i.read(cx).value().trim().is_empty();
+        let target = if self.editing_server && empty(&self.meet_input, cx) {
+            &self.meet_input
+        } else if empty(&self.name_input, cx) {
+            &self.name_input
         } else {
-            None
+            &self.room_input
         };
-        if let Some(e) = error {
+        target.update(cx, |i, cx| i.focus(window, cx));
+    }
+
+    fn join(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.state.connection != Connection::Idle {
+            return;
+        }
+        let read = |i: &Entity<InputState>, cx: &App| i.read(cx).value().trim().to_string();
+        let mut room = read(&self.room_input, cx);
+        let mut meet_raw = read(&self.meet_input, cx);
+        if let Some((m, r)) = join::parse_invite(&room) {
+            (meet_raw, room) = (m, r);
+        }
+        let name = read(&self.name_input, cx);
+        let meet = join::normalize_meet_url(&meet_raw);
+        let error = match &meet {
+            None if meet_raw.is_empty() => Some(("请填写 Meet 服务器地址", &self.meet_input)),
+            None => Some(("Meet 服务器地址无效，例如 https://meet.example.com", &self.meet_input)),
+            Some(_) if name.is_empty() => Some(("请填写昵称", &self.name_input)),
+            Some(_) if room.is_empty() => Some(("请填写房间名", &self.room_input)),
+            Some(_) => None,
+        };
+        if let Some((e, field)) = error {
+            if std::ptr::eq(field, &self.meet_input) {
+                self.editing_server = true;
+            }
+            field.clone().update(cx, |i, cx| i.focus(window, cx));
             self.join_error = Some(e.into());
             cx.notify();
             return;
         }
+        let meet = meet.unwrap_or_default();
+        if meet != meet_raw {
+            self.meet_input
+                .update(cx, |i, cx| i.set_value(meet.clone(), window, cx));
+        }
+        if room != read(&self.room_input, cx) {
+            self.room_input
+                .update(cx, |i, cx| i.set_value(room.clone(), window, cx));
+        }
         self.join_error = None;
+        self.editing_server = false;
         self.settings.meet_url = meet.clone();
         self.settings.display_name = name.clone();
         self.save_settings(cx);
-        self.client.send(Command::Join(JoinRequest {
+        self.client.send(Command::Join(loopcast_core::room::JoinRequest {
             meet_url: meet,
             room,
             name,
         }));
+        // Esc cancels while connecting (the inputs are disabled meanwhile).
+        window.focus(&self.focus_handle, cx);
         cx.notify();
     }
+
+    fn cancel_join(&mut self, cx: &mut Context<Self>) {
+        if self.state.connection == Connection::Connecting {
+            self.client.send(Command::Leave);
+            cx.notify();
+        }
+    }
+
+    fn join_recent(&mut self, room: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.room_input.update(cx, |i, cx| i.set_value(room, window, cx));
+        self.join(window, cx);
+    }
+
+    fn forget_recent(&mut self, room: &str, cx: &mut Context<Self>) {
+        self.settings.recent_rooms.retain(|r| r != room);
+        self.save_settings(cx);
+        cx.notify();
+    }
+
+    // -- room actions -------------------------------------------------------------
 
     fn copy_invite(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let url = invite_url(&self.settings.meet_url, &self.state.room);
         cx.write_to_clipboard(ClipboardItem::new_string(url.clone()));
-        window.push_notification(Notification::success(format!("已复制邀请链接：{url}")), cx);
+        window.push_notification(Notification::success(url).title("邀请链接已复制"), cx);
+        let id = self.invite_copied.map_or(0, |n| n + 1);
+        self.invite_copied = Some(id);
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(2)).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.invite_copied == Some(id) {
+                    this.invite_copied = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
-    fn toggle_chat(&mut self, cx: &mut Context<Self>) {
-        let open = !self.settings.ui.chat_open;
+    fn set_chat_open(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.settings.ui.chat_open = open;
-        self.chat.update(cx, |c, cx| c.set_visible(open, cx));
+        self.chat.update(cx, |c, cx| c.set_visible(open, window, cx));
         self.save_settings(cx);
         cx.notify();
+    }
+
+    fn watch(&mut self, identity: &str, cx: &mut Context<Self>) {
+        self.client.send(Command::Watch(identity.to_string()));
+        self.focus = Some(identity.to_string());
+        cx.notify();
+    }
+
+    fn unwatch(&mut self, identity: &str, cx: &mut Context<Self>) {
+        self.client.send(Command::Unwatch(identity.to_string()));
+        cx.notify();
+    }
+
+    fn set_focus(&mut self, focus: Option<String>, cx: &mut Context<Self>) {
+        if self.focus != focus {
+            self.focus = focus;
+            cx.notify();
+        }
+    }
+
+    /// Leaving ends a share: ask first while sharing.
+    fn request_leave(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.state.share.is_off() {
+            self.client.send(Command::Leave);
+        } else {
+            self.confirm_leave(window, cx);
+        }
+    }
+
+    fn confirm_leave(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let client = self.client.clone();
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let client = client.clone();
+            alert
+                .title("离开房间？")
+                .description("你正在直播，离开房间会同时结束直播。")
+                .width(px(400.))
+                .show_cancel(true)
+                .ok_text("离开")
+                .ok_variant(ButtonVariant::Danger)
+                .cancel_text("取消")
+                .on_ok(move |_, _, _| {
+                    client.send(Command::Leave);
+                    true
+                })
+        });
     }
 
     fn open_share_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -626,6 +995,12 @@ impl LoopcastApp {
         });
     }
 
+    /// Settings opened where the push-to-talk key is bound.
+    fn open_hotkey_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_settings(window, cx);
+        // TODO(merge): select_tab(SettingsTab::Hotkeys) on the new SettingsView.
+    }
+
     /// Applies settings from the dialog. Hotkeys are registered before they
     /// are kept: on failure the previous ones are restored and returned with
     /// the error for the dialog to show.
@@ -637,6 +1012,8 @@ impl LoopcastApp {
     ) -> Option<(HotkeySettings, String)> {
         let SettingsEvent::Changed { settings, persist } = ev;
         let old = std::mem::replace(&mut self.settings, settings.clone());
+        // Flags the dialog does not know about.
+        self.settings.ui.tray_notice_shown |= old.ui.tray_notice_shown;
         let mut rejected = None;
         if old.hotkeys != self.settings.hotkeys
             && let Err(error) = self.register_hotkeys(window, cx)
@@ -665,6 +1042,7 @@ impl LoopcastApp {
         }
         if old.meet_url != new.meet_url {
             let url = new.meet_url.clone();
+            self.editing_server = join::normalize_meet_url(&url).is_none();
             self.meet_input.update(cx, |i, cx| i.set_value(url, window, cx));
         }
         if old.display_name != new.display_name {
@@ -700,13 +1078,12 @@ impl LoopcastApp {
         }
     }
 
-    fn ensure_sliders(&mut self, p: &ParticipantInfo, window: &mut Window, cx: &mut Context<Self>) {
+    fn ensure_sliders(&mut self, p: &ParticipantInfo, cx: &mut Context<Self>) {
         if p.is_local || self.sliders.contains_key(&p.identity) {
             return;
         }
         let vol = self.settings.volumes.get(&p.name).copied().unwrap_or_default();
-        let mk = |v: f32, window: &mut Window, cx: &mut Context<Self>| {
-            let _ = window;
+        let mk = |v: f32, cx: &mut Context<Self>| {
             cx.new(|_| {
                 SliderState::new()
                     .min(0.0)
@@ -715,8 +1092,8 @@ impl LoopcastApp {
                     .default_value(v * 100.0)
             })
         };
-        let voice = mk(vol.voice, window, cx);
-        let stream = mk(vol.stream, window, cx);
+        let voice = mk(vol.voice, cx);
+        let stream = mk(vol.stream, cx);
         let sub = |slider: &Entity<SliderState>, is_voice: bool, name: String, cx: &mut Context<Self>| {
             cx.subscribe(slider, move |this, _, ev: &SliderEvent, cx| {
                 let (value, persist) = match ev {
@@ -757,755 +1134,18 @@ impl LoopcastApp {
             },
         );
     }
-}
 
-// ---------------------------------------------------------------------------
-// Rendering
-// ---------------------------------------------------------------------------
-
-fn initial(name: &str) -> String {
-    name.chars()
-        .next()
-        .map(|c| c.to_uppercase().collect())
-        .unwrap_or_else(|| "?".into())
-}
-
-/// Stable per-name avatar color.
-fn avatar_color(name: &str) -> Hsla {
-    const PALETTE: [u32; 8] = [
-        0x5865f2, 0x3ba55c, 0xfaa61a, 0xed4245, 0xeb459e, 0x1abc9c, 0x9b59b6, 0x00a8fc,
-    ];
-    // FNV-1a
-    let h = name
-        .bytes()
-        .fold(0x811c9dc5u32, |h, b| (h ^ b as u32).wrapping_mul(0x01000193));
-    rgb(PALETTE[(h % PALETTE.len() as u32) as usize]).into()
-}
-
-fn avatar(p: &ParticipantInfo, size: Pixels, cx: &App) -> Div {
-    let ring = if p.speaking {
-        rgb(SPEAKING).into()
-    } else {
-        cx.theme().transparent
-    };
-    div()
-        .flex_none()
-        .size(size + px(6.))
-        .rounded_full()
-        .border_2()
-        .border_color(ring)
-        .p(px(1.))
-        .child(
-            div()
-                .size_full()
-                .rounded_full()
-                .bg(avatar_color(&p.name))
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_color(white())
-                .text_size(size * 0.45)
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(initial(&p.name)),
-        )
-}
-
-fn small_icon(name: impl Into<Icon>, color: Hsla) -> Icon {
-    name.into().small().text_color(color)
-}
-
-fn quality_icon(q: Quality, cx: &App) -> Option<Icon> {
-    let t = cx.theme();
-    match q {
-        Quality::Excellent => Some(small_icon(Lucide::SignalHigh, t.success)),
-        Quality::Good => Some(small_icon(Lucide::SignalMedium, t.success)),
-        Quality::Poor => Some(small_icon(Lucide::SignalLow, t.warning)),
-        Quality::Lost => Some(small_icon(Lucide::SignalZero, t.danger)),
-        Quality::Unknown => None,
-    }
-}
-
-fn quality_text(q: Quality) -> &'static str {
-    match q {
-        Quality::Excellent => "连接质量：极佳",
-        Quality::Good => "连接质量：良好",
-        Quality::Poor => "连接质量：较差",
-        Quality::Lost => "连接质量：中断",
-        Quality::Unknown => "连接质量：未知",
-    }
-}
-
-fn live_badge(cx: &App) -> Div {
-    div()
-        .flex_none()
-        .px_1p5()
-        .rounded(px(4.))
-        .bg(cx.theme().danger)
-        .text_color(white())
-        .text_xs()
-        .font_weight(FontWeight::BOLD)
-        .child("直播中")
-}
-
-fn status_icons(p: &ParticipantInfo, cx: &App) -> Div {
-    let t = cx.theme();
-    h_flex()
-        .gap_1()
-        .flex_none()
-        .when(p.streaming, |d| d.child(live_badge(cx)))
-        .when(p.mic_muted && !p.deafened, |d| {
-            d.child(small_icon(Lucide::MicOff, t.danger))
-        })
-        .when(p.deafened, |d| d.child(small_icon(Lucide::HeadphoneOff, t.danger)))
-}
-
-impl LoopcastApp {
-    fn render_join(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let t = cx.theme().clone();
-        let connecting = self.state.connection == Connection::Connecting;
-        let first_run = self.settings.meet_url.is_empty();
-        let field = |label: &'static str, input: &Entity<InputState>| {
-            v_flex()
-                .gap_1()
-                .child(div().text_sm().text_color(t.muted_foreground).child(label))
-                .child(Input::new(input).disabled(connecting))
-        };
-        let recent = h_flex()
-            .flex_wrap()
-            .gap_1()
-            .children(self.settings.recent_rooms.iter().take(8).enumerate().map(|(i, room)| {
-                let room = room.clone();
-                Button::new(("recent", i))
-                    .xsmall()
-                    .ghost()
-                    .label(room.clone())
-                    .disabled(connecting)
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        let room = room.clone();
-                        this.room_input.update(cx, |i, cx| i.set_value(room, window, cx));
-                    }))
-            }));
-        v_flex()
-            .size_full()
-            .items_center()
-            .justify_center()
-            .bg(t.background)
-            .child(
-                v_flex()
-                    .w(px(440.))
-                    .gap_4()
-                    .p_6()
-                    .rounded_lg()
-                    .border_1()
-                    .border_color(t.border)
-                    .bg(t.sidebar)
-                    .child(
-                        v_flex()
-                            .gap_1()
-                            .child(div().text_2xl().font_weight(FontWeight::BOLD).child("loopcast"))
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .text_color(t.muted_foreground)
-                                    .child("语音聊天与屏幕共享，与网页版 Meet 互通"),
-                            ),
-                    )
-                    .when(first_run, |d| {
-                        d.child(
-                            div()
-                                .text_sm()
-                                .p_2()
-                                .rounded_md()
-                                .bg(t.accent)
-                                .child("首次使用：请填写朋友给你的 Meet 服务器地址。"),
-                        )
-                    })
-                    .child(field("Meet 服务器地址", &self.meet_input))
-                    .child(field("昵称", &self.name_input))
-                    .child(field("房间名", &self.room_input))
-                    .when(!self.settings.recent_rooms.is_empty(), |d| {
-                        d.child(
-                            v_flex()
-                                .gap_1()
-                                .child(div().text_xs().text_color(t.muted_foreground).child("最近的房间"))
-                                .child(recent),
-                        )
-                    })
-                    .children(
-                        self.join_error
-                            .clone()
-                            .map(|e| div().text_sm().text_color(t.danger).child(e)),
-                    )
-                    .child(
-                        Button::new("join")
-                            .primary()
-                            .w_full()
-                            .label(if connecting { "正在加入…" } else { "加入" })
-                            .loading(connecting)
-                            .disabled(connecting)
-                            .on_click(cx.listener(|this, _, window, cx| this.join(window, cx))),
-                    )
-                    .child(
-                        h_flex().justify_end().child(
-                            Button::new("join-settings")
-                                .ghost()
-                                .small()
-                                .icon(IconName::Settings)
-                                .label("设置")
-                                .on_click(cx.listener(|this, _, window, cx| this.open_settings(window, cx))),
-                        ),
-                    ),
-            )
-    }
-
-    fn render_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let t = cx.theme().clone();
-        let participants = self.state.participants.clone();
-        for p in &participants {
-            self.ensure_sliders(p, window, cx);
+    fn on_key_down(&mut self, ev: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        if ev.keystroke.key != "escape" {
+            return;
         }
-        let mut list = v_flex().gap_0p5().p_2();
-        for (i, p) in participants.iter().enumerate() {
-            let row = h_flex()
-                .w_full()
-                .gap_2()
-                .items_center()
-                .child(avatar(p, px(28.), cx))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .text_ellipsis()
-                        .whitespace_nowrap()
-                        .text_sm()
-                        .text_color(if p.speaking { t.foreground } else { t.sidebar_foreground })
-                        .child(if p.is_local {
-                            format!("{}（我）", p.name)
-                        } else {
-                            p.name.clone()
-                        }),
-                )
-                .child(status_icons(p, cx))
-                .children(quality_icon(p.quality, cx));
-            let item = ListItem::new(("participant", i)).py_1().px_1().rounded_md().child(row);
-            match self.sliders.get(&p.identity) {
-                Some(s) if !p.is_local => {
-                    let (voice, stream) = (s.voice.clone(), s.stream.clone());
-                    let name = p.name.clone();
-                    let quality = quality_text(p.quality);
-                    let vol = self.settings.volumes.get(&p.name).copied().unwrap_or_default();
-                    let streaming = p.streaming;
-                    list = list.child(
-                        Popover::new(("participant-pop", i))
-                            .trigger(item)
-                            .content(move |_, _, cx| {
-                                let muted = cx.theme().muted_foreground;
-                                v_flex()
-                                    .w(px(240.))
-                                    .gap_3()
-                                    .child(div().font_weight(FontWeight::SEMIBOLD).child(name.clone()))
-                                    .child(div().text_xs().text_color(muted).child(quality))
-                                    .child(
-                                        v_flex()
-                                            .gap_1()
-                                            .child(
-                                                h_flex()
-                                                    .justify_between()
-                                                    .text_sm()
-                                                    .child("语音音量")
-                                                    .child(format!("{:.0}%", vol.voice * 100.0)),
-                                            )
-                                            .child(Slider::new(&voice)),
-                                    )
-                                    .child(
-                                        v_flex()
-                                            .gap_1()
-                                            .child(
-                                                h_flex()
-                                                    .justify_between()
-                                                    .text_sm()
-                                                    .child(if streaming {
-                                                        "直播音量"
-                                                    } else {
-                                                        "直播音量（未在直播）"
-                                                    })
-                                                    .child(format!("{:.0}%", vol.stream * 100.0)),
-                                            )
-                                            .child(Slider::new(&stream)),
-                                    )
-                            }),
-                    );
-                }
-                _ => list = list.child(item),
-            }
+        if self.state.connection == Connection::Connecting {
+            self.cancel_join(cx);
+            cx.stop_propagation();
+        } else if self.focus.is_some() {
+            self.set_focus(None, cx);
+            cx.stop_propagation();
         }
-
-        let status = match self.state.connection {
-            Connection::Connected => None,
-            Connection::Reconnecting { attempt: 0 } => Some("网络中断，正在重连…".to_string()),
-            Connection::Reconnecting { attempt } => Some(format!("正在重新加入房间（第 {attempt} 次）…")),
-            Connection::Connecting => Some("正在连接…".to_string()),
-            Connection::Idle => None,
-        };
-        v_flex()
-            .w(px(SIDEBAR_W))
-            .h_full()
-            .flex_none()
-            .bg(t.sidebar)
-            .border_r_1()
-            .border_color(t.sidebar_border)
-            .child(
-                v_flex()
-                    .h(px(44.))
-                    .px_3()
-                    .justify_center()
-                    .border_b_1()
-                    .border_color(t.sidebar_border)
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .child(small_icon(Lucide::Users, t.muted_foreground))
-                            .child(
-                                div()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .overflow_hidden()
-                                    .text_ellipsis()
-                                    .whitespace_nowrap()
-                                    .child(self.state.room.clone()),
-                            ),
-                    ),
-            )
-            .children(status.map(|s| div().px_3().py_1().text_xs().bg(t.warning).text_color(black()).child(s)))
-            .child(
-                div()
-                    .px_3()
-                    .pt_3()
-                    .text_xs()
-                    .text_color(t.muted_foreground)
-                    .child(format!("语音频道 — {} 人", participants.len())),
-            )
-            .child(
-                div()
-                    .id("participants")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .child(list),
-            )
-    }
-
-    fn person_tile(&self, p: &ParticipantInfo, size: TileSize, cx: &mut Context<Self>) -> Stateful<Div> {
-        let t = cx.theme().clone();
-        let tile = Tile::Person(p.identity.clone());
-        let avatar_size = match size {
-            TileSize::Focus => px(120.),
-            TileSize::Grid => px(64.),
-            TileSize::Strip => px(36.),
-        };
-        div()
-            .id(SharedString::from(format!("tile-p-{}", p.identity)))
-            .relative()
-            .rounded_lg()
-            .overflow_hidden()
-            .bg(t.secondary)
-            .border_2()
-            .border_color(if p.speaking {
-                rgb(SPEAKING).into()
-            } else {
-                t.transparent
-            })
-            .cursor_pointer()
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.focus = if this.focus.as_ref() == Some(&tile) {
-                    None
-                } else {
-                    Some(tile.clone())
-                };
-                cx.notify();
-            }))
-            .child(
-                v_flex()
-                    .size_full()
-                    .items_center()
-                    .justify_center()
-                    .pb(if size == TileSize::Strip { px(28.) } else { px(0.) })
-                    .child(avatar(p, avatar_size, cx)),
-            )
-            .child(
-                h_flex()
-                    .absolute()
-                    .bottom_2()
-                    .left_2()
-                    .gap_1()
-                    .px_2()
-                    .py_0p5()
-                    .rounded_md()
-                    .bg(hsla(0., 0., 0., 0.55))
-                    .text_color(white())
-                    .text_sm()
-                    .child(p.name.clone())
-                    .child(status_icons(p, cx)),
-            )
-    }
-
-    fn stream_tile(&self, p: &ParticipantInfo, size: TileSize, cx: &mut Context<Self>) -> Stateful<Div> {
-        let t = cx.theme().clone();
-        let identity = p.identity.clone();
-        let tile = Tile::Stream(identity.clone());
-        let name = p.name.clone();
-        let mut el = div()
-            .id(SharedString::from(format!("tile-s-{identity}")))
-            .relative()
-            .rounded_lg()
-            .overflow_hidden()
-            .bg(black());
-
-        // Content: local preview, a watched stream, or the "watch" card. A
-        // popped-out stream is only drawn in its window (two views of one
-        // mailbox would halve the frame rate of both).
-        let popped = self.popouts.contains_key(&identity);
-        let popped_card = |cx: &mut Context<Self>| {
-            let id = identity.clone();
-            v_flex()
-                .size_full()
-                .items_center()
-                .justify_center()
-                .gap_2()
-                .bg(t.secondary)
-                .text_color(t.muted_foreground)
-                .when(size != TileSize::Strip, |d| d.child("正在独立窗口中播放"))
-                .child(
-                    Button::new(SharedString::from(format!("popin-{id}")))
-                        .small()
-                        .icon(Lucide::PictureInPicture2)
-                        .label("在这里显示")
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.close_popout(&id, cx);
-                            cx.notify();
-                        })),
-                )
-        };
-        let mut stats_line: Option<String> = None;
-        if p.is_local {
-            if let Some(pv) = &self.preview {
-                if popped {
-                    el = el.child(popped_card(cx));
-                } else {
-                    el = el.child(pv.view.clone());
-                }
-            }
-            if let ShareState::Live { info, stats } = &self.state.share {
-                stats_line = Some(format!(
-                    "{}×{} · {:.0} fps · {:.1} Mbps（目标 {:.1}）",
-                    info.width,
-                    info.height,
-                    stats.fps,
-                    stats.video_kbps / 1000.0,
-                    stats.target_kbps as f64 / 1000.0
-                ));
-            } else {
-                el = el.child(
-                    v_flex()
-                        .size_full()
-                        .items_center()
-                        .justify_center()
-                        .text_color(t.muted_foreground)
-                        .child("正在开始直播…"),
-                );
-            }
-        } else if let Some(w) = self.watched.get(&identity) {
-            if popped {
-                el = el.child(popped_card(cx));
-            } else {
-                el = el.child(w.view.clone());
-            }
-            let s = w.video.stats();
-            if s.width > 0 {
-                stats_line = Some(format!("{}×{} · {:.0} fps", s.width, s.height, s.fps));
-            }
-        } else if p.watched {
-            el = el.child(
-                v_flex()
-                    .size_full()
-                    .items_center()
-                    .justify_center()
-                    .text_color(t.muted_foreground)
-                    .child("正在连接直播…"),
-            );
-        } else {
-            let id = identity.clone();
-            el = el.child(
-                v_flex()
-                    .size_full()
-                    .items_center()
-                    .justify_center()
-                    .gap_3()
-                    .bg(t.secondary)
-                    .when(size == TileSize::Strip, |d| d.pb(px(28.)))
-                    .when(size != TileSize::Strip, |d| {
-                        d.child(avatar(p, if size == TileSize::Focus { px(96.) } else { px(48.) }, cx))
-                    })
-                    .child(
-                        Button::new(SharedString::from(format!("watch-{id}")))
-                            .primary()
-                            .when(size == TileSize::Strip, |b| b.small())
-                            .icon(Lucide::ScreenShare)
-                            .label("观看直播")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.client.send(Command::Watch(id.clone()));
-                                this.focus = Some(Tile::Stream(id.clone()));
-                                cx.notify();
-                            })),
-                    ),
-            );
-            return el
-                .child(self.tile_caption(&name, true, None, cx))
-                .border_1()
-                .border_color(t.border);
-        }
-
-        // Clicking a live tile toggles focus.
-        let focus_tile = tile.clone();
-        el = el.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
-            this.focus = if this.focus.as_ref() == Some(&focus_tile) {
-                None
-            } else {
-                Some(focus_tile.clone())
-            };
-            cx.notify();
-        }));
-
-        let mailbox = if p.is_local {
-            self.preview.as_ref().map(|p| p.mailbox.clone())
-        } else {
-            self.watched.get(&identity).map(|w| w.video.mailbox.clone())
-        };
-        let mut actions = h_flex().absolute().top_2().right_2().gap_1();
-        if let Some(mailbox) = mailbox
-            && !popped
-        {
-            let title = format!("{name} 的直播 — loopcast");
-            let id = identity.clone();
-            actions = actions.child(
-                Button::new(SharedString::from(format!("popout-{identity}")))
-                    .small()
-                    .icon(Lucide::PictureInPicture2)
-                    .tooltip("在新窗口中打开")
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.open_popout(id.clone(), title.clone(), mailbox.clone(), cx);
-                    })),
-            );
-        }
-
-        if !p.is_local {
-            let id = identity.clone();
-            actions = actions.child(
-                Button::new(SharedString::from(format!("unwatch-{identity}")))
-                    .small()
-                    .icon(IconName::Close)
-                    .tooltip("停止观看")
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.client.send(Command::Unwatch(id.clone()));
-                        cx.notify();
-                    })),
-            );
-        }
-        el.child(actions).child(self.tile_caption(&name, true, stats_line, cx))
-    }
-
-    fn tile_caption(&self, name: &str, live: bool, stats: Option<String>, cx: &App) -> Div {
-        h_flex()
-            .absolute()
-            .bottom_2()
-            .left_2()
-            .gap_2()
-            .px_2()
-            .py_0p5()
-            .rounded_md()
-            .bg(hsla(0., 0., 0., 0.6))
-            .text_color(white())
-            .text_sm()
-            .when(live, |d| d.child(live_badge(cx)))
-            .child(name.to_string())
-            .children(stats.map(|s| div().text_xs().opacity(0.85).child(s)))
-    }
-
-    fn render_stage(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let t = cx.theme().clone();
-        let participants = self.state.participants.clone();
-        let mut tiles: Vec<(Tile, &ParticipantInfo)> = Vec::new();
-        for p in &participants {
-            if p.streaming || (p.is_local && !self.state.share.is_off()) {
-                tiles.push((Tile::Stream(p.identity.clone()), p));
-            }
-        }
-        for p in &participants {
-            tiles.push((Tile::Person(p.identity.clone()), p));
-        }
-
-        let build = |this: &Self, tile: &Tile, p: &ParticipantInfo, size: TileSize, cx: &mut Context<Self>| match tile {
-            Tile::Person(_) => this.person_tile(p, size, cx),
-            Tile::Stream(_) => this.stream_tile(p, size, cx),
-        };
-
-        let content = match self.focus.clone().filter(|f| tiles.iter().any(|(t, _)| t == f)) {
-            Some(focus) => {
-                let (_, fp) = tiles.iter().find(|(t, _)| *t == focus).unwrap();
-                let main = build(self, &focus, fp, TileSize::Focus, cx).size_full();
-                let mut strip = h_flex().gap_2().h(px(112.)).flex_none();
-                for (tile, p) in tiles.iter().filter(|(t, _)| *t != focus) {
-                    strip = strip.child(
-                        build(self, tile, p, TileSize::Strip, cx)
-                            .w(px(180.))
-                            .h_full()
-                            .flex_none(),
-                    );
-                }
-                v_flex()
-                    .size_full()
-                    .gap_2()
-                    .p_3()
-                    .child(div().flex_1().min_h_0().child(main))
-                    .child(div().id("strip").overflow_x_scroll().child(strip))
-                    .into_any_element()
-            }
-            None => {
-                let mut grid = h_flex().flex_wrap().gap_3().p_3().justify_center().content_start();
-                for (tile, p) in &tiles {
-                    let (w, h) = match tile {
-                        Tile::Stream(_) => (px(400.), px(225.)),
-                        Tile::Person(_) => (px(240.), px(150.)),
-                    };
-                    grid = grid.child(build(self, tile, p, TileSize::Grid, cx).w(w).h(h).flex_none());
-                }
-                div()
-                    .id("grid")
-                    .size_full()
-                    .overflow_y_scroll()
-                    .child(v_flex().min_h_full().justify_center().child(grid))
-                    .into_any_element()
-            }
-        };
-        div().flex_1().min_w_0().h_full().bg(t.background).child(content)
-    }
-
-    fn render_bottom_bar(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let t = cx.theme().clone();
-        let s = self.state.clone();
-        let connected = s.connection == Connection::Connected;
-        let level = if s.muted { 0.0 } else { self.input_level.clamp(0.0, 1.0) };
-        let unread = self.chat.read(cx).unread;
-        let chat_open = self.settings.ui.chat_open;
-
-        let mic = v_flex()
-            .items_center()
-            .gap_0p5()
-            .child(
-                Button::new("mic")
-                    .when(s.muted, |b| b.danger())
-                    .icon(if s.muted {
-                        Icon::from(Lucide::MicOff)
-                    } else {
-                        Icon::from(IconName::Mic)
-                    })
-                    .tooltip(if s.muted { "取消静音" } else { "静音" })
-                    .on_click(cx.listener(|this, _, _, _| this.client.send(Command::ToggleMute))),
-            )
-            .child(
-                div()
-                    .w(px(32.))
-                    .h(px(3.))
-                    .rounded_full()
-                    .bg(t.muted)
-                    .child(div().h_full().rounded_full().w(px(32. * level)).bg(rgb(SPEAKING))),
-            );
-        let deafen = Button::new("deafen")
-            .when(s.deafened, |b| b.danger())
-            .icon(if s.deafened {
-                Lucide::HeadphoneOff
-            } else {
-                Lucide::Headphones
-            })
-            .tooltip(if s.deafened {
-                "取消闭麦"
-            } else {
-                "闭麦（听不到别人，也不发言）"
-            });
-        let deafen = deafen.on_click(cx.listener(|this, _, _, _| this.client.send(Command::ToggleDeafen)));
-
-        let share = match &s.share {
-            ShareState::Off => Button::new("share")
-                .icon(Lucide::ScreenShare)
-                .label("共享屏幕")
-                .disabled(!connected)
-                .on_click(cx.listener(|this, _, window, cx| this.open_share_picker(window, cx))),
-            ShareState::Starting => Button::new("share").label("正在开始…").loading(true).disabled(true),
-            ShareState::Live { .. } => Button::new("share")
-                .warning()
-                .icon(Lucide::ScreenShareOff)
-                .label("停止共享")
-                .on_click(cx.listener(|this, _, _, _| this.client.send(Command::StopShare))),
-        };
-
-        let chat_button = Button::new("chat")
-            .when(chat_open, |b| b.secondary())
-            .when(!chat_open, |b| b.ghost())
-            .icon(Lucide::MessageSquare)
-            .tooltip(if chat_open { "隐藏聊天" } else { "显示聊天" })
-            .on_click(cx.listener(|this, _, _, cx| this.toggle_chat(cx)));
-        let chat_button: AnyElement = if unread > 0 && !chat_open {
-            Badge::new().count(unread).child(chat_button).into_any_element()
-        } else {
-            chat_button.into_any_element()
-        };
-
-        h_flex()
-            .h(px(64.))
-            .flex_none()
-            .px_4()
-            .gap_2()
-            .items_center()
-            .justify_between()
-            .bg(t.sidebar)
-            .border_t_1()
-            .border_color(t.border)
-            .child(
-                h_flex()
-                    .gap_2()
-                    .w(px(SIDEBAR_W - 16.))
-                    .child(
-                        Button::new("settings")
-                            .ghost()
-                            .icon(IconName::Settings)
-                            .tooltip("设置")
-                            .on_click(cx.listener(|this, _, window, cx| this.open_settings(window, cx))),
-                    )
-                    .child(
-                        Button::new("invite")
-                            .ghost()
-                            .icon(Lucide::Link)
-                            .tooltip("复制邀请链接（网页版 Meet）")
-                            .on_click(cx.listener(|this, _, window, cx| this.copy_invite(window, cx))),
-                    ),
-            )
-            .child(h_flex().gap_3().items_center().child(mic).child(deafen).child(share))
-            .child(
-                h_flex()
-                    .gap_2()
-                    .justify_end()
-                    .w(px(SIDEBAR_W - 16.))
-                    .child(chat_button)
-                    .child(
-                        Button::new("leave")
-                            .danger()
-                            .icon(Lucide::PhoneOff)
-                            .label("离开")
-                            .on_click(cx.listener(|this, _, _, _| this.client.send(Command::Leave))),
-                    ),
-            )
     }
 }
 
@@ -1515,29 +1155,35 @@ impl Render for LoopcastApp {
             self.state.connection,
             Connection::Connected | Connection::Reconnecting { .. }
         );
-        if !in_room {
-            return div().size_full().child(self.render_join(cx)).into_any_element();
-        }
-        let chat_open = self.settings.ui.chat_open;
+        let body = if in_room {
+            self.render_room(window, cx).into_any_element()
+        } else {
+            self.render_join(window, cx).into_any_element()
+        };
         v_flex()
             .size_full()
             .bg(cx.theme().background)
-            .child(
-                h_flex()
-                    .flex_1()
-                    .min_h_0()
-                    .child(self.render_sidebar(window, cx))
-                    .child(self.render_stage(cx))
-                    .when(chat_open, |d| {
-                        d.child(div().w(px(CHAT_W)).h_full().flex_none().child(self.chat.clone()))
-                    }),
-            )
-            .child(self.render_bottom_bar(cx))
-            .into_any_element()
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(Self::on_key_down))
+            .child(self.render_title_bar(window, cx))
+            .child(div().flex_1().min_h_0().child(body))
     }
 }
 
 /// Closes a pop-out window (no-op if the user already closed it).
 fn close_window(handle: AnyWindowHandle, cx: &mut App) {
     let _ = handle.update(cx, |_, window, _| window.remove_window());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::window_title;
+
+    #[test]
+    fn titles() {
+        // Tests run without LOOPCAST_DEV_PROFILE in CI; tolerate it locally.
+        assert!(window_title(None).starts_with("loopcast"));
+        assert!(window_title(Some("")).starts_with("loopcast"));
+        assert!(window_title(Some("周末")).starts_with("loopcast · 周末"));
+    }
 }
