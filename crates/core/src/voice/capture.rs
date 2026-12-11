@@ -43,7 +43,7 @@ struct Processor<'a> {
     filters: Filters,
     apm: AudioProcessingModule,
     gate: Gate,
-    render_delay: u32,
+    render_delay: i64,
 }
 
 impl Processor<'_> {
@@ -55,12 +55,12 @@ impl Processor<'_> {
             self.filters = filters;
         }
         while let Ok(mut reference) = self.reverse.pop() {
+            self.render_delay = reference.delay_at(Instant::now());
             self.apm
                 .process_reverse_stream(&mut reference.samples, RATE as i32, 2)?;
-            self.render_delay = reference.delay_ms;
         }
         self.apm
-            .set_stream_delay_ms((self.render_delay + capture_delay).min(500) as i32)?;
+            .set_stream_delay_ms((self.render_delay + i64::from(capture_delay)).clamp(0, 500) as i32)?;
         self.apm.process_stream(block, RATE as i32, 1)?;
         let gain = f32::from_bits(state.gain.load(Relaxed));
         for sample in block.iter_mut() {
