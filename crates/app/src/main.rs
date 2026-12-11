@@ -3,6 +3,7 @@
 mod app;
 mod assets;
 mod chat;
+mod popout;
 mod presets;
 mod settings_view;
 mod share_picker;
