@@ -4594,6 +4594,7 @@ dependencies = [
  "env_logger",
  "futures",
  "gpui-kit",
+ "image",
  "log",
  "loopcast-core",
  "tokio",
@@ -4617,6 +4618,7 @@ name = "loopcast-core"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "futures-util",
  "livekit",
  "log",
  "reqwest 0.13.5",

@@ -10,7 +10,8 @@
 //!
 //! `LOOPCAST_SYNTHETIC=1920x1080@60x4` skips the network and feeds 4 tiles with
 //! a generated 1080p60 test pattern, to measure the display path alone.
-//! `LOOPCAST_AUTO_POPOUT=1` pops out the first tile automatically (testing).
+//! `LOOPCAST_AUTO_POPOUT=1` pops out the first tile automatically and
+//! `LOOPCAST_VIEWER_SIZE=640x400` sets the window size (testing).
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -459,7 +460,14 @@ fn main() {
 
     gpui_kit::application().with_assets(gpui_kit::assets::Assets).run(|cx| {
         gpui_kit::init(cx);
-        let options = video_view::video_window_options("loopcast viewer".into(), size(px(1280.), px(760.)), cx);
+        let (w, h) = std::env::var("LOOPCAST_VIEWER_SIZE")
+            .ok()
+            .and_then(|s| {
+                let (w, h) = s.split_once('x')?;
+                Some((w.parse().ok()?, h.parse().ok()?))
+            })
+            .unwrap_or((1280.0, 760.0));
+        let options = video_view::video_window_options("loopcast viewer".into(), size(px(w), px(h)), cx);
         gpui_kit::open_window(options, cx, |window, cx| cx.new(|cx| Viewer::new(window, cx))).detach();
     });
 }
