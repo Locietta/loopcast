@@ -142,8 +142,10 @@ pub(super) fn capture(
             let gain = f32::from_bits(state.gain.load(Relaxed));
             for (i, frame) in bytes[..frames as usize * stride].chunks_exact(stride).enumerate() {
                 let sum: i32 = frame
-                    .chunks_exact(2)
-                    .map(|s| i16::from_le_bytes([s[0], s[1]]) as i32)
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|&s| i32::from(i16::from_le_bytes(s)))
                     .sum();
                 block[used] = dsp::pcm(sum as f32 * gain / (32768.0 * device.channels as f32));
                 used += 1;

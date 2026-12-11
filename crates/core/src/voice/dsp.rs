@@ -169,7 +169,7 @@ mod tests {
     fn resamples_ten_ms_stereo_to_441_mono_frames() {
         let mut resampler = AudioResampler::default();
         let mut block = [0; FRAMES * 2];
-        for frame in block.chunks_exact_mut(2) {
+        for frame in block.as_chunks_mut::<2>().0 {
             frame.copy_from_slice(&[8000, 4000]);
         }
         for _ in 0..3 {
