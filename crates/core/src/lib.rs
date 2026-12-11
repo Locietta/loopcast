@@ -12,9 +12,12 @@ pub mod encoder;
 pub mod gpu;
 pub mod h264;
 pub mod session;
+pub mod share;
 pub mod sources;
 pub mod token;
 pub mod video;
+pub mod view;
+pub mod voice;
 
 /// Removes proxy environment variables from this process.
 ///

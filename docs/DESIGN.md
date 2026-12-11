@@ -1,0 +1,94 @@
+# loopcast 设计与路线图
+
+目标：给小圈子朋友用的、自托管 LiveKit 上的**语音 + 屏幕共享桌面客户端**，完成度对标 Discord 的语音频道 + Go Live，能直接拿来开远程会议；同时与浏览器端 LiveKit Meet 互通（浏览器用户能听到/看到桌面用户，反之亦然）。
+
+平台：Windows 10 2004+ / Windows 11（x64）。Rust + gpui（`gpui-kit 0.13` / `gpui-component 0.13`）。
+
+## 1. 功能清单（v0.2 目标）
+
+| 区域 | 功能 | 备注 |
+|---|---|---|
+| 房间 | 输入房间名和昵称加入；断线自动重连并在界面显示；离开 | 令牌来自 Meet `/api/connection-details` |
+| 房间 | 参与者列表：昵称、说话高亮、静音/闭麦图标、正在直播标记、连接质量 | 浏览器用户同样显示 |
+| 语音 | 麦克风采集 + WebRTC APM（回声消除/降噪/自动增益） | `libwebrtc::native::apm` |
+| 语音 | 自由麦（阈值可调，带电平表）/ 按键说话 / 常开 | |
+| 语音 | 静音、闭麦（deafen，同时静音）；全局快捷键 | |
+| 语音 | 输入/输出设备选择，热切换 | |
+| 语音 | 每人音量（0–200%），其直播声音单独音量 | 按昵称记住 |
+| 语音 | 进出房间、开关麦、开关直播的提示音 | 内置合成，不带外部文件 |
+| 直播 | 选择屏幕/窗口，带缩略图的选择器 | |
+| 直播 | 画质预设 720p30/720p60/1080p30/1080p60/原始分辨率，码率可调 | |
+| 直播 | 声音：被共享应用 / 整个系统（排除 loopcast 自身，避免把别人的语音回传）/ 无 | 进程环回 |
+| 直播 | 本地预览、实时统计（fps / 码率 / 分辨率） | |
+| 直播 | 被共享窗口关闭时自动停止 | |
+| 直播 | simulcast 低层（如 360p），弱网观众可降级 | 视 PreEncoded 是否支持而定 |
+| 观看 | 别人开播后出现"直播"卡片，**点了才订阅**（同 Discord，省带宽） | `auto_subscribe = false`，语音轨自动订阅 |
+| 观看 | 网格 / 聚焦单路 / 全屏 / 弹出独立窗口 | |
+| 聊天 | 房间文字聊天，与 Meet 网页聊天互通 | 用 Meet 当前版本的话题 |
+| 外壳 | 设置持久化（`%APPDATA%\loopcast\config.toml`） | |
+| 外壳 | 托盘图标（静音/闭麦/离开/退出），单实例，日志文件 | |
+| 发布 | GitHub Actions 构建 Windows 发布包（zip） | |
+
+不做（暂定）：摄像头、录制、端到端加密、macOS/Linux。
+
+## 2. 身份模型
+
+与 Discord 一致：**一个用户 = 一个 LiveKit 参与者**。麦克风（`Microphone`）、直播画面（`Screenshare`）、直播声音（`ScreenshareAudio`）都是同一参与者的轨道。Meet 给的身份是 `<昵称>__<随机>`，显示用 `participant.name()`。
+
+本地状态（闭麦等浏览器没有的概念）通过参与者 attributes 广播，键名前缀 `loopcast.`，例如 `loopcast.deafened = "1"`。
+
+## 3. 架构
+
+```
+crates/
+  core/            loopcast-core（与 UI 无关，可被 CLI 复用）
+    room.rs        RoomClient：连接/重连、状态快照、命令处理、聊天          [WP-room]
+    settings.rs    配置读写                                                [WP-room]
+    voice/         VoiceEngine：麦克风 + APM + 门限/PTT + 混音播放 + 提示音 [WP-voice]
+    share.rs       ScreenShare：在已加入的房间里发布直播；缩略图            [WP-share]
+    video.rs capture.rs convert.rs encoder.rs h264.rs sources.rs gpu.rs    [WP-share]
+    audio.rs       进程环回采集                                            [WP-share]（WP-voice 可只读复用）
+    view.rs        FrameMailbox（已定稿）+ RemoteVideo 远端解码             [WP-view]
+    session.rs     旧的"独立推流参与者"实现，CLI publish 仍在用；WP-room 落地后删除
+  app/             loopcast（gpui）
+    src/video_view.rs   显示 FrameMailbox 的 gpui 元素/视图                 [WP-view]
+    其余               主界面、设置、托盘、快捷键                          [WP-room]
+  cli/             loopcast-cli：诊断/无界面使用；各 WP 可加自己的子命令
+```
+
+线程模型：
+
+- UI 线程（gpui）只持有 `RoomClient` 句柄，发 `Command`、收 `Event` + 读状态快照。
+- `RoomClient` 跑在 app 拥有的 tokio 运行时上（多线程，2–4 个 worker）。
+- 视频采集/编码、音频采集/播放各有专用 OS 线程；不得阻塞 tokio worker。
+- 解码后的画面经 `FrameMailbox`（单槽、覆盖写）交给 UI；`set_waker` 回调里只做"通知 UI 重绘"。
+
+## 4. 接口约定（契约）
+
+契约以代码为准：`crates/core/src/voice/mod.rs`、`share.rs`、`view.rs` 中的公开签名。规则：
+
+- 实现方可以加私有字段/私有函数/额外的公开 API；**改动已有公开签名必须在报告里说明理由**，由编排者合并时统一调整调用方。
+- `view.rs` 中 `VideoFrame` / `FrameMailbox` 已实现，视为定稿。
+- 所有 `todo!()` 都要被替换掉；不得留下会在正常路径 panic 的代码。
+
+`RoomClient`（WP-room 设计）至少要覆盖：加入/离开、静音/闭麦/PTT、开始/停止直播（`ShareOptions`）、观看/取消观看某人的直播（返回 `RemoteVideo`）、设置某人音量、发聊天、更新语音配置；事件含连接状态变化、参与者快照、聊天消息、直播开始/结束、错误。
+
+## 5. 工作包
+
+| WP | 负责 | 分支 | 拥有的文件 |
+|---|---|---|---|
+| WP-voice | astra | `wp/voice` | `core/src/voice/**`，cli `voice-test` 子命令 |
+| WP-share | astra | `wp/share` | `share.rs video.rs capture.rs convert.rs encoder.rs h264.rs sources.rs gpu.rs audio.rs`，cli `publish/record/list` |
+| WP-view | Opus | `wp/view` | `core/src/view.rs`（RemoteVideo 部分）、`app/src/video_view.rs`、`app/examples/viewer.rs`、cli `watch` |
+| WP-room | Opus | `wp/room` | `core/src/room.rs settings.rs`、`app/**`（除 `video_view.rs`）、`.github/` |
+
+共享文件（`Cargo.toml`、`Cargo.lock`、`lib.rs`、`README.md`）：只做追加式改动（加依赖、加 `pub mod`），冲突由编排者合并时处理。
+
+## 6. 开发约定
+
+- 构建：`cargo build --workspace`；必须保留 `.cargo/config.toml` 的 `+crt-static`（libwebrtc 预编译为 /MT）。首次全量构建约 5–6 分钟。
+- 提交前：`cargo fmt --all`、`cargo clippy --workspace`、`cargo build --workspace` 零警告、`cargo test --workspace` 通过。
+- 测试服务器：Meet 地址通过环境变量 `LOOPCAST_MEET_URL` 提供（不要写进仓库）。测试房间名用 `loopcast-dev-<wp>-*`，不要进入其他房间。**不要打印或记录参与者令牌。**
+- 启动时必须调用 `clear_proxy_env()`（LiveKit 会读 `HTTPS_PROXY` 但不认 `NO_PROXY`）和 `sources::enable_dpi_awareness()`。
+- 代码注释与标识符用英文；用户可见文案用简体中文。
+- 日志：`log` crate；默认过滤 `info,libwebrtc=off,livekit=warn`。
