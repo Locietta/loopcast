@@ -4,6 +4,9 @@
 
 #[path = "../src/assets.rs"]
 mod assets;
+#[allow(dead_code)]
+#[path = "../src/popout.rs"]
+mod popout;
 #[path = "../src/presets.rs"]
 mod presets;
 #[path = "../src/shell.rs"]
