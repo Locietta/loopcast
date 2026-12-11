@@ -172,7 +172,7 @@ mod tests {
         let p = &PRESETS[preset_index("720p60")];
         let o = share_options(&src, p, None, Some(1), false, ShareAudio::None);
         assert_eq!((o.video.max_width, o.video.fps), (1280, 60));
-        assert_eq!(o.video.max_bitrate_bps, 5_000_000);
+        assert_eq!(o.video.max_bitrate_bps, 6_000_000);
         assert_eq!(o.video.encoder, Some(1));
         assert!(!o.video.cursor && o.audio.is_none());
         let o = share_options(&src, p, Some(12.0), None, true, ShareAudio::System);
