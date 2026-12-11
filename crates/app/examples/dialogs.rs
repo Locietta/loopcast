@@ -1,0 +1,276 @@
+//! Isolated dialog gallery. Example: LOOPCAST_DEV_PROFILE=dialogs cargo run -p loopcast
+//! --example dialogs -- windows compact. The source thumbnails show only this example's
+//! own window. No settings are saved and no stream is published.
+
+#[path = "../src/assets.rs"]
+mod assets;
+#[path = "../src/presets.rs"]
+mod presets;
+#[path = "../src/shell.rs"]
+mod shell;
+#[allow(dead_code)]
+#[path = "../src/video_adapter.rs"]
+mod video_adapter;
+#[path = "../src/video_view.rs"]
+mod video_view;
+#[allow(dead_code)]
+#[path = "../src/win32.rs"]
+mod win32;
+
+use gpui_kit::component::{ActiveTheme, Theme, ThemeMode, WindowExt, v_flex};
+use gpui_kit::*;
+use loopcast_core::room::RoomClient;
+use loopcast_core::share::Thumbnailer;
+use loopcast_core::sources::CaptureTarget;
+use loopcast_core::view::VideoFrame;
+use std::time::Duration;
+
+#[allow(dead_code)]
+mod settings_view {
+    include!("../src/settings_view.rs");
+
+    pub(super) fn show(scene: &str, client: RoomClient, window: &mut Window, cx: &mut App) {
+        let mut settings = Settings {
+            meet_url: "https://meet.example.com".into(),
+            display_name: "小林".into(),
+            ..Settings::default()
+        };
+        if matches!(scene, "ptt" | "capture") {
+            settings.voice.mode = VoiceMode::PushToTalk;
+            settings.hotkeys.push_to_talk = None;
+        }
+        let view = cx.new(|cx| SettingsView::new(settings, client, window, cx));
+        view.update(cx, |v, cx| {
+            let tab = match scene {
+                "share" | "bitrate" => SettingsTab::Share,
+                "general" | "invalid" => SettingsTab::General,
+                "hotkeys" | "capture" => SettingsTab::Hotkeys,
+                "voice" | "ptt" => SettingsTab::Voice,
+                _ => panic!("unknown settings scene: {scene}"),
+            };
+            v.select_tab(tab, cx);
+            if scene == "bitrate" {
+                v.bitrate.update(cx, |i, cx| i.replace_all("75", window, cx));
+            }
+            if scene == "invalid" {
+                v.meet.update(cx, |i, cx| i.replace_all("https://", window, cx));
+                v.name.update(cx, |i, cx| i.replace_all("", window, cx));
+            }
+        });
+        if scene == "general" && std::env::args().any(|arg| arg == "check") {
+            let edited = view.clone();
+            window.on_next_frame(move |window, cx| {
+                edited.update(cx, |v, cx| {
+                    v.meet.update(cx, |i, cx| i.replace_all("new.example.com", window, cx));
+                    v.name.update(cx, |i, cx| i.replace_all("小周", window, cx));
+                    v.bitrate.update(cx, |i, cx| i.replace_all("4.75", window, cx));
+                });
+                cx.defer(move |cx| {
+                    let settings = &edited.read(cx).settings;
+                    assert_eq!(settings.meet_url, "https://new.example.com");
+                    assert_eq!(settings.display_name, "小周");
+                    assert_eq!(settings.share.bitrate_mbps, Some(4.75));
+                });
+            });
+        }
+        use gpui_kit::component::WindowExt;
+        window.open_dialog(cx, move |d, _, _| d.title("设置").w(px(640.)).child(view.clone()));
+    }
+}
+
+#[allow(dead_code)]
+mod share_picker {
+    include!("../src/share_picker.rs");
+
+    pub(super) fn show(
+        scene: &str,
+        frame: Option<VideoFrame>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> std::rc::Rc<std::cell::Cell<u8>> {
+        let hwnd = crate::win32::window_hwnd(window).unwrap();
+        let slide = PickedSource {
+            target: CaptureTarget::Window(hwnd),
+            pid: Some(std::process::id()),
+        };
+        let scan = Arc::new(move |generation, _, tx: futures::channel::mpsc::UnboundedSender<Msg>| {
+            let Some(frame) = &frame else { return };
+            let screen = SourceEntry {
+                screen: true,
+                primary: true,
+                title: "屏幕 1（主屏）".into(),
+                subtitle: "1920×1080".into(),
+                picked: PickedSource {
+                    target: CaptureTarget::Monitor(1),
+                    pid: None,
+                },
+            };
+            let window = SourceEntry {
+                screen: false,
+                primary: false,
+                title: "会议演示".into(),
+                subtitle: "dialogs.exe".into(),
+                picked: slide,
+            };
+            let _ = tx.unbounded_send(Msg::Sources {
+                generation,
+                list: vec![screen, window],
+                encoder: None,
+            });
+            for index in 0..2 {
+                let _ = tx.unbounded_send(Msg::Thumb {
+                    generation,
+                    index,
+                    frame: frame.clone(),
+                });
+            }
+            let _ = tx.unbounded_send(Msg::Done { generation });
+        });
+        let view = cx.new(|cx| {
+            let mut picker = SharePicker::with_scanner(ShareSettings::default(), scan, window, cx);
+            picker.tab = usize::from(matches!(scene, "windows" | "selected"));
+            if scene == "selected" {
+                picker.selected[1] = Some(slide);
+            }
+            picker
+        });
+        let starts = std::rc::Rc::new(std::cell::Cell::new(0));
+        let count = starts.clone();
+        cx.subscribe(&view, move |view, ev: &PickerEvent, cx| {
+            let expected = view.read(cx).current().map(|s| s.picked.target);
+            let PickerEvent::Start { options, .. } = ev;
+            assert_eq!(Some(options.video.target), expected);
+            count.set(count.get() + 1);
+        })
+        .detach();
+        use gpui_kit::component::WindowExt;
+        window.open_dialog(cx, move |d, _, _| d.title("共享屏幕").w(px(780.)).child(view.clone()));
+        starts
+    }
+}
+
+struct Gallery {
+    slide: bool,
+}
+impl Render for Gallery {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let background = if self.slide {
+            rgb(0x174553).into()
+        } else {
+            cx.theme().background
+        };
+        let mut content = v_flex().size_full().bg(background).justify_center().px_12().gap_3();
+        if self.slide {
+            content = content
+                .child(div().text_lg().text_color(rgb(0xc1dddd)).child("loopcast"))
+                .child(
+                    div()
+                        .text_3xl()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(white())
+                        .child("周末游戏计划"),
+                )
+                .child(div().text_color(white()).child("周五 20:00   ·   合作模式"));
+        }
+        content
+    }
+}
+
+fn main() {
+    assert_eq!(std::env::var("LOOPCAST_DEV_PROFILE").as_deref(), Ok("dialogs"));
+    let scene = std::env::args().nth(1).unwrap_or_else(|| "voice".into());
+    let compact = std::env::args().nth(2).as_deref() == Some("compact");
+    let picker = matches!(scene.as_str(), "loading" | "screens" | "windows" | "selected");
+    loopcast_core::sources::enable_dpi_awareness();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let (client, _events) = RoomClient::spawn(runtime.handle(), Default::default());
+    gpui_kit::application().with_assets(assets::AppAssets).run(move |cx| {
+        gpui_kit::init(cx);
+        Theme::change(ThemeMode::Dark, None, cx);
+        let (w, h) = if compact { (760., 520.) } else { (1000., 800.) };
+        let title = format!("loopcast-dialogs-gallery-{scene}");
+        let options = WindowOptions {
+            focus: false,
+            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(w), px(h)), cx))),
+            titlebar: Some(TitlebarOptions {
+                title: Some(title.into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let opening = gpui_kit::open_window(options, cx, move |_, cx| cx.new(|_| Gallery { slide: picker }));
+        cx.spawn(async move |cx| {
+            let (handle, gallery) = opening.await.unwrap();
+            cx.background_executor().timer(Duration::from_millis(550)).await;
+            let frame: Option<VideoFrame> = if picker && scene != "loading" {
+                let hwnd = handle
+                    .update(cx, |_, window, _| win32::window_hwnd(window).unwrap())
+                    .unwrap();
+                Some(
+                    cx.background_spawn(async move {
+                        Thumbnailer::new().and_then(|mut t| t.capture(CaptureTarget::Window(hwnd), 320, 180))
+                    })
+                    .await
+                    .expect("preview of gallery window"),
+                )
+            } else {
+                None
+            };
+            let starts = handle
+                .update(cx, |_, window, cx| {
+                    gallery.update(cx, |v, cx| {
+                        v.slide = false;
+                        cx.notify();
+                    });
+                    if picker {
+                        Some(share_picker::show(&scene, frame, window, cx))
+                    } else {
+                        settings_view::show(&scene, client, window, cx);
+                        None
+                    }
+                })
+                .unwrap();
+            cx.background_executor().timer(Duration::from_millis(450)).await;
+            eprintln!("gallery ready");
+            if std::env::args().any(|arg| arg == "check") {
+                use gpui_kit::component::dialog::{Cancel, Confirm};
+                // Dispatch the same application actions as the dialog bindings, without OS input.
+                handle
+                    .update(cx, |_, w, cx| {
+                        w.dispatch_action(Box::new(Confirm { secondary: false }), cx)
+                    })
+                    .unwrap();
+                cx.background_executor().timer(Duration::from_millis(250)).await;
+                handle
+                    .update(cx, |_, w, cx| {
+                        assert!(w.has_active_dialog(cx), "Confirm escaped the view")
+                    })
+                    .unwrap();
+                if let Some(starts) = starts {
+                    assert_eq!(starts.get(), u8::from(matches!(scene.as_str(), "screens" | "selected")));
+                }
+                let advance_focus = std::env::args().any(|arg| arg == "tab");
+                if advance_focus {
+                    handle
+                        .update(cx, |_, w, cx| {
+                            w.dispatch_action(cx.build_action("root::Tab", None).unwrap(), cx)
+                        })
+                        .unwrap();
+                    cx.background_executor().timer(Duration::from_millis(150)).await;
+                }
+                handle
+                    .update(cx, |_, w, cx| w.dispatch_action(Box::new(Cancel), cx))
+                    .unwrap();
+                cx.background_executor().timer(Duration::from_millis(300)).await;
+                handle
+                    .update(cx, |_, w, cx| {
+                        assert_eq!(w.has_active_dialog(cx), scene == "capture" && !advance_focus)
+                    })
+                    .unwrap();
+                eprintln!("dialog actions passed: {scene}");
+                cx.update(|cx| cx.quit());
+            }
+        })
+        .detach();
+    });
+}

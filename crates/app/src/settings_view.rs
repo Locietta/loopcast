@@ -1,9 +1,10 @@
-//! Settings dialog: 语音 / 直播 / 快捷键 / 常规. Every change is emitted as a
-//! full `Settings` copy; the app applies it live and persists it.
+// Settings dialog: 语音 / 直播 / 快捷键 / 常规. Every change is emitted as a
+// full `Settings` copy; the app applies it live and persists it.
 
 use std::time::Duration;
 
 use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::dialog::{Cancel, Confirm};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::select::{Select, SelectEvent, SelectState};
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
@@ -32,6 +33,70 @@ const MODES: [(VoiceMode, &str); 3] = [
     (VoiceMode::PushToTalk, "按键说话"),
     (VoiceMode::AlwaysOn, "常开"),
 ];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsTab {
+    Voice,
+    Share,
+    Hotkeys,
+    General,
+}
+
+const TABS: [(SettingsTab, &str); 4] = [
+    (SettingsTab::Voice, "语音"),
+    (SettingsTab::Share, "直播"),
+    (SettingsTab::Hotkeys, "快捷键"),
+    (SettingsTab::General, "常规"),
+];
+
+fn bitrate_value(text: &str) -> Result<Option<f32>, &'static str> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    text.parse::<f32>()
+        .ok()
+        .filter(|value| (0.5..=50.).contains(value))
+        .map(Some)
+        .ok_or("请输入 0.5 到 50 之间的数字，或留空使用自动码率。")
+}
+
+fn meet_url(text: &str) -> Result<String, &'static str> {
+    const ERROR: &str = "请输入 Meet 服务器地址，例如 meet.example.com。";
+    let text = text.trim();
+    if text.is_empty() || text.contains(char::is_whitespace) || text.contains('\\') || text.starts_with('/') {
+        return Err(ERROR);
+    }
+    let address = if text.contains("://") {
+        text.to_owned()
+    } else {
+        format!("https://{text}")
+    };
+    let authority = address
+        .split_once("://")
+        .ok_or(ERROR)?
+        .1
+        .split('/')
+        .next()
+        .unwrap_or_default();
+    if authority.is_empty() || authority.ends_with(':') {
+        return Err(ERROR);
+    }
+    let url = http_client::Url::parse(&address).map_err(|_| ERROR)?;
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.has_host()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(ERROR);
+    }
+    if url.path_segments().is_some_and(|mut path| path.next() == Some("rooms")) {
+        return Ok(url.origin().ascii_serialization());
+    }
+    Ok(url.as_str().trim_end_matches('/').to_string())
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HotkeyField {
@@ -168,7 +233,9 @@ pub fn accelerator(k: &Keystroke) -> Option<String> {
 pub struct SettingsView {
     settings: Settings,
     client: RoomClient,
-    tab: usize,
+    tab: SettingsTab,
+    focus: FocusHandle,
+    focus_tab: bool,
 
     inputs: Vec<AudioDevice>,
     outputs: Vec<AudioDevice>,
@@ -196,7 +263,9 @@ pub struct SettingsView {
     name: Entity<InputState>,
 
     _subs: Vec<Subscription>,
-    _tasks: Vec<Task<()>>,
+    _devices: Task<()>,
+    _meter: Task<()>,
+    refreshing: bool,
 }
 
 fn select(labels: Vec<SharedString>, ix: usize, window: &mut Window, cx: &mut App) -> Choice {
@@ -306,36 +375,62 @@ impl SettingsView {
                 this.changed(true, cx);
             },
         ));
-        subs.push(
-            cx.subscribe_in(&bitrate, window, |this, input, ev: &InputEvent, _, cx| {
-                if matches!(ev, InputEvent::Blur | InputEvent::PressEnter { .. }) {
-                    let text = input.read(cx).value().trim().to_string();
-                    this.settings.share.bitrate_mbps = text.parse::<f32>().ok().filter(|v| (0.5..=50.0).contains(v));
+        subs.push(cx.subscribe(&bitrate, |this, input, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::Change) {
+                if let Ok(value) = bitrate_value(&input.read(cx).value())
+                    && value != this.settings.share.bitrate_mbps
+                {
+                    this.settings.share.bitrate_mbps = value;
                     this.changed(true, cx);
+                }
+                cx.notify();
+            }
+        }));
+        subs.push(
+            cx.subscribe_in(&meet, window, |this, input, ev: &InputEvent, window, cx| {
+                let raw = input.read(cx).value();
+                if matches!(ev, InputEvent::Change) {
+                    if let Ok(url) = meet_url(&raw)
+                        && url != this.settings.meet_url
+                    {
+                        this.settings.meet_url = url;
+                        this.changed(true, cx);
+                    }
+                    cx.notify();
+                } else if matches!(ev, InputEvent::Blur | InputEvent::PressEnter { .. })
+                    && let Ok(url) = meet_url(&raw)
+                    && url != raw.as_ref()
+                {
+                    input.update(cx, |i, cx| i.set_value(url, window, cx));
                 }
             }),
         );
-        subs.push(cx.subscribe_in(&meet, window, |this, input, ev: &InputEvent, _, cx| {
-            if matches!(ev, InputEvent::Blur | InputEvent::PressEnter { .. }) {
-                this.settings.meet_url = input.read(cx).value().trim().trim_end_matches('/').to_string();
-                this.changed(true, cx);
-            }
-        }));
-        subs.push(cx.subscribe_in(&name, window, |this, input, ev: &InputEvent, _, cx| {
-            if matches!(ev, InputEvent::Blur | InputEvent::PressEnter { .. }) {
-                let name = input.read(cx).value().trim().to_string();
-                if !name.is_empty() {
-                    this.settings.display_name = name;
+        subs.push(cx.subscribe(&name, |this, input, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::Change) {
+                let raw = input.read(cx).value();
+                let name = raw.trim();
+                if !name.is_empty() && name != this.settings.display_name {
+                    this.settings.display_name = name.to_owned();
                     this.changed(true, cx);
                 }
+                cx.notify();
             }
         }));
-
-        let tasks = vec![Self::load_devices(window, cx), Self::poll_meter(cx)];
+        let capture_focus = cx.focus_handle();
+        subs.push(cx.on_blur(&capture_focus, window, |this, _, cx| this.cancel_capture(cx)));
+        subs.push(cx.observe_window_activation(window, |this, window, cx| {
+            if !window.is_window_active() {
+                this.cancel_capture(cx);
+            }
+        }));
+        cx.on_release(|this, _| this.client.send(Command::SetMicTest(false)))
+            .detach();
         Self {
             settings,
             client,
-            tab: 0,
+            tab: SettingsTab::Voice,
+            focus: cx.focus_handle(),
+            focus_tab: true,
             inputs: Vec::new(),
             outputs: Vec::new(),
             input_select,
@@ -351,12 +446,14 @@ impl SettingsView {
             bitrate,
             capturing: None,
             hotkey_error: None,
-            capture_focus: cx.focus_handle(),
+            capture_focus,
             capture_capslock: false,
             meet,
             name,
             _subs: subs,
-            _tasks: tasks,
+            _devices: Self::load_devices(window, cx),
+            _meter: Self::poll_meter(cx),
+            refreshing: true,
         }
     }
 
@@ -435,6 +532,7 @@ impl SettingsView {
                 this.inputs = inputs;
                 this.outputs = outputs;
                 this.encoders = encoders;
+                this.refreshing = false;
                 cx.notify();
             });
         })
@@ -450,7 +548,7 @@ impl SettingsView {
                     if (level - this.level).abs() > 0.005 || mic_test != this.mic_test {
                         this.level = level;
                         this.mic_test = mic_test;
-                        if this.tab == 0 {
+                        if this.tab == SettingsTab::Voice {
                             cx.notify();
                         }
                     }
@@ -460,6 +558,34 @@ impl SettingsView {
                 }
             }
         })
+    }
+
+    pub fn select_tab(&mut self, tab: SettingsTab, cx: &mut Context<Self>) {
+        let needs_key = tab == SettingsTab::Hotkeys
+            && self.settings.voice.mode == VoiceMode::PushToTalk
+            && self.settings.hotkeys.push_to_talk.is_none();
+        self.activate_tab(tab, needs_key.then_some(HotkeyField::Ptt), cx);
+    }
+
+    fn activate_tab(&mut self, tab: SettingsTab, capture: Option<HotkeyField>, cx: &mut Context<Self>) {
+        self.tab = tab;
+        self.capturing = capture;
+        self.focus_tab = true;
+        cx.notify();
+    }
+
+    fn cancel_capture(&mut self, cx: &mut Context<Self>) {
+        if self.capturing.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn begin_capture(&mut self, field: HotkeyField, window: &mut Window, cx: &mut Context<Self>) {
+        self.capturing = Some(field);
+        self.hotkey_error = None;
+        self.capture_capslock = window.capslock().on;
+        window.focus(&self.capture_focus, cx);
+        cx.notify();
     }
 
     fn changed(&mut self, persist: bool, cx: &mut Context<Self>) {
@@ -480,6 +606,10 @@ impl SettingsView {
 
     fn on_capture_key(&mut self, ev: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         let Some(field) = self.capturing else { return };
+        if ev.keystroke.key == "tab" {
+            self.cancel_capture(cx);
+            return;
+        }
         cx.stop_propagation();
         if ev.keystroke.key == "escape" && !ev.keystroke.modifiers.modified() {
             self.capturing = None;
@@ -536,6 +666,22 @@ impl SettingsView {
 
     // -- rendering ---------------------------------------------------------------
 
+    fn section(title: &'static str, description: &'static str, cx: &App) -> Div {
+        v_flex()
+            .gap_1()
+            .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(description),
+            )
+    }
+
+    fn error(message: &'static str, cx: &App) -> Div {
+        div().text_xs().text_color(cx.theme().danger).child(message)
+    }
+
     fn row(label: &'static str, control: impl IntoElement, cx: &App) -> Div {
         h_flex()
             .gap_3()
@@ -578,14 +724,13 @@ impl SettingsView {
         };
         let to_pos = |db: f32| ((db + 80.0) / 80.0).clamp(0.0, 1.0);
         let over = db >= v.vad_threshold_db;
-        let meter_w = 360.0;
         let meter = div()
             .relative()
-            .w(px(meter_w))
+            .w_full()
             .h(px(8.))
             .rounded_full()
             .bg(t.muted)
-            .child(div().h_full().rounded_full().w(px(meter_w * to_pos(db))).bg(if over {
+            .child(div().h_full().rounded_full().w(relative(to_pos(db))).bg(if over {
                 t.success
             } else {
                 t.muted_foreground
@@ -595,7 +740,7 @@ impl SettingsView {
                     div()
                         .absolute()
                         .top(px(-3.))
-                        .left(px(meter_w * to_pos(v.vad_threshold_db)))
+                        .left(relative(to_pos(v.vad_threshold_db)))
                         .w(px(2.))
                         .h(px(14.))
                         .bg(t.foreground),
@@ -603,22 +748,8 @@ impl SettingsView {
             });
         let mic_test = self.client.state().mic_test;
         v_flex()
-            .gap_3()
-            .child(Self::row("输入设备", Select::new(&self.input_select), cx))
-            .child(Self::row("输出设备", Select::new(&self.output_select), cx))
-            .child(Self::row(
-                "输入音量",
-                h_flex()
-                    .gap_2()
-                    .child(div().flex_1().child(Slider::new(&self.gain)))
-                    .child(
-                        div()
-                            .w(px(48.))
-                            .text_sm()
-                            .child(format!("{:.0}%", v.input_gain * 100.0)),
-                    ),
-                cx,
-            ))
+            .gap_2()
+            .child(Self::section("发言方式", "选择其他人何时能听到你。", cx))
             .child(Self::row("发言模式", Select::new(&self.mode_select), cx))
             .when(v.mode == VoiceMode::VoiceActivity, |d| {
                 d.child(Self::row(
@@ -636,15 +767,67 @@ impl SettingsView {
                 ))
             })
             .when(v.mode == VoiceMode::PushToTalk, |d| {
+                let key = self.settings.hotkeys.push_to_talk.as_deref();
                 d.child(Self::row(
-                    "",
-                    div()
-                        .text_xs()
-                        .text_color(t.muted_foreground)
-                        .child("按键在「快捷键」里设置，游戏全屏时也有效。"),
+                    "按键说话",
+                    h_flex()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_sm()
+                                .text_color(if key.is_some() { t.foreground } else { t.warning })
+                                .child(
+                                    key.map(|k| format!("按住 {k} 发言"))
+                                        .unwrap_or_else(|| "尚未设置按键，其他人听不到你。".into()),
+                                ),
+                        )
+                        .child(Button::new("set-ptt").small().label("设置按键").on_click(cx.listener(
+                            |this, _, _, cx| {
+                                this.select_tab(SettingsTab::Hotkeys, cx);
+                                this.capturing = Some(HotkeyField::Ptt);
+                            },
+                        ))),
                     cx,
                 ))
             })
+            .child(
+                h_flex()
+                    .justify_between()
+                    .child(Self::section(
+                        "音频设备",
+                        "选择麦克风和扬声器，或跟随系统默认设备。",
+                        cx,
+                    ))
+                    .child(
+                        Button::new("refresh-devices")
+                            .small()
+                            .ghost()
+                            .icon(gpui_kit::component::IconName::RefreshCw)
+                            .label("刷新设备")
+                            .loading(self.refreshing)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.refreshing = true;
+                                this._devices = Self::load_devices(window, cx);
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(Self::row("输入设备", Select::new(&self.input_select), cx))
+            .child(Self::row("输出设备", Select::new(&self.output_select), cx))
+            .child(Self::row(
+                "输入音量",
+                h_flex()
+                    .gap_2()
+                    .child(div().flex_1().child(Slider::new(&self.gain)))
+                    .child(
+                        div()
+                            .w(px(48.))
+                            .text_sm()
+                            .child(format!("{:.0}%", v.input_gain * 100.0)),
+                    ),
+                cx,
+            ))
             .child(Self::row("输入电平", meter, cx))
             .child(Self::row(
                 "麦克风测试",
@@ -670,8 +853,9 @@ impl SettingsView {
             ))
             .child(Self::row(
                 "音频处理",
-                v_flex()
-                    .gap_2()
+                h_flex()
+                    .flex_wrap()
+                    .gap_4()
                     .child(Self::switch("aec", "回声消除", v.echo_cancellation, cx, |s, v| {
                         s.voice.echo_cancellation = v
                     }))
@@ -689,6 +873,7 @@ impl SettingsView {
         let cursor = self.settings.share.cursor;
         v_flex()
             .gap_3()
+            .child(Self::section("直播画面", "下次开始直播时使用这些设置。", cx))
             .child(Self::row("默认画质", Select::new(&self.preset_select), cx))
             .child(Self::row(
                 "码率上限 Mbps",
@@ -703,6 +888,11 @@ impl SettingsView {
                     ),
                 cx,
             ))
+            .children(
+                bitrate_value(&self.bitrate.read(cx).value())
+                    .err()
+                    .map(|msg| Self::row("", Self::error(msg, cx), cx)),
+            )
             .child(Self::row("编码器", Select::new(&self.encoder_select), cx))
             .child(Self::row(
                 "鼠标指针",
@@ -730,11 +920,7 @@ impl SettingsView {
                             current.clone().unwrap_or_else(|| "未设置".into())
                         })
                         .on_click(cx.listener(move |this, _, window, cx| {
-                            this.capturing = Some(f);
-                            this.hotkey_error = None;
-                            this.capture_capslock = window.capslock().on;
-                            window.focus(&this.capture_focus, cx);
-                            cx.notify();
+                            this.begin_capture(f, window, cx);
                         })),
                 )
                 .when(current.is_some(), |d| {
@@ -755,7 +941,13 @@ impl SettingsView {
         let ptt = field(self, HotkeyField::Ptt, "hk-ptt", cx);
         v_flex()
             .gap_3()
+            .child(Self::section(
+                "全局快捷键",
+                "点击要更改的快捷键，再按下新的按键组合。",
+                cx,
+            ))
             .track_focus(&self.capture_focus)
+            .tab_stop(self.capturing.is_some())
             .on_key_down(cx.listener(Self::on_capture_key))
             .on_modifiers_changed(cx.listener(Self::on_capture_modifiers))
             .on_mouse_down(
@@ -778,7 +970,7 @@ impl SettingsView {
                 div()
                     .text_xs()
                     .text_color(t.muted_foreground)
-                    .child("快捷键在全局生效（其他程序在前台时也能用）。鼠标侧键只能用于按键说话。"),
+                    .child("切换到其他程序后仍可使用。按键说话也支持鼠标侧键。"),
             )
     }
 
@@ -786,8 +978,30 @@ impl SettingsView {
         let ui = self.settings.ui.clone();
         v_flex()
             .gap_3()
+            .child(Self::section(
+                "房间身份",
+                if self.client.state().in_room() {
+                    "昵称和服务器地址将在下次加入房间时生效。"
+                } else {
+                    "加入房间时使用的服务器和昵称。"
+                },
+                cx,
+            ))
             .child(Self::row("Meet 服务器地址", Input::new(&self.meet), cx))
+            .children(
+                meet_url(&self.meet.read(cx).value())
+                    .err()
+                    .map(|msg| Self::row("", Self::error(msg, cx), cx)),
+            )
             .child(Self::row("昵称", Input::new(&self.name), cx))
+            .when(self.name.read(cx).value().trim().is_empty(), |view| {
+                view.child(Self::row(
+                    "",
+                    Self::error("请输入昵称，方便房间里的朋友认出你。", cx),
+                    cx,
+                ))
+            })
+            .child(Self::section("桌面偏好", "设置关闭窗口时的行为和活动提示音。", cx))
             .child(Self::row(
                 "关闭窗口",
                 Self::switch(
@@ -831,30 +1045,44 @@ fn slider_value(ev: &SliderEvent) -> (f32, bool) {
 }
 
 impl Render for SettingsView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if std::mem::take(&mut self.focus_tab) {
+            if let Some(field) = self.capturing {
+                self.begin_capture(field, window, cx);
+            } else {
+                window.focus(&self.focus, cx);
+            }
+        } else if self.capturing.is_some() && !self.capture_focus.is_focused(window) {
+            // GPUI omits the focus path from blur events in an inactive window.
+            self.capturing = None;
+        }
         let body = match self.tab {
-            0 => self.render_voice(cx),
-            1 => self.render_share(cx),
-            2 => self.render_hotkeys(cx),
-            _ => self.render_general(cx),
+            SettingsTab::Voice => self.render_voice(cx),
+            SettingsTab::Share => self.render_share(cx),
+            SettingsTab::Hotkeys => self.render_hotkeys(cx),
+            SettingsTab::General => self.render_general(cx),
         };
         v_flex()
+            .w_full()
             .gap_4()
+            .track_focus(&self.focus)
+            .on_action(|_: &Confirm, _, cx| cx.stop_propagation())
+            .on_action(cx.listener(|this, _: &Cancel, window, cx| {
+                if this.capturing.is_some() && this.capture_focus.is_focused(window) {
+                    this.cancel_capture(cx);
+                    cx.stop_propagation();
+                } else {
+                    cx.propagate();
+                }
+            }))
             .child(
                 TabBar::new("settings-tabs")
-                    .underline()
-                    .selected_index(self.tab)
-                    .child(Tab::new().label("语音"))
-                    .child(Tab::new().label("直播"))
-                    .child(Tab::new().label("快捷键"))
-                    .child(Tab::new().label("常规"))
-                    .on_click(cx.listener(|this, ix: &usize, _, cx| {
-                        this.tab = *ix;
-                        this.capturing = None;
-                        cx.notify();
-                    })),
+                    .segmented()
+                    .selected_index(self.tab as usize)
+                    .children(TABS.iter().map(|(_, label)| Tab::new().label(*label)))
+                    .on_click(cx.listener(|this, ix: &usize, _, cx| this.activate_tab(TABS[*ix].0, None, cx))),
             )
-            .child(div().min_h(px(380.)).child(body))
+            .child(body.pb_1())
     }
 }
 
@@ -862,6 +1090,41 @@ impl Render for SettingsView {
 mod tests {
     use super::accelerator;
     use gpui_kit::Keystroke;
+
+    #[test]
+    fn validates_bitrate_and_server_edits() {
+        assert_eq!(super::bitrate_value("  "), Ok(None));
+        for value in [0.5, 12.75, 50.] {
+            assert_eq!(super::bitrate_value(&value.to_string()), Ok(Some(value)));
+        }
+        for invalid in ["0", "50.1", "NaN", "无"] {
+            assert!(super::bitrate_value(invalid).is_err());
+        }
+        assert_eq!(
+            super::meet_url(" meet.example.com/ ").unwrap(),
+            "https://meet.example.com"
+        );
+        assert_eq!(
+            super::meet_url("http://localhost:7880/base/").unwrap(),
+            "http://localhost:7880/base"
+        );
+        assert_eq!(
+            super::meet_url("https://meet.example.com/rooms/friends").unwrap(),
+            "https://meet.example.com"
+        );
+        for invalid in [
+            "",
+            "bad host",
+            "http://",
+            "https:///path",
+            "https:",
+            "ftp://server",
+            "user@host",
+            "host:wrong",
+        ] {
+            assert!(super::meet_url(invalid).is_err(), "{invalid}");
+        }
+    }
 
     #[test]
     fn accelerators() {
