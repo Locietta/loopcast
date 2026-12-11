@@ -12,6 +12,7 @@ pub mod encoder;
 pub mod gpu;
 pub mod h264;
 pub mod session;
+pub mod settings;
 pub mod share;
 pub mod sources;
 pub mod token;

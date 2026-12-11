@@ -44,7 +44,7 @@
 crates/
   core/            loopcast-core（与 UI 无关，可被 CLI 复用）
     room.rs        RoomClient：连接/重连、状态快照、命令处理、聊天          [WP-room]
-    settings.rs    配置读写                                                [WP-room]
+    settings.rs    配置结构（契约）与读写                                  [WP-shell]
     voice/         VoiceEngine：麦克风 + APM + 门限/PTT + 混音播放 + 提示音 [WP-voice]
     share.rs       ScreenShare：在已加入的房间里发布直播；缩略图            [WP-share]
     video.rs capture.rs convert.rs encoder.rs h264.rs sources.rs gpu.rs    [WP-share]
@@ -53,7 +53,8 @@ crates/
     session.rs     旧的"独立推流参与者"实现，CLI publish 仍在用；WP-room 落地后删除
   app/             loopcast（gpui）
     src/video_view.rs   显示 FrameMailbox 的 gpui 元素/视图                 [WP-view]
-    其余               主界面、设置、托盘、快捷键                          [WP-room]
+    src/shell.rs        托盘、全局快捷键、单实例、日志                      [WP-shell]
+    其余               主界面、设置界面                                    [WP-room]
   cli/             loopcast-cli：诊断/无界面使用；各 WP 可加自己的子命令
 ```
 
@@ -96,7 +97,8 @@ crates/
 | WP-voice | astra | `wp/voice` | `core/src/voice/**`，cli `voice-test` 子命令 |
 | WP-share | astra | `wp/share` | `share.rs video.rs capture.rs convert.rs encoder.rs h264.rs sources.rs gpu.rs audio.rs`，cli `publish/record/list` |
 | WP-view | Opus | `wp/view` | `core/src/view.rs`（RemoteVideo 部分）、`app/src/video_view.rs`、`app/examples/viewer.rs`、cli `watch` |
-| WP-room | Opus | `wp/room` | `core/src/room.rs settings.rs`、`app/**`（除 `video_view.rs`）、`.github/` |
+| WP-room | Opus | `wp/room` | `core/src/room.rs`、`app/**`（除 `video_view.rs`、`shell*`） |
+| WP-shell | astra | `wp/shell` | `core/src/settings.rs`（实现；结构体是契约）、`app/src/shell.rs`（可拆成 `app/src/shell/`）、`.github/`、发布打包 |
 
 共享文件（`Cargo.toml`、`Cargo.lock`、`lib.rs`、`README.md`）：只做追加式改动（加依赖、加 `pub mod`），冲突由编排者合并时处理。
 
