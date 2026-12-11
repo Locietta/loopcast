@@ -22,12 +22,13 @@ use loopcast_core::room::{
     ClientConfig, Command, Connection, Event, JoinRequest, ParticipantInfo, Quality, RoomClient, RoomState, ShareState,
     invite_url,
 };
-use loopcast_core::settings::{Settings, VolumeSettings};
+use loopcast_core::settings::{HotkeySettings, Settings, VolumeSettings};
 use loopcast_core::share::ShareEnd;
 use loopcast_core::view::{FrameMailbox, RemoteVideo};
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::chat::ChatPanel;
+use crate::hotkeys_shim::HotkeysShim as _; // TEMPORARY, see hotkeys_shim.rs
 use crate::settings_view::{SettingsEvent, SettingsView};
 use crate::share_picker::{PickerEvent, SharePicker};
 use crate::shell::{HotkeyEvent, Hotkeys, Tray, TrayEvent, TrayState};
@@ -140,16 +141,30 @@ impl LoopcastApp {
                 None
             }
         };
+        let mut hotkey_notices = Vec::new();
         let hotkeys = match Hotkeys::new(&settings.hotkeys) {
-            Ok((hk, rx)) => {
+            Ok((mut hk, rx)) => {
                 tasks.push(Self::drain(rx, window, cx, Self::on_hotkey));
+                hotkey_notices = hk.take_errors();
                 Some(hk)
             }
             Err(e) => {
                 warn!("global hotkeys unavailable: {e:#}");
+                hotkey_notices.push(format!("全局快捷键不可用：{e:#}"));
                 None
             }
         };
+        if !hotkey_notices.is_empty() {
+            // The notification layer (gpui-kit Root) exists once the window is built.
+            tasks.push(cx.spawn_in(window, async move |this, cx| {
+                let _ = this.update_in(cx, |_, window, cx| {
+                    for notice in hotkey_notices {
+                        warn!("hotkeys: {notice}");
+                        window.push_notification(Notification::warning(notice), cx);
+                    }
+                });
+            }));
+        }
         if let Some(rx) = activations {
             tasks.push(Self::drain(rx, window, cx, |this, _: (), window, cx| {
                 this.show_window(window, cx)
@@ -594,8 +609,10 @@ impl LoopcastApp {
 
     fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let view = cx.new(|cx| SettingsView::new(self.settings.clone(), self.client.clone(), window, cx));
-        cx.subscribe_in(&view, window, |this, _, ev: &SettingsEvent, window, cx| {
-            this.apply_settings(ev, window, cx);
+        cx.subscribe_in(&view, window, |this, view, ev: &SettingsEvent, window, cx| {
+            if let Some((kept, error)) = this.apply_settings(ev, window, cx) {
+                view.update(cx, |v, cx| v.hotkeys_rejected(kept, error, cx));
+            }
         })
         .detach();
         let client = self.client.clone();
@@ -609,9 +626,30 @@ impl LoopcastApp {
         });
     }
 
-    fn apply_settings(&mut self, ev: &SettingsEvent, window: &mut Window, cx: &mut Context<Self>) {
+    /// Applies settings from the dialog. Hotkeys are registered before they
+    /// are kept: on failure the previous ones are restored and returned with
+    /// the error for the dialog to show.
+    fn apply_settings(
+        &mut self,
+        ev: &SettingsEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<(HotkeySettings, String)> {
         let SettingsEvent::Changed { settings, persist } = ev;
         let old = std::mem::replace(&mut self.settings, settings.clone());
+        let mut rejected = None;
+        if old.hotkeys != self.settings.hotkeys
+            && let Err(error) = self.register_hotkeys(window, cx)
+        {
+            warn!("hotkeys rejected: {error}");
+            self.settings.hotkeys = old.hotkeys.clone();
+            if let Some(hk) = &mut self.hotkeys
+                && let Err(e) = hk.update(&old.hotkeys)
+            {
+                warn!("restoring hotkeys: {e:#}");
+            }
+            rejected = Some((old.hotkeys.clone(), error));
+        }
         let new = &self.settings;
         if old.voice != new.voice {
             if old.voice.input_gain != new.voice.input_gain {
@@ -625,12 +663,6 @@ impl LoopcastApp {
         if old.ui.notification_sounds != new.ui.notification_sounds {
             self.client.send(Command::SetCues(new.ui.notification_sounds));
         }
-        if old.hotkeys != new.hotkeys
-            && let Some(hk) = &mut self.hotkeys
-            && let Err(e) = hk.update(&new.hotkeys)
-        {
-            warn!("hotkeys: {e:#}");
-        }
         if old.meet_url != new.meet_url {
             let url = new.meet_url.clone();
             self.meet_input.update(cx, |i, cx| i.set_value(url, window, cx));
@@ -643,6 +675,29 @@ impl LoopcastApp {
             self.save_settings(cx);
         }
         cx.notify();
+        rejected
+    }
+
+    /// Registers `self.settings.hotkeys`, starting the hotkey thread if it is
+    /// not running yet.
+    fn register_hotkeys(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Result<(), String> {
+        let wanted = self.settings.hotkeys.clone();
+        if let Some(hk) = &mut self.hotkeys {
+            return hk.update(&wanted).map_err(|e| format!("{e:#}"));
+        }
+        match Hotkeys::new(&wanted) {
+            Ok((mut hk, rx)) => {
+                self._tasks.push(Self::drain(rx, window, cx, Self::on_hotkey));
+                let errors = hk.take_errors();
+                self.hotkeys = Some(hk);
+                if errors.is_empty() {
+                    Ok(())
+                } else {
+                    Err(errors.join("；"))
+                }
+            }
+            Err(e) => Err(format!("全局快捷键不可用：{e:#}")),
+        }
     }
 
     fn ensure_sliders(&mut self, p: &ParticipantInfo, window: &mut Window, cx: &mut Context<Self>) {
