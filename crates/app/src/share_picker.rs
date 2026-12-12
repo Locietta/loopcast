@@ -364,7 +364,7 @@ impl Render for SharePicker {
             .children(entries.iter().map(|(i, s)| self.source_card(*i, s, cx)));
         let source = self.current();
         let audio_hint = match (screens, self.audio_choice(cx)) {
-            (_, ShareAudio::None) => "只分享画面，麦克风状态不变",
+            (_, ShareAudio::None) => "仅共享画面",
             (false, ShareAudio::App) if source.is_some_and(|entry| entry.picked.pid.unwrap_or(0) == 0) => {
                 "无法单独采集此应用，将只分享画面"
             }
@@ -451,7 +451,7 @@ impl Render for SharePicker {
                             .flex_1()
                             .min_w_0()
                             .gap_1()
-                            .child(div().text_xs().text_color(t.muted_foreground).child("直播声音"))
+                            .child(div().text_xs().text_color(t.muted_foreground).child("设备声音"))
                             .child(Select::new(if screens { &self.screen_audio } else { &self.audio })),
                     ),
             )
