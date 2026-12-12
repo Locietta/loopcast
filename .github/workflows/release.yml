@@ -68,9 +68,9 @@ jobs:
           gh run download $run --repo $env:GITHUB_REPOSITORY --name "loopcast-$env:TAG-windows-x64" --dir target/dist
       - name: Verify SHA-256
         run: ./scripts/release.ps1 -Tag $env:TAG -Mode Verify
-      - name: Publish the verified ZIP and checksum
+      - name: Publish the verified ZIP
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           $zip = "target/dist/loopcast-$env:TAG-windows-x64.zip"
-          gh release create $env:TAG $zip "$zip.sha256" --repo $env:GITHUB_REPOSITORY --verify-tag --title "loopcast $env:TAG" --notes-file "release-notes/$env:TAG.md"
+          gh release create $env:TAG $zip --repo $env:GITHUB_REPOSITORY --verify-tag --title "loopcast $env:TAG" --notes-file "release-notes/$env:TAG.md"
