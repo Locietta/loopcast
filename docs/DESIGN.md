@@ -4,15 +4,17 @@
 
 平台：Windows 10 2004+ / Windows 11（x64）。Rust + gpui（`gpui-kit 0.13` / `gpui-component 0.13`）。
 
+界面交互以 [DESIGN.md](../DESIGN.md) 为准。
+
 ## 1. 功能清单（v0.2 目标）
 
 | 区域 | 功能 | 备注 |
 |---|---|---|
 | 房间 | 输入房间名和昵称加入；断线自动重连并在界面显示；离开 | 令牌来自 Meet `/api/connection-details` |
-| 房间 | 参与者列表：昵称、说话高亮、静音/闭麦图标、正在直播标记、连接质量 | 浏览器用户同样显示 |
+| 房间 | 参与者列表：昵称、说话高亮、麦克风静音/耳机静音图标、正在直播标记、连接质量 | 浏览器用户同样显示 |
 | 语音 | 麦克风采集 + WebRTC APM（回声消除/降噪/自动增益） | `libwebrtc::native::apm` |
-| 语音 | 自由麦（阈值可调，带电平表）/ 按键说话 / 常开 | |
-| 语音 | 静音、闭麦（deafen，同时静音）；全局快捷键 | |
+| 语音 | 语音激活（阈值可调，带电平表）/ 常开 | |
+| 语音 | 麦克风静音、耳机静音（同时关闭麦克风）；全局快捷键 | |
 | 语音 | 输入/输出设备选择，热切换 | |
 | 语音 | 每人音量（0–200%），其直播声音单独音量 | 按昵称记住 |
 | 语音 | 进出房间、开关麦、开关直播的提示音 | 内置合成，不带外部文件 |
@@ -25,7 +27,7 @@
 | 观看 | 网格 / 聚焦单路 / 全屏 / 弹出独立窗口 | |
 | 聊天 | 房间文字聊天，与 Meet 网页聊天互通 | 用 Meet 当前版本的话题 |
 | 外壳 | 设置持久化（`%APPDATA%\loopcast\config.toml`） | |
-| 外壳 | 托盘图标（静音/闭麦/离开/退出），单实例，日志文件 | |
+| 外壳 | 托盘图标（麦克风静音/耳机静音/离开/退出），单实例，日志文件 | |
 | 发布 | GitHub Actions 构建 Windows 发布包（zip） | |
 
 不做（暂定）：摄像头、录制、端到端加密、macOS/Linux。
@@ -36,7 +38,7 @@
 
 与 Discord 一致：**一个用户 = 一个 LiveKit 参与者**。麦克风（`Microphone`）、直播画面（`Screenshare`）、直播声音（`ScreenshareAudio`）都是同一参与者的轨道。Meet 给的身份是 `<昵称>__<随机>`，显示用 `participant.name()`。
 
-本地状态（闭麦等浏览器没有的概念）通过参与者 attributes 广播，键名前缀 `loopcast.`，例如 `loopcast.deafened = "1"`。
+本地状态（耳机静音等浏览器没有的概念）通过参与者 attributes 广播，键名前缀 `loopcast.`，例如 `loopcast.deafened = "1"`。
 
 ## 3. 架构
 
@@ -45,7 +47,7 @@ crates/
   core/            loopcast-core（与 UI 无关，可被 CLI 复用）
     room.rs        RoomClient：连接/重连、状态快照、命令处理、聊天          [WP-room]
     settings.rs    配置结构（契约）与读写                                  [WP-shell]
-    voice/         VoiceEngine：麦克风 + APM + 门限/PTT + 混音播放 + 提示音 [WP-voice]
+    voice/         VoiceEngine：麦克风 + APM + 门限 + 混音播放 + 提示音 [WP-voice]
     share.rs       ScreenShare：在已加入的房间里发布直播；缩略图            [WP-share]
     video.rs capture.rs convert.rs encoder.rs h264.rs sources.rs gpu.rs    [WP-share]
     audio.rs       进程环回采集                                            [WP-share]（WP-voice 可只读复用）
@@ -73,7 +75,7 @@ crates/
 - `view.rs` 中 `VideoFrame` / `FrameMailbox` 已实现，视为定稿。
 - 所有 `todo!()` 都要被替换掉；不得留下会在正常路径 panic 的代码。
 
-`RoomClient`（WP-room 设计）至少要覆盖：加入/离开、静音/闭麦/PTT、开始/停止直播（`ShareOptions`）、观看/取消观看某人的直播（返回 `RemoteVideo`）、设置某人音量、发聊天、更新语音配置；事件含连接状态变化、参与者快照、聊天消息、直播开始/结束、错误。
+`RoomClient`（WP-room 设计）至少要覆盖：加入/离开、麦克风静音/耳机静音、开始/停止直播（`ShareOptions`）、观看/取消观看某人的直播（返回 `RemoteVideo`）、设置某人音量、发聊天、更新语音配置；事件含连接状态变化、参与者快照、聊天消息、直播开始/结束、错误。
 
 ## 5. 已核实的 SDK 事实（顾问审阅，2026-12-11）
 
@@ -82,7 +84,7 @@ crates/
 - **远端音频不会自动播放**：Windows 上 `AdmProxy` 默认是 `SyntheticAudioDevice`（空泵）。必须自己用 WASAPI 渲染 `NativeAudioStream`；**不要**调用 `PlatformAudio::new()`，否则会双重播放/抢设备。
 - **APM**：`livekit::webrtc::native::apm::AudioProcessingModule`（AEC3/AGC2/HPF/NS），方法都是 `&mut self`，只接受 10 ms 块。渲染线程把混音后的 10 ms 块经无锁环形缓冲交给采集线程，采集线程先 `process_reverse_stream` 再 `process_stream`，并 `set_stream_delay_ms(采集缓冲+渲染缓冲)`。`NativeAudioSource` 的 `AudioSourceOptions` 全部置 false（APM 在外部做）。
 - **`NativeAudioSource::capture_frame`** 在 `queue_size_ms == 0` 时同步完成，可以在 WASAPI 线程里直接 `block_on`/poll。
-- **静音**：门限/PTT 只送静音帧；用户显式静音/闭麦时 `RoomClient` 还要 `LocalTrackPublication::mute()`，浏览器端才会显示静音图标。
+- **静音**：门限 只送静音帧；用户显式麦克风静音/耳机静音时 `RoomClient` 还要 `LocalTrackPublication::mute()`，浏览器端才会显示静音图标。
 - **只在观看时订阅 `ScreenshareAudio`**；`Microphone` 自动订阅。
 - **重连**：完全重连后 SDK 会重新发布本地轨道，SID 改变；持有 `LocalTrack` 而不是 SID。Meet 令牌 TTL 5 分钟，SDK 重连失败后要重新取令牌再进房。
 - **画面渲染**：gpui 在 Windows 上没有 `surface()`；按 Zed 的做法每帧一个 `Arc<RenderImage>`，保留当前+上一帧，`window.drop_image` 释放更早的帧。>512 px 的图像走独立纹理，每帧上传一次。Windows 版 webrtc 只有软件解码；网格里多路时用 `set_video_quality`/`update_video_dimensions` 降低订阅分辨率。

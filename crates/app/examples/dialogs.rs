@@ -35,27 +35,27 @@ use std::time::Duration;
 mod settings_view {
     include!("../src/settings_view.rs");
 
-    pub(super) fn show(scene: &str, client: RoomClient, window: &mut Window, cx: &mut App) {
-        let mut settings = Settings {
+    pub(super) fn show(scene: &str, client: RoomClient, window: &mut Window, cx: &mut App) -> Entity<SettingsView> {
+        let settings = Settings {
             meet_url: "https://meet.example.com".into(),
             display_name: "小林".into(),
             ..Settings::default()
         };
-        if matches!(scene, "ptt" | "capture") {
-            settings.voice.mode = VoiceMode::PushToTalk;
-            settings.hotkeys.push_to_talk = None;
-        }
         let view = cx.new(|cx| SettingsView::new(settings, client, window, cx));
         view.update(cx, |v, cx| {
             let tab = match scene {
                 "share" | "bitrate" => SettingsTab::Share,
                 "general" | "invalid" => SettingsTab::General,
                 "hotkeys" | "capture" => SettingsTab::Hotkeys,
-                "voice" | "ptt" => SettingsTab::Voice,
+                "voice" => SettingsTab::Voice,
                 _ => panic!("unknown settings scene: {scene}"),
             };
             v.select_tab(tab, cx);
+            if scene == "capture" {
+                v.begin_capture(HotkeyField::Mute, window, cx);
+            }
             if scene == "bitrate" {
+                v.advanced_video = true;
                 v.bitrate.update(cx, |i, cx| i.replace_all("75", window, cx));
             }
             if scene == "invalid" {
@@ -80,7 +80,17 @@ mod settings_view {
             });
         }
         use gpui_kit::component::WindowExt;
-        window.open_dialog(cx, move |d, _, _| d.title("设置").w(px(640.)).child(view.clone()));
+        let dialog = view.clone();
+        window.open_dialog(cx, move |d, _, _| d.title("设置").w(px(640.)).child(dialog.clone()));
+        view
+    }
+
+    pub(super) fn check_enter_and_rearm(view: &Entity<SettingsView>, window: &mut Window, cx: &mut App) {
+        view.update(cx, |v, cx| {
+            assert_eq!(v.settings.hotkeys.toggle_mute.as_deref(), Some("Enter"));
+            assert!(v.capturing.is_none());
+            v.begin_capture(HotkeyField::Deafen, window, cx);
+        });
     }
 }
 
@@ -222,17 +232,16 @@ fn main() {
             } else {
                 None
             };
-            let starts = handle
+            let (starts, settings) = handle
                 .update(cx, |_, window, cx| {
                     gallery.update(cx, |v, cx| {
                         v.slide = false;
                         cx.notify();
                     });
                     if picker {
-                        Some(share_picker::show(&scene, frame, window, cx))
+                        (Some(share_picker::show(&scene, frame, window, cx)), None)
                     } else {
-                        settings_view::show(&scene, client, window, cx);
-                        None
+                        (None, Some(settings_view::show(&scene, client, window, cx)))
                     }
                 })
                 .unwrap();
@@ -254,6 +263,16 @@ fn main() {
                     .unwrap();
                 if let Some(starts) = starts {
                     assert_eq!(starts.get(), u8::from(matches!(scene.as_str(), "screens" | "selected")));
+                }
+                if scene == "capture" {
+                    // Enter commits the first binding. Esc must cancel a fresh
+                    // capture without closing the entire settings dialog.
+                    handle
+                        .update(cx, |_, w, cx| {
+                            settings_view::check_enter_and_rearm(settings.as_ref().unwrap(), w, cx)
+                        })
+                        .unwrap();
+                    cx.background_executor().timer(Duration::from_millis(120)).await;
                 }
                 let advance_focus = std::env::args().any(|arg| arg == "tab");
                 if advance_focus {

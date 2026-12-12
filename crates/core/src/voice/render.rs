@@ -193,6 +193,43 @@ mod tests {
     }
 
     #[test]
+    fn voice_and_stream_gains_are_independent_during_simultaneous_playback() {
+        use super::super::StreamKind;
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut mixer = Mixer::default();
+        let voice = PlaybackKey {
+            identity: "friend".into(),
+            kind: StreamKind::Voice,
+        };
+        let stream = PlaybackKey {
+            kind: StreamKind::ScreenAudio,
+            ..voice.clone()
+        };
+        for (key, value) in [(voice.clone(), 1200), (stream.clone(), 3000)] {
+            let mut buffer = JitterBuffer::default();
+            for _ in 0..6 {
+                buffer.push(&[value; FRAMES * 2]);
+            }
+            mixer.remotes.insert(
+                key,
+                Remote {
+                    buffer: Arc::new(Mutex::new(buffer)),
+                    task: rt.spawn(std::future::pending()),
+                    level: 0.,
+                },
+            );
+        }
+        assert_eq!(mixer.block(false, false), [4200; FRAMES * 2]);
+        mixer.gains.insert(stream.clone(), 0.);
+        assert_eq!(mixer.block(false, false), [1200; FRAMES * 2]);
+        mixer.gains.insert(voice, 0.);
+        mixer.gains.insert(stream, 0.5);
+        assert_eq!(mixer.block(false, false), [1500; FRAMES * 2]);
+        assert_eq!(mixer.block(true, false), [0; FRAMES * 2]);
+        assert_eq!(mixer.block(false, false), [1500; FRAMES * 2]);
+    }
+
+    #[test]
     fn deafen_drains_the_monitor_and_preserves_cues() {
         let mut mixer = Mixer::default();
         mixer.monitor.push_back([1000; FRAMES]);

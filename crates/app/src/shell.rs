@@ -62,7 +62,4 @@ pub struct TrayState {
 pub enum HotkeyEvent {
     ToggleMute,
     ToggleDeafen,
-    /// Push-to-talk key went down (`true`) or up (`false`); works while
-    /// another app (e.g. a fullscreen game) has focus.
-    PushToTalk(bool),
 }

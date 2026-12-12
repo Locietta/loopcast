@@ -53,7 +53,6 @@ impl Default for Settings {
 #[serde(rename_all = "kebab-case")]
 pub enum VoiceMode {
     VoiceActivity,
-    PushToTalk,
     AlwaysOn,
 }
 
@@ -98,7 +97,6 @@ impl VoiceSettings {
                 VoiceMode::VoiceActivity => InputMode::VoiceActivity {
                     threshold_db: self.vad_threshold_db,
                 },
-                VoiceMode::PushToTalk => InputMode::PushToTalk,
                 VoiceMode::AlwaysOn => InputMode::AlwaysOn,
             },
         }
@@ -146,7 +144,6 @@ impl Default for ShareSettings {
 pub struct HotkeySettings {
     pub toggle_mute: Option<String>,
     pub toggle_deafen: Option<String>,
-    pub push_to_talk: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -169,6 +166,7 @@ impl Default for VolumeSettings {
 #[serde(default)]
 pub struct UiSettings {
     pub chat_open: bool,
+    pub join_muted: bool,
     /// Closing the main window hides it to the tray while in a room.
     pub close_to_tray: bool,
     pub notification_sounds: bool,
@@ -179,7 +177,8 @@ pub struct UiSettings {
 impl Default for UiSettings {
     fn default() -> Self {
         Self {
-            chat_open: true,
+            chat_open: false,
+            join_muted: false,
             close_to_tray: true,
             notification_sounds: true,
             tray_notice_shown: false,
@@ -218,6 +217,25 @@ impl Settings {
         Self::load_from(&Self::path())
     }
 
+    fn parse(text: &str) -> Result<Self> {
+        let mut table = toml::from_str::<toml::Table>(text)?;
+        // A former hold-to-talk user must never start broadcasting on upgrade.
+        let legacy = table
+            .get_mut("voice")
+            .and_then(|v| v.as_table_mut())
+            .is_some_and(|voice| {
+                if voice.get("mode").and_then(|v| v.as_str()) == Some("push-to-talk") {
+                    voice.remove("mode");
+                    true
+                } else {
+                    false
+                }
+            });
+        let mut settings: Self = table.try_into()?;
+        settings.ui.join_muted |= legacy;
+        Ok(settings)
+    }
+
     fn load_from(path: &Path) -> Self {
         let bytes = match fs::read(path) {
             Ok(bytes) => bytes,
@@ -229,7 +247,7 @@ impl Settings {
             }
         };
         if let Ok(text) = std::str::from_utf8(&bytes)
-            && let Ok(config) = toml::from_str(text)
+            && let Ok(config) = Self::parse(text)
         {
             return config;
         }
@@ -377,6 +395,36 @@ impl WriterInner {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn legacy_hold_key_migrates_to_muted_voice_activity() {
+        let old = r#"
+            display_name = "小林"
+            [voice]
+            mode = "push-to-talk"
+            echo_cancellation = false
+            [hotkeys]
+            push_to_talk = "Mouse4"
+            toggle_mute = "Ctrl+M"
+            [ui]
+            chat_open = true
+        "#;
+        let migrated = Settings::parse(old).unwrap();
+        assert_eq!(migrated.voice.mode, VoiceMode::VoiceActivity);
+        assert!(migrated.ui.join_muted && migrated.ui.chat_open);
+        assert!(!migrated.voice.echo_cancellation);
+        assert_eq!(migrated.hotkeys.toggle_mute.as_deref(), Some("Ctrl+M"));
+        assert_eq!(migrated.display_name, "小林");
+        let saved = toml::to_string(&migrated).unwrap();
+        assert!(!saved.contains("push_to_talk"));
+        assert_eq!(Settings::parse(&saved).unwrap(), migrated);
+        assert!(
+            !Settings::parse(&old.replace("push-to-talk", "always-on"))
+                .unwrap()
+                .ui
+                .join_muted
+        );
+    }
+
     use super::*;
 
     #[test]

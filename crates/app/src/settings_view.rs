@@ -32,10 +32,9 @@ impl EventEmitter<SettingsEvent> for SettingsView {}
 /// Typing pause after which a text field edit is saved.
 const TEXT_SAVE_DELAY: Duration = Duration::from_millis(400);
 
-const MODES: [(VoiceMode, &str); 3] = [
-    (VoiceMode::VoiceActivity, "自由麦（按音量自动开麦）"),
-    (VoiceMode::PushToTalk, "按键说话"),
-    (VoiceMode::AlwaysOn, "常开"),
+const MODES: [(VoiceMode, &str); 2] = [
+    (VoiceMode::VoiceActivity, "语音激活"),
+    (VoiceMode::AlwaysOn, "始终开启"),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,7 +72,6 @@ fn meet_url(text: &str) -> Result<String, &'static str> {
 enum HotkeyField {
     Mute,
     Deafen,
-    Ptt,
 }
 
 impl HotkeyField {
@@ -81,7 +79,6 @@ impl HotkeyField {
         match self {
             HotkeyField::Mute => h.toggle_mute.clone(),
             HotkeyField::Deafen => h.toggle_deafen.clone(),
-            HotkeyField::Ptt => h.push_to_talk.clone(),
         }
     }
 
@@ -89,7 +86,6 @@ impl HotkeyField {
         match self {
             HotkeyField::Mute => h.toggle_mute = v,
             HotkeyField::Deafen => h.toggle_deafen = v,
-            HotkeyField::Ptt => h.push_to_talk = v,
         }
     }
 }
@@ -219,6 +215,7 @@ pub struct SettingsView {
     /// Last seen mic-test state, so the button follows the client.
     mic_test: bool,
 
+    advanced_video: bool,
     preset_select: Choice,
     encoder_select: Choice,
     encoders: Vec<String>,
@@ -419,6 +416,7 @@ impl SettingsView {
             threshold,
             level: 0.0,
             mic_test: false,
+            advanced_video: false,
             preset_select,
             encoder_select,
             encoders: Vec::new(),
@@ -541,15 +539,8 @@ impl SettingsView {
     }
 
     pub fn select_tab(&mut self, tab: SettingsTab, cx: &mut Context<Self>) {
-        let needs_key = tab == SettingsTab::Hotkeys
-            && self.settings.voice.mode == VoiceMode::PushToTalk
-            && self.settings.hotkeys.push_to_talk.is_none();
-        self.activate_tab(tab, needs_key.then_some(HotkeyField::Ptt), cx);
-    }
-
-    fn activate_tab(&mut self, tab: SettingsTab, capture: Option<HotkeyField>, cx: &mut Context<Self>) {
         self.tab = tab;
-        self.capturing = capture;
+        self.capturing = None;
         self.focus_tab = true;
         cx.notify();
     }
@@ -630,18 +621,6 @@ impl SettingsView {
                 cx.notify();
             }
         }
-    }
-
-    /// Mouse side buttons (push-to-talk only; the shell rejects them for toggles).
-    fn on_capture_mouse(&mut self, ev: &MouseDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
-        let Some(field) = self.capturing else { return };
-        let key = match ev.button {
-            MouseButton::Navigate(NavigationDirection::Back) => "Mouse4",
-            MouseButton::Navigate(NavigationDirection::Forward) => "Mouse5",
-            _ => return,
-        };
-        cx.stop_propagation();
-        self.capture(field, with_modifiers(&ev.modifiers, false, key), cx);
     }
 
     /// CapsLock produces no key event in gpui, only a capslock state change.
@@ -753,8 +732,8 @@ impl SettingsView {
         let mic_test = self.client.state().mic_test;
         v_flex()
             .gap_2()
-            .child(Self::section("发言方式", "选择其他人何时能听到你。", cx))
-            .child(Self::row("发言模式", Select::new(&self.mode_select), cx))
+            .child(Self::section("麦克风", "语音激活会在音量超过阈值时自动发言。", cx))
+            .child(Self::row("发言方式", Select::new(&self.mode_select), cx))
             .when(v.mode == VoiceMode::VoiceActivity, |d| {
                 d.child(Self::row(
                     "开麦阈值",
@@ -767,31 +746,6 @@ impl SettingsView {
                                 .text_sm()
                                 .child(format!("{:.0} dB", v.vad_threshold_db)),
                         ),
-                    cx,
-                ))
-            })
-            .when(v.mode == VoiceMode::PushToTalk, |d| {
-                let key = self.settings.hotkeys.push_to_talk.as_deref();
-                d.child(Self::row(
-                    "按键说话",
-                    h_flex()
-                        .gap_2()
-                        .child(
-                            div()
-                                .flex_1()
-                                .text_sm()
-                                .text_color(if key.is_some() { t.foreground } else { t.warning })
-                                .child(
-                                    key.map(|k| format!("按住 {k} 发言"))
-                                        .unwrap_or_else(|| "尚未设置按键，其他人听不到你。".into()),
-                                ),
-                        )
-                        .child(Button::new("set-ptt").small().label("设置按键").on_click(cx.listener(
-                            |this, _, _, cx| {
-                                this.select_tab(SettingsTab::Hotkeys, cx);
-                                this.capturing = Some(HotkeyField::Ptt);
-                            },
-                        ))),
                     cx,
                 ))
             })
@@ -860,9 +814,13 @@ impl SettingsView {
                 h_flex()
                     .flex_wrap()
                     .gap_4()
-                    .child(Self::switch("aec", "回声消除", v.echo_cancellation, cx, |s, v| {
-                        s.voice.echo_cancellation = v
-                    }))
+                    .child(Self::switch(
+                        "aec",
+                        "消除扬声器回声",
+                        v.echo_cancellation,
+                        cx,
+                        |s, v| s.voice.echo_cancellation = v,
+                    ))
                     .child(Self::switch("ns", "降噪", v.noise_suppression, cx, |s, v| {
                         s.voice.noise_suppression = v
                     }))
@@ -880,31 +838,48 @@ impl SettingsView {
             .child(Self::section("直播画面", "下次开始直播时使用这些设置。", cx))
             .child(Self::row("默认画质", Select::new(&self.preset_select), cx))
             .child(Self::row(
-                "码率上限 Mbps",
-                h_flex()
-                    .gap_2()
-                    .child(div().w(px(160.)).child(Input::new(&self.bitrate)))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child("留空按画质自动；0.5–50"),
-                    ),
-                cx,
-            ))
-            .children(
-                bitrate_value(&self.bitrate.read(cx).value())
-                    .err()
-                    .map(|msg| Self::row("", Self::error(msg, cx), cx)),
-            )
-            .child(Self::row("编码器", Select::new(&self.encoder_select), cx))
-            .child(Self::row(
                 "鼠标指针",
                 Self::switch("cursor", "直播画面中显示鼠标", cursor, cx, |s, v| {
                     s.share.cursor = v
                 }),
                 cx,
             ))
+            .child(
+                Button::new("advanced-video")
+                    .small()
+                    .ghost()
+                    .icon(if self.advanced_video {
+                        gpui_kit::assets::IconName::ChevronDown
+                    } else {
+                        gpui_kit::assets::IconName::ChevronRight
+                    })
+                    .label("高级编码设置")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.advanced_video = !this.advanced_video;
+                        cx.notify();
+                    })),
+            )
+            .when(self.advanced_video, |d| {
+                d.child(Self::row(
+                    "码率上限 Mbps",
+                    h_flex()
+                        .gap_2()
+                        .child(div().w(px(160.)).child(Input::new(&self.bitrate)))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child("自动或 0.5–50 Mbps"),
+                        ),
+                    cx,
+                ))
+                .children(
+                    bitrate_value(&self.bitrate.read(cx).value())
+                        .err()
+                        .map(|msg| Self::row("", Self::error(msg, cx), cx)),
+                )
+                .child(Self::row("编码器", Select::new(&self.encoder_select), cx))
+            })
     }
 
     fn render_hotkeys(&mut self, cx: &mut Context<Self>) -> Div {
@@ -942,7 +917,6 @@ impl SettingsView {
         };
         let mute = field(self, HotkeyField::Mute, "hk-mute", cx);
         let deafen = field(self, HotkeyField::Deafen, "hk-deafen", cx);
-        let ptt = field(self, HotkeyField::Ptt, "hk-ptt", cx);
         v_flex()
             .gap_3()
             .child(Self::section(
@@ -966,17 +940,8 @@ impl SettingsView {
             }))
             .on_key_down(cx.listener(Self::on_capture_key))
             .on_modifiers_changed(cx.listener(Self::on_capture_modifiers))
-            .on_mouse_down(
-                MouseButton::Navigate(NavigationDirection::Back),
-                cx.listener(Self::on_capture_mouse),
-            )
-            .on_mouse_down(
-                MouseButton::Navigate(NavigationDirection::Forward),
-                cx.listener(Self::on_capture_mouse),
-            )
-            .child(Self::row("静音 / 取消静音", mute, cx))
-            .child(Self::row("闭麦 / 取消闭麦", deafen, cx))
-            .child(Self::row("按键说话", ptt, cx))
+            .child(Self::row("麦克风静音", mute, cx))
+            .child(Self::row("耳机静音（同时关闭麦克风）", deafen, cx))
             .children(
                 self.hotkey_error
                     .clone()
@@ -986,7 +951,7 @@ impl SettingsView {
                 div()
                     .text_xs()
                     .text_color(t.muted_foreground)
-                    .child("切换到其他程序后仍可使用。按键说话也支持鼠标侧键。"),
+                    .child("切换到其他程序后仍可使用。"),
             )
     }
 
@@ -1096,7 +1061,7 @@ impl Render for SettingsView {
                     .segmented()
                     .selected_index(self.tab as usize)
                     .children(TABS.iter().map(|(_, label)| Tab::new().label(*label)))
-                    .on_click(cx.listener(|this, ix: &usize, _, cx| this.activate_tab(TABS[*ix].0, None, cx))),
+                    .on_click(cx.listener(|this, ix: &usize, _, cx| this.select_tab(TABS[*ix].0, cx))),
             )
             .child(body.pb_1())
     }

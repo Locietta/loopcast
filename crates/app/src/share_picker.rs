@@ -1,7 +1,7 @@
 // "共享屏幕" dialog: screens / windows with thumbnails, quality preset and
 // audio choice. Enumeration and thumbnails run on a worker thread.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use futures::StreamExt;
@@ -113,7 +113,7 @@ impl SharePicker {
         let audio = cx.new(|cx| SelectState::new(audio_labels, Some(IndexPath::new(audio_ix)), window, cx));
         let screen_audio = cx.new(|cx| {
             SelectState::new(
-                vec!["系统声音（整屏共享）".into(), "无".into()],
+                vec!["系统声音".into(), "不共享声音".into()],
                 Some(IndexPath::new(usize::from(settings.audio == ShareAudio::None))),
                 window,
                 cx,
@@ -364,9 +364,12 @@ impl Render for SharePicker {
             .children(entries.iter().map(|(i, s)| self.source_card(*i, s, cx)));
         let source = self.current();
         let audio_hint = match (screens, self.audio_choice(cx)) {
-            (_, ShareAudio::None) => "仅共享画面",
-            (false, ShareAudio::App) => "仅共享此应用的声音",
-            _ => "共享系统声音，自动排除房间语音",
+            (_, ShareAudio::None) => "只分享画面，麦克风状态不变",
+            (false, ShareAudio::App) if source.is_some_and(|entry| entry.picked.pid.unwrap_or(0) == 0) => {
+                "无法单独采集此应用，将只分享画面"
+            }
+            (false, ShareAudio::App) => "仅分享所选应用的声音",
+            _ => "自动排除 loopcast 的语音和直播声音",
         };
         let preview = source.map(|s| format!("{} · {}", s.title, s.subtitle));
         v_flex()
@@ -409,11 +412,28 @@ impl Render for SharePicker {
                             .ghost()
                             .small()
                             .icon(IconName::RefreshCw)
-                            .label("刷新")
+                            .tooltip("刷新屏幕和窗口")
                             .loading(self.loading)
                             .on_click(cx.listener(|this, _, window, cx| this.refresh(window, cx))),
                     ),
             )
+            .when(!self.scanning, |d| {
+                if entries.is_empty() {
+                    d.child(div().p_4().text_sm().text_color(t.muted_foreground).child(if screens {
+                        "没有找到屏幕。连接显示器后可点击刷新。"
+                    } else {
+                        "没有可共享的窗口。打开应用后可点击刷新。"
+                    }))
+                } else {
+                    d.child(
+                        div()
+                            .id("source-grid")
+                            .max_h(px((f32::from(window.viewport_size().height) - 316.).clamp(152., 410.)))
+                            .overflow_y_scroll()
+                            .child(grid),
+                    )
+                }
+            })
             .child(
                 h_flex()
                     .items_end()
@@ -451,6 +471,9 @@ impl Render for SharePicker {
                                 div()
                                     .text_sm()
                                     .font_weight(FontWeight::SEMIBOLD)
+                                    .whitespace_nowrap()
+                                    .overflow_hidden()
+                                    .text_ellipsis()
                                     .child(preview.unwrap_or_else(|| {
                                         if self.scanning {
                                             "正在扫描屏幕与窗口…".into()
@@ -465,23 +488,23 @@ impl Render for SharePicker {
                         Button::new("go-live")
                             .primary()
                             .icon(Lucide::ScreenShare)
-                            .label("开始直播")
+                            .label("开始共享")
                             .disabled(source.is_none())
                             .on_click(cx.listener(|this, _, _, cx| this.try_start(cx))),
                     ),
             )
-            .when(!self.scanning, |d| {
-                if entries.is_empty() {
-                    d.child(div().p_4().text_sm().text_color(t.muted_foreground).child(if screens {
-                        "没有找到屏幕。连接显示器后可点击刷新。"
-                    } else {
-                        "没有可共享的窗口。打开应用后可点击刷新。"
-                    }))
-                } else {
-                    d.child(grid)
-                }
-            })
     }
+}
+
+// Including a launcher (e.g. the terminal that started loopcast) would
+// also capture its child, loopcast, and send the room audio back.
+fn playback_ancestors(mut pid: u32, parents: &HashMap<u32, u32>) -> HashSet<u32> {
+    let mut tree = HashSet::new();
+    while pid != 0 && tree.insert(pid) {
+        let Some(&parent) = parents.get(&pid) else { break };
+        pid = parent;
+    }
+    tree
 }
 
 /// Worker thread: list sources, resolve the encoder, then thumbnails.
@@ -500,6 +523,8 @@ fn enumerate(generation: u64, encoder_name: Option<String>, tx: futures::channel
             },
         });
     }
+    let parents: HashMap<_, _> = sources::processes().into_iter().map(|p| (p.pid, p.parent)).collect();
+    let ancestors = playback_ancestors(own, &parents);
     for w in sources::windows() {
         if w.pid == own {
             continue;
@@ -511,7 +536,7 @@ fn enumerate(generation: u64, encoder_name: Option<String>, tx: futures::channel
             subtitle: w.exe.clone(),
             picked: PickedSource {
                 target: CaptureTarget::Window(w.handle),
-                pid: Some(w.pid),
+                pid: (parents.contains_key(&own) && !ancestors.contains(&w.pid)).then_some(w.pid),
             },
         });
     }
@@ -555,4 +580,14 @@ fn enumerate(generation: u64, encoder_name: Option<String>, tx: futures::channel
         Err(e) => warn!("thumbnailer unavailable: {e:#}"),
     }
     let _ = tx.unbounded_send(Msg::Done { generation });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{HashMap, HashSet, playback_ancestors};
+    #[test]
+    fn launcher_can_contain_playback() {
+        let parents = HashMap::from([(40, 31), (31, 22), (22, 31), (90, 22)]);
+        assert_eq!(playback_ancestors(40, &parents), HashSet::from([40, 31, 22]));
+    }
 }

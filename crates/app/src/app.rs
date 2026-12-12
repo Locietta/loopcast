@@ -7,6 +7,8 @@
 mod controls;
 mod join;
 mod sidebar;
+#[cfg(test)]
+mod smoke;
 mod stage;
 mod title_bar;
 mod widgets;
@@ -15,7 +17,7 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// How long a pop-out keeps showing "直播已结束" before it closes.
 const POPOUT_ENDED_LINGER: Duration = Duration::from_secs(4);
@@ -39,7 +41,7 @@ use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::chat::{ChatEvent, ChatPanel};
 use crate::popout::PopoutWindow;
-use crate::settings_view::{SettingsEvent, SettingsTab, SettingsView};
+use crate::settings_view::{SettingsEvent, SettingsView};
 use crate::share_picker::{PickerEvent, SharePicker};
 use crate::shell::{HotkeyEvent, Hotkeys, Tray, TrayEvent, TrayState};
 use crate::video_adapter::{open_popout, video_view};
@@ -88,6 +90,9 @@ pub struct LoopcastApp {
     preview: Option<Preview>,
     /// Identity whose stream fills the stage.
     focus: Option<String>,
+    sidebar_collapsed: Option<bool>,
+    video_controls_until: Option<Instant>,
+    volume_open: Option<String>,
     sliders: HashMap<String, VolumeSliders>,
     input_level: f32,
     /// The microphone gate is open: other people hear us right now.
@@ -275,6 +280,9 @@ impl LoopcastApp {
             watched: HashMap::new(),
             preview: None,
             focus: None,
+            sidebar_collapsed: None,
+            video_controls_until: None,
+            volume_open: None,
             sliders: HashMap::new(),
             input_level: 0.0,
             transmitting: false,
@@ -350,6 +358,10 @@ impl LoopcastApp {
                 cx.background_executor().timer(Duration::from_millis(80)).await;
                 let alive = this.update(cx, |this, cx| {
                     this.update_video_sizes(cx);
+                    if this.video_controls_until.is_some_and(|t| t <= Instant::now()) {
+                        this.video_controls_until = None;
+                        cx.notify();
+                    }
                     let level = this.client.input_level();
                     let transmitting = this.client.is_transmitting();
                     let moved = (level - this.input_level).abs() > 0.02 || (level == 0.0) != (this.input_level == 0.0);
@@ -520,6 +532,7 @@ impl LoopcastApp {
                 self.watched.clear();
                 self.preview = None;
                 self.focus = None;
+                self.sidebar_collapsed = None;
                 self.sliders.clear();
                 self.chat.update(cx, |c, cx| c.clear(cx));
                 self.focus_join_field(window, cx);
@@ -609,6 +622,12 @@ impl LoopcastApp {
             Event::Error(e) => window.push_notification(Notification::error(e), cx),
             Event::Notice(e) => window.push_notification(Notification::warning(e), cx),
         }
+        if self.volume_open != self.focus {
+            self.volume_open = None;
+        }
+        if self.focus.is_none() && window.is_fullscreen() {
+            window.toggle_fullscreen();
+        }
         cx.notify();
     }
 
@@ -650,7 +669,6 @@ impl LoopcastApp {
     /// Debug builds, after joining (UI testing without clicking):
     /// - `LOOPCAST_DEV_CHAT=fake` fills the chat with sample history;
     ///   any other value is sent as real messages, separated by `|`.
-    /// - `LOOPCAST_DEV_PTT=<seconds>` holds push-to-talk for that long.
     /// - `LOOPCAST_DEV_DIALOG=tray|leave` opens the close-to-tray notice or
     ///   the leave confirmation.
     /// - `LOOPCAST_DEV_SHARE=<title>` shares the first window whose title
@@ -668,15 +686,6 @@ impl LoopcastApp {
                     self.chat.update(cx, |c, cx| c.send_text(m.to_string(), cx));
                 }
             }
-        }
-        if let Some(secs) = dev_env("LOOPCAST_DEV_PTT").and_then(|s| s.parse::<u64>().ok()) {
-            self.client.send(Command::PushToTalk(true));
-            let client = self.client.clone();
-            cx.spawn(async move |_, cx| {
-                cx.background_executor().timer(Duration::from_secs(secs)).await;
-                client.send(Command::PushToTalk(false));
-            })
-            .detach();
         }
         // Windows only, never a monitor (the screen is private).
         if let Some(title) = dev_env("LOOPCAST_DEV_SHARE")
@@ -745,7 +754,6 @@ impl LoopcastApp {
         match ev {
             HotkeyEvent::ToggleMute => self.client.send(Command::ToggleMute),
             HotkeyEvent::ToggleDeafen => self.client.send(Command::ToggleDeafen),
-            HotkeyEvent::PushToTalk(down) => self.client.send(Command::PushToTalk(down)),
         }
     }
 
@@ -944,6 +952,9 @@ impl LoopcastApp {
         self.settings.meet_url = meet.clone();
         self.settings.display_name = name.clone();
         self.save_settings(cx);
+        // Queue mute before Join so the publication starts in the selected state.
+        self.client.send(Command::SetDeafened(false));
+        self.client.send(Command::SetMuted(self.settings.ui.join_muted));
         self.client.send(Command::Join(loopcast_core::room::JoinRequest {
             meet_url: meet,
             room,
@@ -1004,6 +1015,7 @@ impl LoopcastApp {
     fn watch(&mut self, identity: &str, cx: &mut Context<Self>) {
         self.client.send(Command::Watch(identity.to_string()));
         self.focus = Some(identity.to_string());
+        self.reveal_video_controls(cx);
         cx.notify();
     }
 
@@ -1015,6 +1027,8 @@ impl LoopcastApp {
     fn set_focus(&mut self, focus: Option<String>, cx: &mut Context<Self>) {
         if self.focus != focus {
             self.focus = focus;
+            self.volume_open = None;
+            self.reveal_video_controls(cx);
             cx.notify();
         }
     }
@@ -1083,10 +1097,6 @@ impl LoopcastApp {
     }
 
     fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_settings_at(None, window, cx);
-    }
-
-    fn open_settings_at(&mut self, tab: Option<SettingsTab>, window: &mut Window, cx: &mut Context<Self>) {
         let view = cx.new(|cx| SettingsView::new(self.settings.clone(), self.client.clone(), window, cx));
         cx.subscribe_in(&view, window, |this, view, ev: &SettingsEvent, window, cx| {
             if let Some((kept, error)) = this.apply_settings(ev, window, cx) {
@@ -1094,9 +1104,6 @@ impl LoopcastApp {
             }
         })
         .detach();
-        if let Some(tab) = tab {
-            view.update(cx, |v, cx| v.select_tab(tab, cx));
-        }
         let client = self.client.clone();
         window.open_dialog(cx, move |dialog, _, _| {
             let client = client.clone();
@@ -1113,11 +1120,6 @@ impl LoopcastApp {
                     closing.update(cx, |v, cx| v.flush(cx));
                 })
         });
-    }
-
-    /// Settings opened where the push-to-talk key is bound.
-    fn open_hotkey_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_settings_at(Some(SettingsTab::Hotkeys), window, cx);
     }
 
     /// Applies settings from the dialog. Hotkeys are registered before they
@@ -1255,7 +1257,31 @@ impl LoopcastApp {
         );
     }
 
-    fn on_key_down(&mut self, ev: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+    fn reveal_video_controls(&mut self, cx: &mut Context<Self>) {
+        if self.video_controls_until.is_none() {
+            cx.notify();
+        }
+        self.video_controls_until = Some(Instant::now() + Duration::from_millis(2300));
+    }
+
+    fn toggle_video_fullscreen(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_focus(Some(id.to_owned()), cx);
+        self.reveal_video_controls(cx);
+        window.focus(&self.focus_handle, cx);
+        window.toggle_fullscreen();
+    }
+
+    fn on_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(id) = self.focus.clone()
+            && (ev.keystroke.key == "f11" || (ev.keystroke.key == "escape" && window.is_fullscreen()))
+            && !self.popouts.contains_key(&id)
+        {
+            if !ev.is_held {
+                self.toggle_video_fullscreen(&id, window, cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
         if ev.keystroke.key != "escape" {
             return;
         }
@@ -1275,7 +1301,10 @@ impl Render for LoopcastApp {
             self.state.connection,
             Connection::Connected | Connection::Reconnecting { .. }
         );
-        let body = if in_room {
+        let full = in_room && window.is_fullscreen() && self.focus.is_some();
+        let body = if full {
+            self.render_stage(window, cx).into_any_element()
+        } else if in_room {
             self.render_room(window, cx).into_any_element()
         } else {
             self.render_join(window, cx).into_any_element()
@@ -1285,7 +1314,7 @@ impl Render for LoopcastApp {
             .bg(cx.theme().background)
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_key_down))
-            .child(self.render_title_bar(window, cx))
+            .children((!full).then(|| self.render_title_bar(window, cx)))
             .child(div().flex_1().min_h_0().child(body))
     }
 }
@@ -1319,9 +1348,10 @@ mod tests {
         let mut app = Settings::default();
         // The dialog opened with this snapshot…
         let mut dialog = app.clone();
-        // …then the app joined a room and the user hid the chat.
+        // …then the app joined a room and the user opened the chat.
         app.remember_room("周末");
-        app.ui.chat_open = false;
+        app.ui.chat_open = true;
+        app.ui.join_muted = true;
         app.ui.tray_notice_shown = true;
         app.volumes.insert("小明".into(), Default::default());
         app.share.audio = loopcast_core::settings::ShareAudio::None;
@@ -1337,7 +1367,7 @@ mod tests {
         assert!(!app.ui.close_to_tray);
         assert_eq!(app.recent_rooms, ["周末"]);
         assert_eq!(app.last_room, "周末");
-        assert!(!app.ui.chat_open);
+        assert!(app.ui.chat_open && app.ui.join_muted);
         assert!(app.ui.tray_notice_shown);
         assert!(app.volumes.contains_key("小明"));
         assert_eq!(app.share.audio, loopcast_core::settings::ShareAudio::None);

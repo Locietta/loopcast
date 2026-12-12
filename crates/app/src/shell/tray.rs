@@ -64,8 +64,8 @@ impl Tray {
         ensure!(EVENTS.with_borrow(Option::is_none), "托盘图标已创建");
         let menu = Menu::new();
         let show = MenuItem::with_id("loopcast.show", "显示主窗口", true, None);
-        let mute = CheckMenuItem::with_id("loopcast.mute", "静音", false, false, None);
-        let deafen = CheckMenuItem::with_id("loopcast.deafen", "闭麦", false, false, None);
+        let mute = CheckMenuItem::with_id("loopcast.mute", "麦克风静音", false, false, None);
+        let deafen = CheckMenuItem::with_id("loopcast.deafen", "耳机静音（同时关闭麦克风）", false, false, None);
         let leave = MenuItem::with_id("loopcast.leave", "离开房间", false, None);
         let quit = MenuItem::with_id("loopcast.quit", "退出", true, None);
         menu.append_items(&[&show, &mute, &deafen, &leave, &quit])?;
@@ -125,9 +125,9 @@ impl Tray {
         self.deafen.set_enabled(state.in_room);
         self.leave.set_enabled(state.in_room);
         let status = if state.deafened {
-            "已闭麦"
+            "耳机已静音"
         } else if state.muted {
-            "已静音"
+            "麦克风已静音"
         } else {
             "已连接"
         };

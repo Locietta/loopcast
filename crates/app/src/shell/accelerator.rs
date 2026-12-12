@@ -41,8 +41,6 @@ const NAMED: &[(u16, &str)] = &[
     (VK_UP, "Up"),
     (VK_DOWN, "Down"),
     (VK_CAPITAL, "CapsLock"),
-    (VK_XBUTTON1, "Mouse4"),
-    (VK_XBUTTON2, "Mouse5"),
 ];
 
 impl Accelerator {
@@ -84,10 +82,6 @@ impl Accelerator {
         Ok(Self { modifiers, key })
     }
 
-    pub fn mouse(self) -> bool {
-        matches!(self.key, VK_XBUTTON1 | VK_XBUTTON2)
-    }
-
     fn normalized(self) -> String {
         let mut names: Vec<String> = MODIFIERS
             .iter()
@@ -120,7 +114,6 @@ mod tests {
             (" shift + control + m ", "Ctrl+Shift+M"),
             ("F13", "F13"),
             ("win+alt+1", "Alt+Win+1"),
-            ("Mouse4", "Mouse4"),
             ("pAgeUp", "PageUp"),
         ] {
             assert_eq!(normalize_accelerator(input).unwrap(), canonical);
@@ -153,7 +146,18 @@ mod tests {
 
     #[test]
     fn rejects_ambiguous_or_unknown_accelerators() {
-        for invalid in ["", "Ctrl", "Ctrl+control+m", "a+b", "F25", "Alt++M", "Mouse3", "abc"] {
+        for invalid in [
+            "",
+            "Ctrl",
+            "Ctrl+control+m",
+            "a+b",
+            "F25",
+            "Alt++M",
+            "Mouse3",
+            "Mouse4",
+            "Mouse5",
+            "abc",
+        ] {
             assert!(normalize_accelerator(invalid).is_err(), "{invalid}");
         }
     }

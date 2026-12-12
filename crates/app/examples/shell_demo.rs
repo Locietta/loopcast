@@ -77,7 +77,6 @@ fn main() -> Result<()> {
     let mut bindings = HotkeySettings {
         toggle_mute: Some("F14".into()),
         toggle_deafen: Some("F15".into()),
-        push_to_talk: Some("F13".into()),
     };
     let (mut hotkeys, mut keys) = Hotkeys::new(&bindings)?;
     if mode == "--self-test" {
@@ -86,27 +85,18 @@ fn main() -> Result<()> {
             .status()?;
         ensure!(child.success(), "子进程未识别主实例");
         receive(&mut activations)?;
-        for key in [VK_F13, VK_F16] {
-            if key == VK_F16 {
-                bindings.push_to_talk = Some("F16".into());
-                hotkeys.update(&bindings)?;
-            }
-            tap(key)?;
-            ensure!(receive(&mut keys)? == HotkeyEvent::PushToTalk(true), "缺少按键按下事件");
-            ensure!(
-                receive(&mut keys)? == HotkeyEvent::PushToTalk(false),
-                "缺少按键松开事件"
-            );
-        }
         for (key, expected) in [(VK_F14, HotkeyEvent::ToggleMute), (VK_F15, HotkeyEvent::ToggleDeafen)] {
             tap(key)?;
             ensure!(receive(&mut keys)? == expected, "切换快捷键事件错误");
         }
-        log::info!("自检通过");
-        println!("自检通过：已创建托盘，主实例收到唤醒，按键说话在重新绑定前后均收到按下和松开，静音及闭麦各触发一次");
+        bindings.toggle_mute = Some("F16".into());
+        hotkeys.update(&bindings)?;
+        tap(VK_F16)?;
+        ensure!(receive(&mut keys)? == HotkeyEvent::ToggleMute, "重新绑定失败");
+        println!("托盘、主实例唤醒、麦克风和耳机快捷键自检通过");
         return Ok(());
     }
-    println!("F13 按键说话，F14 静音，F15 闭麦。右键托盘可退出。");
+    println!("F14 麦克风静音，F15 耳机静音。右键托盘可退出。");
     while pump() {
         while let Ok(()) = activations.try_recv() {
             println!("主窗口已收到唤醒请求");
@@ -125,8 +115,6 @@ fn main() -> Result<()> {
             match event {
                 HotkeyEvent::ToggleMute => state.muted = !state.muted,
                 HotkeyEvent::ToggleDeafen => state.deafened = !state.deafened,
-                HotkeyEvent::PushToTalk(true) => println!("按下说话键"),
-                HotkeyEvent::PushToTalk(false) => println!("松开说话键"),
             }
             tray.set_state(&state);
         }

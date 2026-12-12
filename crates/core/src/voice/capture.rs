@@ -81,7 +81,6 @@ impl Processor<'_> {
         let open = self.gate.open(
             state.config.read().mode,
             level,
-            state.ptt.load(Relaxed),
             monitoring || state.muted.load(Relaxed) || state.deafened.load(Relaxed),
         );
         state.transmitting.store(open, Relaxed);
@@ -160,4 +159,68 @@ pub(super) fn capture(
     }
     device.client.stop_stream()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::VecDeque;
+
+    // Inject a delayed, attenuated copy of the reference, then mix in an
+    // independent near-end voice. Measure before the gate so mute cannot pass.
+    #[test]
+    fn echo_suppression_preserves_double_talk() -> Result<()> {
+        for delay in [4, 11] {
+            let mut apm = Filters {
+                echo: true,
+                gain: false,
+                high_pass: false,
+                noise: false,
+            }
+            .create();
+            let mut history = VecDeque::from(vec![[0i16; FRAMES]; delay]);
+            let mut seed = 17u32;
+            let mut smooth = 0.;
+            let (mut echo, mut residual, mut near, mut output) = (0., 0., 0., 0.);
+            for n in 0..900 {
+                let far: Mono = std::array::from_fn(|_| {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    smooth = 0.85 * smooth + 0.15 * (seed as i32 as f32 / 2147483648.);
+                    dsp::pcm(smooth * 0.55)
+                });
+                let mut reference: dsp::Stereo = std::array::from_fn(|i| far[i / 2]);
+                history.push_back(far);
+                let delayed = history.pop_front().unwrap();
+                let local: Mono = std::array::from_fn(|i| {
+                    if n < 600 {
+                        return 0;
+                    }
+                    let t = (n * FRAMES + i) as f32 / RATE as f32;
+                    dsp::pcm(0.13 * (std::f32::consts::TAU * 217. * t + 5. * (t * 29.).sin()).sin())
+                });
+                let mut mic: Mono = std::array::from_fn(|i| delayed[i] / 3 + local[i]);
+                apm.process_reverse_stream(&mut reference, RATE as i32, 2)?;
+                apm.set_stream_delay_ms((delay * 10) as i32)?;
+                if (350..600).contains(&n) {
+                    echo += dsp::rms(&mic).powi(2);
+                }
+                apm.process_stream(&mut mic, RATE as i32, 1)?;
+                if (350..600).contains(&n) {
+                    residual += dsp::rms(&mic).powi(2);
+                }
+                if n >= 700 {
+                    near += dsp::rms(&local).powi(2);
+                    output += dsp::rms(&mic).powi(2);
+                }
+            }
+            let reduction = 10. * (echo / residual.max(1e-12)).log10();
+            let gain = 10. * (output / near).log10();
+            eprintln!(
+                "{} ms: echo reduction {reduction:.1} dB, double-talk output vs near end {gain:.1} dB",
+                delay * 10
+            );
+            assert!(reduction > 15. && (-6.0..3.0).contains(&gain));
+        }
+        Ok(())
+    }
 }

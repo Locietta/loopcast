@@ -1,16 +1,23 @@
 //! The stage: one tile per person (a streaming person's tile *is* their
 //! stream), laid out as large 16:9 tiles that fill the available space, or
-//! one focused stream with a strip of the others.
+//! one focused stream with the member rail for switching.
 
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::{ActiveTheme, Icon, IconName, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use loopcast_core::room::{Command, Connection, ParticipantInfo, ShareState, invite_url};
+use loopcast_core::room::{Command, Connection, ParticipantInfo, ShareState};
 
 use super::LoopcastApp;
 use super::widgets::{avatar, live_badge, small_icon, speaking_color, status_icons};
+
+#[derive(Clone, Copy, PartialEq)]
+enum TileMode {
+    Grid,
+    Focus,
+    Fullscreen,
+}
 
 const GAP: f32 = 12.;
 const PAD: f32 = 12.;
@@ -76,9 +83,15 @@ impl LoopcastApp {
             self.render_alone(cx).into_any_element()
         } else {
             let tiles = self.stage_tiles();
-            match self.focus.clone().filter(|f| tiles.iter().any(|p| &p.identity == f)) {
-                Some(focus) => self.render_focus(&tiles, &focus, cx).into_any_element(),
-                None => self.render_grid(&tiles, window, cx).into_any_element(),
+            if let Some(p) = tiles.iter().find(|p| Some(&p.identity) == self.focus.as_ref()) {
+                let mode = if window.is_fullscreen() {
+                    TileMode::Fullscreen
+                } else {
+                    TileMode::Focus
+                };
+                self.tile(p, 1000., mode, cx).size_full().into_any_element()
+            } else {
+                self.render_grid(&tiles, window, cx).into_any_element()
             }
         };
         div()
@@ -125,7 +138,7 @@ impl LoopcastApp {
         for chunk in tiles.chunks(cols) {
             let mut row = h_flex().gap(px(GAP)).justify_center();
             for p in chunk {
-                row = row.child(self.tile(p, th, false, cx).w(px(tw)).h(px(th)).flex_none());
+                row = row.child(self.tile(p, th, TileMode::Grid, cx).w(px(tw)).h(px(th)).flex_none());
             }
             rows = rows.child(row);
         }
@@ -140,59 +153,19 @@ impl LoopcastApp {
         )
     }
 
-    fn render_focus(
-        &mut self,
-        tiles: &[ParticipantInfo],
-        focus: &str,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement + use<> {
-        let h = self.stage_size.get().map_or(600., |s| f32::from(s.height));
-        let strip_h: f32 = if h > 520. { 104. } else { 76. };
-        let main = tiles.iter().find(|p| p.identity == focus).cloned();
-        let others: Vec<ParticipantInfo> = tiles.iter().filter(|p| p.identity != focus).cloned().collect();
-        let mut strip = h_flex().h_full().gap_2().justify_center().min_w_full();
-        for p in &others {
-            strip = strip.child(
-                self.tile(p, strip_h, false, cx)
-                    .w(px((strip_h * 16. / 9.).floor()))
-                    .h_full()
-                    .flex_none(),
-            );
-        }
-        v_flex()
-            .size_full()
-            .p(px(PAD))
-            .gap_2()
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .children(main.map(|p| self.tile(&p, 1000., true, cx).size_full())),
-            )
-            .when(!others.is_empty(), |d| {
-                d.child(
-                    div()
-                        .id("strip")
-                        .flex_none()
-                        .h(px(strip_h))
-                        .overflow_x_scroll()
-                        .child(strip),
-                )
-            })
-    }
-
     /// Tile for `p` (its stream if streaming), `h` px tall.
-    fn tile(&self, p: &ParticipantInfo, h: f32, focused: bool, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn tile(&self, p: &ParticipantInfo, h: f32, mode: TileMode, cx: &mut Context<Self>) -> Stateful<Div> {
+        let focused = mode != TileMode::Grid;
         let t = cx.theme().clone();
         let id = SharedString::from(format!("tile-{}", p.identity));
         let frame = div()
             .id(id.clone())
             .group(id.clone())
             .relative()
-            .rounded_lg()
+            .when(!focused, |d| d.rounded_lg())
             .overflow_hidden();
         let mut el = if self.is_stream_tile(&p.identity) {
-            self.stream_tile(frame, p, h, focused, &id, cx)
+            self.stream_tile(frame, p, h, mode, &id, cx)
         } else {
             let avatar_size = (h * 0.32).clamp(28., 120.);
             frame.bg(t.secondary).child(
@@ -209,9 +182,11 @@ impl LoopcastApp {
         } else {
             p.name.clone()
         };
-        el = el.child(self.caption(p, name, h, focused, &id, cx));
+        if !focused || self.video_controls_until.is_some() {
+            el = el.child(self.caption(p, name, h, focused, &id, cx));
+        }
         // Discord-style ring, drawn over the content so video does not hide it.
-        if p.speaking {
+        if p.speaking && !focused {
             el = el.child(
                 div()
                     .absolute()
@@ -291,7 +266,7 @@ impl LoopcastApp {
         frame: Stateful<Div>,
         p: &ParticipantInfo,
         h: f32,
-        focused: bool,
+        mode: TileMode,
         group: &SharedString,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
@@ -299,6 +274,8 @@ impl LoopcastApp {
         let identity = p.identity.clone();
         let compact = h < 130.;
         let popped = self.popouts.contains_key(&identity);
+        let focused = mode != TileMode::Grid;
+        let full = mode == TileMode::Fullscreen;
         let centered = || v_flex().size_full().items_center().justify_center().gap_2();
 
         // Not watching yet: the whole tile is the "watch" button.
@@ -367,18 +344,32 @@ impl LoopcastApp {
             el = el.child(status_card("正在连接直播…"));
         }
 
-        // A click focuses the stream; leaving focus is an explicit control
-        // (or Esc), so clicking the video does not collapse it by accident.
-        if !focused {
-            let id = identity.clone();
-            el = el
-                .cursor_pointer()
-                .on_click(cx.listener(move |this, _, _, cx| this.set_focus(Some(id.clone()), cx)));
+        if focused {
+            el = el.on_mouse_move(cx.listener(|this, _, _, cx| this.reveal_video_controls(cx)));
+        }
+        let id = identity.clone();
+        if !popped {
+            el = el.when(!focused, |d| d.cursor_pointer()).on_click(cx.listener(
+                move |this, ev: &ClickEvent, window, cx| {
+                    if ev.click_count() == 2 {
+                        this.toggle_video_fullscreen(&id, window, cx);
+                    } else {
+                        this.set_focus(Some(id.clone()), cx);
+                        this.reveal_video_controls(cx);
+                    }
+                },
+            ));
         }
 
+        // Remove hidden controls from hit testing. Keep a volume popover alive
+        // while the pointer is over the slider instead of the video.
+        if focused && self.video_controls_until.is_none() && self.volume_open.as_ref() != Some(&identity) {
+            return el;
+        }
         let action = |name: String, icon: Icon, tip: &'static str| {
             Button::new(SharedString::from(format!("{name}-{identity}")))
-                .xsmall()
+                .ghost()
+                .small()
                 .icon(icon)
                 .tooltip(tip)
         };
@@ -387,14 +378,25 @@ impl LoopcastApp {
             .top(px(if compact { 4. } else { 8. }))
             .right(px(if compact { 4. } else { 8. }))
             .gap_1()
-            .opacity(0.)
-            .group_hover(group.clone(), |s| s.opacity(1.));
+            .p_1()
+            .rounded_lg()
+            .bg(hsla(0., 0., 0., 0.76))
+            .text_color(white())
+            .when(!focused, |d| d.hidden().group_hover(group.clone(), |s| s.flex()));
         let has_video = if p.is_local {
             self.preview.is_some()
         } else {
             self.watched.contains_key(&identity)
         };
-        if has_video && !popped && !compact {
+        if !p.is_local && !compact {
+            let trigger = action(
+                "volume".into(),
+                Icon::new(Lucide::SlidersHorizontal),
+                "调整语音和直播音量",
+            );
+            actions = actions.child(self.participant_popover(p, trigger, "stage", cx));
+        }
+        if has_video && !popped && !compact && !full {
             let id = identity.clone();
             actions = actions.child(
                 action("popout".into(), Icon::new(Lucide::PictureInPicture2), "在新窗口中打开").on_click(cx.listener(
@@ -405,23 +407,29 @@ impl LoopcastApp {
                 )),
             );
         }
-        if !compact {
-            let id = identity.clone();
-            actions = actions.child(if focused {
-                action("unfocus".into(), Icon::new(Lucide::Minimize2), "退出聚焦（Esc）").on_click(cx.listener(
+        if focused && !full {
+            actions = actions.child(
+                action("grid".into(), Icon::new(Lucide::LayoutGrid), "返回网格（Esc）").on_click(cx.listener(
                     |this, _, _, cx| {
                         cx.stop_propagation();
                         this.set_focus(None, cx);
                     },
-                ))
+                )),
+            );
+        }
+        if has_video && !compact && !popped {
+            let id = identity.clone();
+            let (icon, tip) = if full {
+                (Lucide::Minimize2, "退出全屏（Esc）")
             } else {
-                action("focus".into(), Icon::new(Lucide::Maximize2), "聚焦").on_click(cx.listener(
-                    move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.set_focus(Some(id.clone()), cx);
-                    },
-                ))
-            });
+                (Lucide::Maximize2, "全屏（双击或 F11）")
+            };
+            actions = actions.child(action("fullscreen".into(), Icon::new(icon), tip).on_click(cx.listener(
+                move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.toggle_video_fullscreen(&id, window, cx);
+                },
+            )));
         }
         if !p.is_local {
             let id = identity.clone();
@@ -439,9 +447,7 @@ impl LoopcastApp {
 
     /// Alone in the room: invite people instead of an empty stage.
     fn render_alone(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let t = cx.theme().clone();
         let me = self.state.participant(&self.state.local_identity).cloned();
-        let url = invite_url(&self.settings.meet_url, &self.state.room);
         let copied = self.invite_copied.is_some();
         div().id("alone").size_full().overflow_y_scroll().child(
             v_flex()
@@ -451,14 +457,11 @@ impl LoopcastApp {
                 .gap_4()
                 .p_6()
                 .children(me.map(|p| avatar(&p, px(88.), cx)))
-                .child(div().text_xl().font_weight(FontWeight::SEMIBOLD).child("房间里目前只有你"))
                 .child(
                     div()
-                        .max_w(px(420.))
-                        .text_sm()
-                        .text_center()
-                        .text_color(t.muted_foreground)
-                        .child("把邀请链接发给朋友：用 loopcast 的朋友把链接粘贴到“房间”一栏即可加入，也可以直接在浏览器中打开。"),
+                        .text_lg()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("邀请朋友加入房间"),
                 )
                 .child(
                     Button::new("alone-invite")
@@ -470,16 +473,6 @@ impl LoopcastApp {
                         })
                         .label(if copied { "已复制" } else { "复制邀请链接" })
                         .on_click(cx.listener(|this, _, window, cx| this.copy_invite(window, cx))),
-                )
-                .child(
-                    div()
-                        .max_w(px(420.))
-                        .overflow_hidden()
-                        .text_ellipsis()
-                        .whitespace_nowrap()
-                        .text_xs()
-                        .text_color(t.muted_foreground)
-                        .child(url),
                 ),
         )
     }

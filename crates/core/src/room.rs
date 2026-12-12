@@ -82,8 +82,6 @@ pub enum Command {
     ToggleMute,
     SetDeafened(bool),
     ToggleDeafen,
-    /// Push-to-talk key state (only effective in push-to-talk mode).
-    PushToTalk(bool),
     StartShare(ShareOptions),
     StopShare,
     /// Subscribe to a participant's screen share (video + its audio).
@@ -361,7 +359,7 @@ impl RoomClient {
 
     /// Microphone level (0..=1) for a meter; 0 while the audio engine is not
     /// running (outside a room and the mic test). This is measured before the
-    /// mute / voice-activity / push-to-talk gate: see [`Self::is_transmitting`].
+    /// mute / voice-activity gate: see [`Self::is_transmitting`].
     pub fn input_level(&self) -> f32 {
         self.voice
             .lock()
@@ -371,8 +369,7 @@ impl RoomClient {
     }
 
     /// Whether the microphone gate is open right now, i.e. other people hear
-    /// us (not muted or deafened, and the voice-activity threshold is met or
-    /// the push-to-talk key is held). False while the audio engine is off.
+    /// us (not muted or deafened, and the input gate is open). False while the audio engine is off.
     pub fn is_transmitting(&self) -> bool {
         self.voice
             .lock()
@@ -1176,11 +1173,6 @@ impl Actor {
             Command::ToggleMute => self.set_local(self.local.set_muted(!self.local.mic_muted())),
             Command::SetDeafened(d) => self.set_local(self.local.set_deafened(d)),
             Command::ToggleDeafen => self.set_local(self.local.set_deafened(!self.local.deafened)),
-            Command::PushToTalk(down) => {
-                if let Some(v) = &self.voice {
-                    v.set_ptt(down);
-                }
-            }
             Command::StartShare(opts) => self.start_share(opts),
             Command::StopShare => self.stop_share(None),
             Command::Watch(identity) => self.watch(identity),
@@ -1378,7 +1370,7 @@ impl Actor {
                     self.attributes_denied = true;
                     warn!("set_attributes rejected ({e}); deafened state is not broadcast");
                     self.emit(Event::Notice(
-                        "服务器不允许更新参与者属性，其他人看不到你的闭麦状态".into(),
+                        "服务器不允许更新参与者属性，其他人看不到你的耳机静音状态".into(),
                     ));
                 }
             }

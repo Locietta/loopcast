@@ -6,7 +6,7 @@ use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::list::ListItem;
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::slider::Slider;
-use gpui_kit::component::{ActiveTheme, Sizable, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme, Selectable, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use loopcast_core::room::ParticipantInfo;
@@ -20,99 +20,135 @@ pub const HEADER_H: f32 = 44.;
 
 impl LoopcastApp {
     /// Popover with volume sliders and the watch action for a remote person.
-    fn participant_popover(&self, p: &ParticipantInfo, trigger: ListItem, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn participant_popover(
+        &self,
+        p: &ParticipantInfo,
+        trigger: impl Selectable + IntoElement + 'static,
+        placement: &'static str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let Some(s) = self.sliders.get(&p.identity) else {
             return trigger.into_any_element();
         };
         let (voice, stream) = (s.voice.clone(), s.stream.clone());
         let app = cx.entity().downgrade();
         let identity = p.identity.clone();
-        Popover::new(SharedString::from(format!("participant-pop-{}", p.identity)))
-            .trigger(trigger)
-            .content(move |_, _, cx| {
-                // Read live state: the popover outlives the render that built it.
-                let info = app
+        Popover::new(SharedString::from(format!(
+            "participant-pop-{placement}-{}",
+            p.identity
+        )))
+        .trigger(trigger)
+        .on_open_change(cx.listener({
+            let id = identity.clone();
+            move |this, open: &bool, _, cx| {
+                if placement == "stage" && this.focus.as_ref() == Some(&id) {
+                    this.volume_open = open.then(|| id.clone());
+                    this.reveal_video_controls(cx);
+                }
+            }
+        }))
+        .content(move |_, _, cx| {
+            // Read live state: the popover outlives the render that built it.
+            let info = app
+                .upgrade()
+                .and_then(|a| a.read(cx).state.participant(&identity).cloned());
+            let Some(p) = info else {
+                return div().child("此人已离开房间").into_any_element();
+            };
+            let t = cx.theme().clone();
+            let voice_pct = voice.read(cx).value().start();
+            let stream_pct = stream.read(cx).value().start();
+            let row = |label: String, pct: f32| {
+                h_flex()
+                    .justify_between()
+                    .text_sm()
+                    .child(label)
+                    .child(div().text_color(t.muted_foreground).child(format!("{pct:.0}%")))
+            };
+            let switch = (placement == "sidebar"
+                && p.watched
+                && app
                     .upgrade()
-                    .and_then(|a| a.read(cx).state.participant(&identity).cloned());
-                let Some(p) = info else {
-                    return div().child("此人已离开房间").into_any_element();
-                };
-                let t = cx.theme().clone();
-                let voice_pct = voice.read(cx).value().start();
-                let stream_pct = stream.read(cx).value().start();
-                let row = |label: String, pct: f32| {
-                    h_flex()
-                        .justify_between()
-                        .text_sm()
-                        .child(label)
-                        .child(div().text_color(t.muted_foreground).child(format!("{pct:.0}%")))
-                };
-                let watch = p.streaming.then(|| {
-                    let (app, id, watched) = (app.clone(), p.identity.clone(), p.watched);
-                    Button::new("pop-watch")
-                        .w_full()
-                        .small()
-                        .when(watched, |b| b.icon(Lucide::ScreenShareOff).label("停止观看"))
-                        .when(!watched, |b| b.primary().icon(Lucide::ScreenShare).label("观看直播"))
-                        .on_click(move |_, _, cx| {
-                            let _ = app.update(cx, |this, cx| {
-                                if watched {
-                                    this.unwatch(&id, cx)
-                                } else {
-                                    this.watch(&id, cx)
-                                }
-                            });
-                        })
-                });
-                v_flex()
-                    .w(px(248.))
-                    .gap_3()
-                    .child(
-                        h_flex().gap_2().items_center().child(avatar(&p, px(28.), cx)).child(
-                            v_flex()
-                                .min_w_0()
-                                .child(
-                                    div()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .overflow_hidden()
-                                        .text_ellipsis()
-                                        .whitespace_nowrap()
-                                        .child(p.name.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(t.muted_foreground)
-                                        .child(quality_text(p.quality)),
-                                ),
-                        ),
-                    )
-                    .children(watch)
-                    .child(
+                    .is_some_and(|a| a.read(cx).focus.as_ref() != Some(&identity)))
+            .then(|| {
+                let (app, id) = (app.clone(), identity.clone());
+                Button::new("switch-stream")
+                    .w_full()
+                    .small()
+                    .primary()
+                    .icon(Lucide::Maximize2)
+                    .label("切换到此直播")
+                    .on_click(move |_, _, cx| {
+                        let _ = app.update(cx, |this, cx| this.set_focus(Some(id.clone()), cx));
+                    })
+            });
+            let watch = (p.streaming && placement == "sidebar").then(|| {
+                let (app, id, watched) = (app.clone(), p.identity.clone(), p.watched);
+                Button::new("pop-watch")
+                    .w_full()
+                    .small()
+                    .when(watched, |b| b.icon(Lucide::ScreenShareOff).label("停止观看"))
+                    .when(!watched, |b| b.primary().icon(Lucide::ScreenShare).label("观看直播"))
+                    .on_click(move |_, _, cx| {
+                        let _ = app.update(cx, |this, cx| {
+                            if watched {
+                                this.unwatch(&id, cx)
+                            } else {
+                                this.watch(&id, cx)
+                            }
+                        });
+                    })
+            });
+            v_flex()
+                .w(px(248.))
+                .gap_3()
+                .child(
+                    h_flex().gap_2().items_center().child(avatar(&p, px(28.), cx)).child(
+                        v_flex()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .overflow_hidden()
+                                    .text_ellipsis()
+                                    .whitespace_nowrap()
+                                    .child(p.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(t.muted_foreground)
+                                    .child(quality_text(p.quality)),
+                            ),
+                    ),
+                )
+                .children(switch)
+                .children(watch)
+                .child(
+                    v_flex()
+                        .gap_1()
+                        .child(row("语音音量".into(), voice_pct))
+                        .child(Slider::new(&voice)),
+                )
+                .when(p.streaming && p.stream_audio, |d| {
+                    d.child(
                         v_flex()
                             .gap_1()
-                            .child(row("语音音量".into(), voice_pct))
-                            .child(Slider::new(&voice)),
-                    )
-                    .child(
-                        v_flex()
-                            .gap_1()
-                            .child(row(
-                                if p.streaming {
-                                    "直播音量".into()
-                                } else {
-                                    "直播音量（未在直播）".into()
-                                },
-                                stream_pct,
-                            ))
+                            .child(row("直播音量".into(), stream_pct))
                             .child(Slider::new(&stream)),
                     )
-                    .into_any_element()
-            })
-            .into_any_element()
+                })
+                .into_any_element()
+        })
+        .into_any_element()
     }
 
-    pub(super) fn render_sidebar(&mut self, rail: bool, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    pub(super) fn render_sidebar(
+        &mut self,
+        rail: bool,
+        narrow: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
         let t = cx.theme().clone();
         let participants = self.state.participants.clone();
         for p in &participants {
@@ -188,7 +224,7 @@ impl LoopcastApp {
             list = list.child(if p.is_local {
                 item.into_any_element()
             } else {
-                self.participant_popover(p, item, cx)
+                self.participant_popover(p, item, "sidebar", cx)
             });
         }
 
@@ -210,23 +246,38 @@ impl LoopcastApp {
                     .when(rail, |d| d.justify_center().px_0())
                     .border_b_1()
                     .border_color(t.sidebar_border)
-                    .child(small_icon(Lucide::Users, t.muted_foreground))
-                    .when(rail, |d| {
-                        d.child(div().text_xs().text_color(t.muted_foreground).child(count.to_string()))
-                    })
                     .when(!rail, |d| {
-                        d.child(
+                        d.child(small_icon(Lucide::Users, t.muted_foreground)).child(
                             div()
                                 .flex_1()
                                 .text_sm()
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .child("语音频道"),
+                                .child(format!("成员 · {count}")),
                         )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(t.muted_foreground)
-                                .child(format!("{count} 人")),
+                    })
+                    .when(narrow, |d| {
+                        d.child(small_icon(Lucide::Users, t.muted_foreground))
+                            .child(div().text_xs().child(count.to_string()))
+                    })
+                    .when(!narrow, |d| {
+                        d.child(
+                            Button::new("toggle-sidebar")
+                                .small()
+                                .ghost()
+                                .icon(if rail {
+                                    Lucide::PanelLeftOpen
+                                } else {
+                                    Lucide::PanelLeftClose
+                                })
+                                .tooltip(if rail {
+                                    "展开成员列表"
+                                } else {
+                                    "收起成员列表"
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.sidebar_collapsed = Some(!rail);
+                                    cx.notify();
+                                })),
                         )
                     }),
             )

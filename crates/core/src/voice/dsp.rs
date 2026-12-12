@@ -25,7 +25,7 @@ pub(super) struct Gate {
 }
 
 impl Gate {
-    pub(super) fn open(&mut self, mode: InputMode, level: f32, ptt: bool, inhibited: bool) -> bool {
+    pub(super) fn open(&mut self, mode: InputMode, level: f32, inhibited: bool) -> bool {
         if inhibited {
             self.remaining = 0;
             return false;
@@ -40,7 +40,7 @@ impl Gate {
             open
         } else {
             self.remaining = 0;
-            mode == InputMode::AlwaysOn || ptt
+            true
         }
     }
 }
@@ -134,18 +134,17 @@ mod tests {
     fn gate_holds_for_thirty_quiet_frames_and_mute_resets_it() {
         let mut gate = Gate::default();
         let vad = InputMode::VoiceActivity { threshold_db: -40.0 };
-        assert!(!gate.open(vad, 0.001, false, false));
-        assert!(gate.open(vad, 0.1, false, false));
+        assert!(!gate.open(vad, 0.001, false));
+        assert!(gate.open(vad, 0.1, false));
         for _ in 0..30 {
-            assert!(gate.open(vad, 0.0, false, false));
+            assert!(gate.open(vad, 0.0, false));
         }
-        assert!(!gate.open(vad, 0.0, false, false));
-        assert!(gate.open(vad, 0.1, false, false));
-        assert!(!gate.open(vad, 0.1, false, true));
-        assert!(!gate.open(vad, 0.0, false, false));
-        assert!(!gate.open(InputMode::PushToTalk, 1.0, false, false));
-        assert!(gate.open(InputMode::PushToTalk, 0.0, true, false));
-        assert!(gate.open(InputMode::AlwaysOn, 0.0, false, false));
+        assert!(!gate.open(vad, 0.0, false));
+        assert!(gate.open(vad, 0.1, false));
+        assert!(!gate.open(vad, 0.1, true));
+        assert!(!gate.open(vad, 0.0, false));
+        assert!(gate.open(InputMode::AlwaysOn, 0.0, false));
+        assert!(!gate.open(InputMode::AlwaysOn, 1.0, true));
     }
 
     #[test]

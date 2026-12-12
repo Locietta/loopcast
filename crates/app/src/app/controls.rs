@@ -12,7 +12,7 @@ use loopcast_core::settings::VoiceMode;
 
 use super::LoopcastApp;
 use super::sidebar::SIDEBAR_W;
-use super::widgets::{SPEAKING, avatar, small_icon, speaking_color, with_hotkey};
+use super::widgets::{avatar, speaking_color, with_hotkey};
 
 const BAR_H: f32 = 64.;
 /// Narrower than this: icon-only buttons, narrower chat.
@@ -41,7 +41,8 @@ impl LoopcastApp {
         let vw = f32::from(window.viewport_size().width);
         let chat_open = self.settings.ui.chat_open;
         let chat_w = if vw < COMPACT_W { 260. } else { 300. };
-        let rail = vw - SIDEBAR_W - if chat_open { chat_w } else { 0. } < MIN_STAGE_W;
+        let narrow = vw - SIDEBAR_W - if chat_open { chat_w } else { 0. } < MIN_STAGE_W;
+        let rail = narrow || self.sidebar_collapsed.unwrap_or(self.focus.is_some());
         v_flex()
             .size_full()
             .children(self.render_banners(cx))
@@ -49,7 +50,7 @@ impl LoopcastApp {
                 h_flex()
                     .flex_1()
                     .min_h_0()
-                    .child(self.render_sidebar(rail, cx))
+                    .child(self.render_sidebar(rail, narrow, cx))
                     .child(self.render_stage(window, cx))
                     .when(chat_open, |d| {
                         d.child(div().w(px(chat_w)).h_full().flex_none().child(self.chat.clone()))
@@ -104,24 +105,22 @@ impl LoopcastApp {
         out
     }
 
-    fn render_self_panel(&mut self, compact: bool, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn render_self_panel(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let t = cx.theme().clone();
         let s = self.state.clone();
         let me = s.participant(&s.local_identity).cloned();
-        let mode = self.settings.voice.mode;
         let (status, color) = if s.deafened {
-            ("已闭麦".to_string(), t.danger)
+            ("耳机和麦克风已静音", t.danger)
         } else if s.muted {
-            ("已静音".to_string(), t.danger)
+            ("麦克风已静音", t.danger)
+        } else if !s.input_ok || !s.voice_ok {
+            ("麦克风不可用", t.warning)
+        } else if self.settings.voice.mode == VoiceMode::AlwaysOn {
+            ("麦克风常开", speaking_color())
         } else if self.transmitting {
-            ("正在说话".to_string(), speaking_color())
+            ("正在说话", speaking_color())
         } else {
-            let text = match mode {
-                VoiceMode::VoiceActivity => "自由麦",
-                VoiceMode::PushToTalk => "按键说话",
-                VoiceMode::AlwaysOn => "常开麦",
-            };
-            (text.to_string(), t.muted_foreground)
+            ("语音激活", t.muted_foreground)
         };
         h_flex()
             .flex_1()
@@ -142,17 +141,15 @@ impl LoopcastApp {
                             .whitespace_nowrap()
                             .child(me.map(|p| p.name).unwrap_or_default()),
                     )
-                    .when(!compact || mode != VoiceMode::PushToTalk, |d| {
-                        d.child(
-                            div()
-                                .text_xs()
-                                .text_color(color)
-                                .overflow_hidden()
-                                .text_ellipsis()
-                                .whitespace_nowrap()
-                                .child(status),
-                        )
-                    }),
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(color)
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .whitespace_nowrap()
+                            .child(status),
+                    ),
             )
             .child(
                 Button::new("settings")
@@ -161,70 +158,6 @@ impl LoopcastApp {
                     .tooltip("设置")
                     .on_click(cx.listener(|this, _, window, cx| this.open_settings(window, cx))),
             )
-    }
-
-    /// Push-to-talk state: which key to hold, green while transmitting, or a
-    /// warning (clicking opens Settings) when no key is bound.
-    fn render_ptt_pill(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if self.settings.voice.mode != VoiceMode::PushToTalk {
-            return None;
-        }
-        let t = cx.theme().clone();
-        let pill = h_flex()
-            .flex_none()
-            .h(px(32.))
-            .px_3()
-            .gap_1p5()
-            .items_center()
-            .rounded_full()
-            .border_1()
-            .text_sm()
-            .whitespace_nowrap();
-        let key = self
-            .settings
-            .hotkeys
-            .push_to_talk
-            .clone()
-            .filter(|k| !k.trim().is_empty());
-        Some(match key {
-            Some(key) => {
-                let on = self.transmitting;
-                pill.when(on, |d| {
-                    d.bg(rgb(SPEAKING)).border_color(rgb(SPEAKING)).text_color(white())
-                })
-                .when(!on, |d| {
-                    d.bg(t.secondary).border_color(t.border).text_color(t.muted_foreground)
-                })
-                .child(
-                    if on {
-                        Icon::from(IconName::Mic)
-                    } else {
-                        Icon::from(Lucide::Keyboard)
-                    }
-                    .small(),
-                )
-                // Same text either way: the pill must not change width.
-                .child(format!("按住 {key} 说话"))
-                .into_any_element()
-            }
-            None => pill
-                .id("ptt-unbound")
-                .cursor_pointer()
-                .bg(t.warning.opacity(0.15))
-                .border_color(t.warning)
-                .text_color(t.warning)
-                .hover(|s| s.bg(t.warning.opacity(0.25)))
-                .child(small_icon(Lucide::TriangleAlert, t.warning))
-                .child("未设置按键说话")
-                .tooltip(|window, cx| {
-                    gpui_kit::component::tooltip::Tooltip::new(
-                        "按键说话模式需要绑定一个按键，否则别人听不到你。点击去设置。",
-                    )
-                    .build(window, cx)
-                })
-                .on_click(cx.listener(|this, _, window, cx| this.open_hotkey_settings(window, cx)))
-                .into_any_element(),
-        })
     }
 
     fn render_bottom_bar(&mut self, compact: bool, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -243,11 +176,11 @@ impl LoopcastApp {
             t.muted_foreground.opacity(0.45)
         };
         let mic_tip = if s.deafened {
-            with_hotkey("取消静音（同时取消闭麦）", hk.toggle_mute.as_ref())
+            with_hotkey("打开麦克风和耳机", hk.toggle_mute.as_ref())
         } else if s.muted {
-            with_hotkey("取消静音", hk.toggle_mute.as_ref())
+            with_hotkey("打开麦克风", hk.toggle_mute.as_ref())
         } else {
-            with_hotkey("静音", hk.toggle_mute.as_ref())
+            with_hotkey("关闭麦克风", hk.toggle_mute.as_ref())
         };
         let mic = v_flex()
             .items_center()
@@ -279,14 +212,15 @@ impl LoopcastApp {
                 Lucide::Headphones
             })
             .tooltip(if s.deafened {
-                with_hotkey("取消闭麦", hk.toggle_deafen.as_ref())
+                with_hotkey("恢复收听", hk.toggle_deafen.as_ref())
             } else {
-                with_hotkey("闭麦（听不到别人，也不发言）", hk.toggle_deafen.as_ref())
+                with_hotkey("耳机静音（同时关闭麦克风）", hk.toggle_deafen.as_ref())
             })
             .on_click(cx.listener(|this, _, _, _| this.client.send(Command::ToggleDeafen)));
 
         let share = match &s.share {
             ShareState::Off => Button::new("share")
+                .primary()
                 .icon(Lucide::ScreenShare)
                 .when(!compact, |b| b.label("共享屏幕"))
                 .tooltip("共享屏幕或窗口")
@@ -312,8 +246,11 @@ impl LoopcastApp {
             } else {
                 Icon::from(Lucide::UserPlus)
             })
-            .when(!compact, |b| b.label(if copied { "已复制" } else { "邀请" }))
-            .tooltip("复制邀请链接（朋友用 loopcast 或浏览器打开）")
+            .tooltip(if copied {
+                "已复制邀请链接"
+            } else {
+                "复制邀请链接"
+            })
             .on_click(cx.listener(|this, _, window, cx| this.copy_invite(window, cx)));
 
         let chat_button = Button::new("chat")
@@ -344,7 +281,7 @@ impl LoopcastApp {
             .bg(t.sidebar)
             .border_t_1()
             .border_color(t.border)
-            .child(self.render_self_panel(compact, cx))
+            .child(self.render_self_panel(cx))
             .child(
                 h_flex()
                     .flex_none()
@@ -352,7 +289,7 @@ impl LoopcastApp {
                     .items_center()
                     .child(mic)
                     .child(deafen)
-                    .children(self.render_ptt_pill(cx))
+                    .child(div().w(px(1.)).h(px(22.)).mx_1().bg(t.border))
                     .child(share),
             )
             .child(
@@ -363,6 +300,7 @@ impl LoopcastApp {
                     .justify_end()
                     .child(invite)
                     .child(chat_button)
+                    .child(div().w(px(1.)).h(px(22.)).mx_1().bg(t.border))
                     .child(leave),
             )
     }

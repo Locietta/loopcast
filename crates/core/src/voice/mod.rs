@@ -1,5 +1,5 @@
 //! Voice chat: microphone capture with WebRTC audio processing (AEC/NS/AGC),
-//! voice activity / push-to-talk gating, and playback of remote audio tracks
+//! voice activity gating, and playback of remote audio tracks
 //! through a per-participant mixer.
 //!
 mod capture;
@@ -28,7 +28,6 @@ pub enum InputMode {
     VoiceActivity {
         threshold_db: f32,
     },
-    PushToTalk,
     AlwaysOn,
 }
 
@@ -108,7 +107,6 @@ struct Shared {
     stop: AtomicBool,
     muted: AtomicBool,
     deafened: AtomicBool,
-    ptt: AtomicBool,
     monitor: AtomicBool,
     high_pass: AtomicBool,
     transmitting: AtomicBool,
@@ -174,7 +172,6 @@ impl VoiceEngine {
             stop: false.into(),
             muted: false.into(),
             deafened: false.into(),
-            ptt: false.into(),
             monitor: false.into(),
             high_pass: true.into(),
             transmitting: false.into(),
@@ -236,9 +233,6 @@ impl VoiceEngine {
     /// Silence playback and outgoing voice, preserving UI cues and the explicit mute state.
     pub fn set_deafened(&self, deafened: bool) {
         self.0.state.deafened.store(deafened, Relaxed);
-    }
-    pub fn set_ptt(&self, pressed: bool) {
-        self.0.state.ptt.store(pressed, Relaxed);
     }
     /// Post-gain, processed RMS before the mute and transmission gate.
     pub fn input_level(&self) -> f32 {

@@ -67,7 +67,7 @@ pub fn preset_index(key: &str) -> usize {
 pub const AUDIO_CHOICES: [(ShareAudio, &str); 3] = [
     (ShareAudio::App, "应用声音"),
     (ShareAudio::System, "系统声音"),
-    (ShareAudio::None, "无"),
+    (ShareAudio::None, "不共享声音"),
 ];
 
 pub fn audio_index(a: ShareAudio) -> usize {
@@ -89,10 +89,14 @@ pub fn audio_target(choice: ShareAudio, source: &PickedSource, own_pid: u32) -> 
     match choice {
         ShareAudio::None => None,
         ShareAudio::System => Some(AudioTarget::ExcludeTree(own_pid)),
-        ShareAudio::App => Some(match source.pid {
-            Some(pid) if pid != own_pid => AudioTarget::IncludeTree(pid),
-            _ => AudioTarget::ExcludeTree(own_pid),
-        }),
+        ShareAudio::App => match source.target {
+            CaptureTarget::Monitor(_) => Some(AudioTarget::ExcludeTree(own_pid)),
+            // Never widen an app-only selection to the whole desktop.
+            CaptureTarget::Window(_) => source
+                .pid
+                .filter(|&pid| pid != 0 && pid != own_pid)
+                .map(AudioTarget::IncludeTree),
+        },
     }
 }
 
@@ -157,10 +161,9 @@ mod tests {
             target: CaptureTarget::Window(2),
             pid: Some(7),
         };
-        assert_eq!(
-            audio_target(ShareAudio::App, &own, 7),
-            Some(AudioTarget::ExcludeTree(7))
-        );
+        assert_eq!(audio_target(ShareAudio::App, &own, 7), None);
+        let unknown = PickedSource { pid: None, ..window };
+        assert_eq!(audio_target(ShareAudio::App, &unknown, 7), None);
     }
 
     #[test]
