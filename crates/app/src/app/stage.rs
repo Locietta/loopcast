@@ -159,13 +159,23 @@ impl LoopcastApp {
         let t = cx.theme().clone();
         let id = SharedString::from(format!("tile-{}", p.identity));
         let frame = div()
-            .id(id.clone())
-            .group(id.clone())
+            .id(id)
             .relative()
             .when(!focused, |d| d.rounded_lg())
             .overflow_hidden();
         let mut el = if self.is_stream_tile(&p.identity) {
-            self.stream_tile(frame, p, h, mode, &id, cx)
+            // Changing display in group_hover can skip prepaint but still paint
+            // the children. Build the overlay only while it is interactive.
+            let identity = p.identity.clone();
+            let frame = frame.on_hover(cx.listener(move |this, over, _, cx| {
+                if *over {
+                    this.hovered_stream = Some(identity.clone());
+                } else if this.hovered_stream.as_ref() == Some(&identity) {
+                    this.hovered_stream = None;
+                }
+                cx.notify();
+            }));
+            self.stream_tile(frame, p, h, mode, cx)
         } else {
             let avatar_size = (h * 0.32).clamp(28., 120.);
             frame.bg(t.secondary).child(
@@ -183,7 +193,7 @@ impl LoopcastApp {
             p.name.clone()
         };
         if !focused || self.video_controls_until.is_some() {
-            el = el.child(self.caption(p, name, h, focused, &id, cx));
+            el = el.child(self.caption(p, name, h, focused, cx));
         }
         // Discord-style ring, drawn over the content so video does not hide it.
         if p.speaking && !focused {
@@ -200,12 +210,12 @@ impl LoopcastApp {
     }
 
     /// Name, live badge and audio icon; stream stats only while the tile
-    /// (`group`) is hovered.
-    fn caption(&self, p: &ParticipantInfo, name: String, h: f32, focused: bool, group: &SharedString, cx: &App) -> Div {
+    /// is hovered.
+    fn caption(&self, p: &ParticipantInfo, name: String, h: f32, focused: bool, cx: &App) -> Div {
         let stream = self.is_stream_tile(&p.identity);
         let compact = h < 130.;
         let mut stats = None;
-        if stream && (focused || h >= 240.) {
+        if stream && (focused || h >= 240.) && self.hovered_stream.as_ref() == Some(&p.identity) {
             if p.is_local {
                 if let ShareState::Live { info, stats: st } = &self.state.share {
                     stats = Some(format!(
@@ -250,15 +260,7 @@ impl LoopcastApp {
                 d.child(small_icon(Lucide::Volume2, white()).xsmall())
             })
             .child(status_icons(p, false, cx))
-            .children(stats.map(|s| {
-                div()
-                    .flex_none()
-                    .text_xs()
-                    .opacity(0.8)
-                    .hidden()
-                    .group_hover(group.clone(), |d| d.block())
-                    .child(s)
-            }))
+            .children(stats.map(|s| div().flex_none().text_xs().opacity(0.8).child(s)))
     }
 
     fn stream_tile(
@@ -267,7 +269,6 @@ impl LoopcastApp {
         p: &ParticipantInfo,
         h: f32,
         mode: TileMode,
-        group: &SharedString,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let t = cx.theme().clone();
@@ -363,7 +364,12 @@ impl LoopcastApp {
 
         // Remove hidden controls from hit testing. Keep a volume popover alive
         // while the pointer is over the slider instead of the video.
-        if focused && self.video_controls_until.is_none() && self.volume_open.as_ref() != Some(&identity) {
+        let show_controls = if focused {
+            self.video_controls_until.is_some()
+        } else {
+            self.hovered_stream.as_ref() == Some(&identity)
+        };
+        if !show_controls && self.volume_open.as_ref() != Some(&identity) {
             return el;
         }
         let action = |name: String, icon: Icon, tip: &'static str| {
@@ -381,8 +387,7 @@ impl LoopcastApp {
             .p_1()
             .rounded_lg()
             .bg(hsla(0., 0., 0., 0.76))
-            .text_color(white())
-            .when(!focused, |d| d.hidden().group_hover(group.clone(), |s| s.flex()));
+            .text_color(white());
         let has_video = if p.is_local {
             self.preview.is_some()
         } else {

@@ -5,9 +5,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, ensure};
 use futures_util::StreamExt;
-use livekit::track::RemoteAudioTrack;
 use livekit::webrtc::audio_stream::native::NativeAudioStream;
 use livekit::webrtc::native::audio_resampler::AudioResampler;
+use livekit::webrtc::prelude::RtcAudioTrack;
 use parking_lot::Mutex;
 use rtrb::Producer;
 use tokio::runtime::Handle;
@@ -38,11 +38,11 @@ pub(super) struct Mixer {
 }
 
 impl Mixer {
-    pub fn add(&mut self, key: PlaybackKey, track: RemoteAudioTrack, rt: &Handle) {
+    pub fn add(&mut self, key: PlaybackKey, track: RtcAudioTrack, rt: &Handle) {
         let buffer = Arc::new(Mutex::new(JitterBuffer::default()));
         let writer = buffer.clone();
         let task = rt.spawn(async move {
-            let mut stream = NativeAudioStream::new(track.rtc_track(), RATE as i32, 2);
+            let mut stream = NativeAudioStream::new(track, RATE as i32, 2);
             while let Some(frame) = stream.next().await {
                 writer.lock().push(&frame.data);
             }

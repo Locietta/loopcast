@@ -1,7 +1,7 @@
 //! Publish a screen share and capture source-picker thumbnails on Windows.
 
 use std::sync::atomic::Ordering::Relaxed;
-use std::sync::{Mutex, mpsc};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -69,11 +69,43 @@ pub enum ShareEnd {
     Error(String),
 }
 
-struct LiveKitSink {
-    source: NativeVideoSource,
+/// Each active viewer has a WebRTC sender with independent feedback.
+/// Keep one hardware encoder and avoid retaining disconnected senders.
+#[derive(Clone)]
+pub(crate) struct Feed {
+    pub audio: Option<NativeAudioSource>,
+    pub bitrate: u32,
+    pub fps: u32,
+    resolution: VideoResolution,
+    outputs: Outputs,
+}
+struct Output {
+    source: Weak<NativeVideoSource>,
+    rate: Option<u32>,
+}
+type Outputs = Arc<parking_lot::Mutex<Vec<Output>>>;
+
+impl Feed {
+    pub fn subscribe(&self) -> Arc<NativeVideoSource> {
+        let source = Arc::new(NativeVideoSource::new_encoded(self.resolution.clone()));
+        self.outputs.lock().push(Output {
+            source: Arc::downgrade(&source),
+            rate: None,
+        });
+        source
+    }
 }
 
-impl VideoSink for LiveKitSink {
+struct VideoOutputs(Outputs, Option<u32>);
+impl VideoOutputs {
+    fn active(&self) -> Vec<Arc<NativeVideoSource>> {
+        let mut outputs = self.0.lock();
+        outputs.retain(|s| s.source.strong_count() > 0);
+        outputs.iter().filter_map(|s| s.source.upgrade()).collect()
+    }
+}
+
+impl VideoSink for VideoOutputs {
     fn frame(&mut self, f: &EncodedFrame, timestamp_us: i64, width: u32, height: u32) {
         let frame = EncodedVideoFrame {
             codec: EncodedVideoCodec::H264,
@@ -87,17 +119,45 @@ impl VideoSink for LiveKitSink {
             resolution: VideoResolution { width, height },
             frame_metadata: None,
         };
-        self.source.capture_encoded_frame(&frame);
+        for source in self.active() {
+            source.capture_encoded_frame(&frame);
+        }
     }
 
     fn keyframe_requested(&mut self) -> bool {
-        self.source.take_keyframe_request()
+        // Drain all requests even if the first viewer asked for an IDR.
+        let mut requested = false;
+        for output in self.active() {
+            requested |= output.take_keyframe_request();
+        }
+        requested
     }
 
     fn target_bitrate(&mut self) -> Option<u32> {
-        self.source
-            .take_rate_control_request()
-            .map(|r| r.target_bitrate_bps.min(u32::MAX as u64) as u32)
+        // Feedback arrives at different times per viewer. Preserve each last
+        // estimate, but a paused viewer must not stall everyone else's feed.
+        let mut outputs = self.0.lock();
+        let mut paused = false;
+        let mut rate = None;
+        for output in outputs.iter_mut() {
+            let Some(source) = output.source.upgrade() else {
+                continue;
+            };
+            if let Some(r) = source.take_rate_control_request() {
+                output.rate = Some(r.target_bitrate_bps.min(u32::MAX as u64) as u32);
+            }
+            match output.rate {
+                Some(0) => paused = true,
+                Some(value) => rate = Some(value.min(rate.unwrap_or(u32::MAX))),
+                None => {}
+            }
+        }
+        let next = rate.or_else(|| paused.then_some(0));
+        if self.1 == next {
+            return None;
+        }
+        self.1 = next;
+        next
     }
 }
 
@@ -128,6 +188,8 @@ impl CaptureWorkers {
 
 pub struct ScreenShare {
     workers: CaptureWorkers,
+    pub(crate) feed: Feed,
+    _published: Option<Arc<NativeVideoSource>>,
     tracks: Vec<LocalTrack>,
     preview: FrameMailbox,
     ended: watch::Receiver<Option<ShareEnd>>,
@@ -137,6 +199,10 @@ pub struct ScreenShare {
 impl ScreenShare {
     /// Starts capturing and publishes both tracks as the supplied participant.
     pub async fn start(participant: &LocalParticipant, opts: ShareOptions) -> Result<Self> {
+        Self::capture(Some(participant), opts).await
+    }
+
+    pub(crate) async fn capture(participant: Option<&LocalParticipant>, opts: ShareOptions) -> Result<Self> {
         let video_publish = TrackPublishOptions {
             source: TrackSource::Screenshare,
             video_codec: VideoCodec::H264,
@@ -164,20 +230,16 @@ impl ScreenShare {
         let worker_preview = preview.clone();
         let (tx, ended) = watch::channel(None);
         let rt = tokio::runtime::Handle::current();
-        let (workers, video, audio) = tokio::task::spawn_blocking(move || -> Result<_> {
-            let (source_tx, source_rx) = mpsc::channel();
+        let (workers, feed) = tokio::task::spawn_blocking(move || -> Result<_> {
+            let outputs = Outputs::default();
+            let sink = VideoOutputs(outputs.clone(), None);
+            let bitrate = opts.video.max_bitrate_bps;
+            let fps = opts.video.fps;
             let video_end = tx.clone();
             let video = VideoPipeline::start_observed(
                 opts.video,
                 Some(worker_preview),
-                move |info| {
-                    let source = NativeVideoSource::new_encoded(VideoResolution {
-                        width: info.width,
-                        height: info.height,
-                    });
-                    let _ = source_tx.send(source.clone());
-                    LiveKitSink { source }
-                },
+                move |_| sink,
                 move |result| {
                     if let Err(e) = result {
                         let reason = if e.is::<SourceClosed>() {
@@ -189,11 +251,16 @@ impl ScreenShare {
                     }
                 },
             )?;
-            let video_track = LocalTrack::Video(LocalVideoTrack::create_video_track(
-                "screen",
-                RtcVideoSource::Native(source_rx.recv()?),
-            ));
-            let mut audio_track = None;
+            let mut feed = Feed {
+                outputs,
+                bitrate,
+                fps,
+                audio: None,
+                resolution: VideoResolution {
+                    width: video.info.width,
+                    height: video.info.height,
+                },
+            };
             let audio = if let Some(target) = opts.audio {
                 let source = NativeAudioSource::new(
                     AudioSourceOptions {
@@ -205,10 +272,7 @@ impl ScreenShare {
                     CHANNELS,
                     0,
                 );
-                audio_track = Some(LocalTrack::Audio(LocalAudioTrack::create_audio_track(
-                    "screen-audio",
-                    RtcAudioSource::Native(source.clone()),
-                )));
+                feed.audio = Some(source.clone());
                 Some(AudioCapture::start_observed(
                     target,
                     move |chunk| {
@@ -226,25 +290,42 @@ impl ScreenShare {
             } else {
                 None
             };
-            Ok((CaptureWorkers { video, audio }, video_track, audio_track))
+            Ok((CaptureWorkers { video, audio }, feed))
         })
         .await??;
 
         let mut tracks = Vec::with_capacity(2);
-        for (track, options) in [(Some(video), video_publish), (audio, audio_publish)] {
-            let Some(track) = track else { continue };
-            if let Err(e) = participant.publish_track(track.clone(), options).await {
-                let rollback = unpublish(participant, &tracks).await;
-                let _ = workers.stop().await;
-                rollback.context(format!("rolling back failed publication ({e})"))?;
-                return Err(e).context("publishing screen share");
+        let mut published = None;
+        if let Some(participant) = participant {
+            let source = feed.subscribe();
+            let video = LocalTrack::Video(LocalVideoTrack::create_video_track(
+                "screen",
+                RtcVideoSource::Native((*source).clone()),
+            ));
+            published = Some(source);
+            let audio = feed.audio.clone().map(|source| {
+                LocalTrack::Audio(LocalAudioTrack::create_audio_track(
+                    "screen-audio",
+                    RtcAudioSource::Native(source),
+                ))
+            });
+            for (track, options) in [(Some(video), video_publish), (audio, audio_publish)] {
+                let Some(track) = track else { continue };
+                if let Err(e) = participant.publish_track(track.clone(), options).await {
+                    let rollback = unpublish(participant, &tracks).await;
+                    let _ = workers.stop().await;
+                    rollback.context(format!("rolling back failed publication ({e})"))?;
+                    return Err(e).context("publishing screen share");
+                }
+                tracks.push(track);
             }
-            tracks.push(track);
         }
         let stats = &workers.video.stats;
         let previous = Mutex::new((Instant::now(), stats.frames.load(Relaxed), stats.bytes.load(Relaxed)));
         Ok(Self {
             workers,
+            feed,
+            _published: published,
             tracks,
             preview,
             ended,
@@ -389,3 +470,6 @@ impl Thumbnailer {
         reader.finish(true)?.context("missing thumbnail readback")
     }
 }
+
+#[cfg(test)]
+mod mesh_test;

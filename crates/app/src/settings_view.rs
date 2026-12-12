@@ -12,6 +12,7 @@ use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::{ActiveTheme, IndexPath, Sizable, h_flex, v_flex};
+use gpui_kit::component::{WindowExt, notification::Notification};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use loopcast_core::room::{Command, RoomClient};
@@ -964,17 +965,38 @@ impl SettingsView {
                 if self.client.state().in_room() {
                     "昵称和服务器地址将在下次加入房间时生效。"
                 } else {
-                    "加入房间时使用的服务器和昵称。"
+                    "P2P 房间只需昵称。Meet 地址仅用于 LiveKit。"
                 },
                 cx,
             ))
-            .child(Self::row("Meet 服务器地址", Input::new(&self.meet), cx))
+            .child(Self::row("LiveKit · Meet 地址", Input::new(&self.meet), cx))
             .children(
                 meet_url(&self.meet.read(cx).value())
                     .err()
+                    .filter(|_| !self.meet.read(cx).value().trim().is_empty())
                     .map(|msg| Self::row("", Self::error(msg, cx), cx)),
             )
             .child(Self::row("昵称", Input::new(&self.name), cx))
+            .child(Self::row(
+                "P2P 邀请链接",
+                h_flex().child(
+                    Button::new("p2p-links")
+                        .small()
+                        .label(if shell::links::enabled() {
+                            "取消关联"
+                        } else {
+                            "用 Loopcast 打开"
+                        })
+                        .tooltip("在 Windows 中关联 loopcast:// 链接，打开后仍需确认加入")
+                        .on_click(cx.listener(|_, _, window, cx| {
+                            if let Err(e) = shell::links::toggle() {
+                                window.push_notification(Notification::error(format!("更新链接关联失败：{e}")), cx);
+                            }
+                            cx.notify();
+                        })),
+                ),
+                cx,
+            ))
             .when(self.name.read(cx).value().trim().is_empty(), |view| {
                 view.child(Self::row(
                     "",

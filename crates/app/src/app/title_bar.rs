@@ -71,6 +71,8 @@ impl LoopcastApp {
                 (Connection::Reconnecting { .. }, _) => (t.warning, "正在重新连接…"),
                 (_, Some(Quality::Poor)) => (t.warning, "语音已连接 · 网络较差"),
                 (_, Some(Quality::Lost)) => (t.danger, "语音已连接 · 网络中断"),
+                _ if s.p2p_invite.is_some() && s.participants.len() == 1 => (t.muted_foreground, "P2P · 等待好友"),
+                _ if s.p2p_invite.is_some() => (t.success, "P2P 房间"),
                 _ => (t.success, "语音已连接"),
             };
             h_flex()

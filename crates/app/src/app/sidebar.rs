@@ -118,7 +118,7 @@ impl LoopcastApp {
                                 div()
                                     .text_xs()
                                     .text_color(t.muted_foreground)
-                                    .child(quality_text(p.quality)),
+                                    .child(p.route.unwrap_or_else(|| quality_text(p.quality))),
                             ),
                     ),
                 )
@@ -217,6 +217,9 @@ impl LoopcastApp {
                                 p.name.clone()
                             }),
                     )
+                    .when_some(p.route.filter(|_| !p.is_local), |row, label| {
+                        row.child(div().text_xs().text_color(t.muted_foreground).child(label))
+                    })
                     .child(status_icons(p, true, cx))
                     .children(quality_icon(p.quality, cx));
                 ListItem::new(key("participant")).py_1().px_1().rounded_md().child(row)

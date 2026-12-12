@@ -1,11 +1,11 @@
-//! `RoomClient`: one LiveKit room session (voice + screen share + chat) driven
+//! `RoomClient`: one P2P or LiveKit room session (voice + screen share + chat) driven
 //! by an actor task on the app's tokio runtime.
 //!
 //! The UI holds a cheap [`RoomClient`] handle: it sends [`Command`]s, drains
 //! [`Event`]s and reads an immutable [`RoomState`] snapshot whenever it is
 //! told the state changed. Nothing here blocks the caller.
 //!
-//! Identity model (docs/DESIGN.md §2): one user = one LiveKit participant with
+//! Each user is one mesh peer or one LiveKit participant with
 //! `Microphone`, `Screenshare` and `ScreenshareAudio` tracks. Microphones are
 //! subscribed automatically; screen shares only while the user watches them.
 
@@ -24,7 +24,9 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
+use crate::p2p;
 use crate::settings::VolumeSettings;
+mod mesh;
 use crate::share::{ScreenShare, ShareEnd, ShareOptions, ShareStats};
 use crate::token;
 use crate::video::VideoInfo;
@@ -74,8 +76,27 @@ impl Default for ClientConfig {
     }
 }
 
+/// An invitation is a bearer capability. Never expose it through Debug or settings.
+#[derive(Clone)]
+pub struct Invitation(pub String);
+impl Invitation {
+    pub fn parse(value: String) -> Option<Self> {
+        p2p::valid_link(&value).then_some(Self(value))
+    }
+}
+impl std::fmt::Debug for Invitation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Invitation([redacted])")
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum Command {
+    P2p {
+        name: String,
+        room: String,
+        invite: Option<Invitation>,
+    },
     Join(JoinRequest),
     Leave,
     SetMuted(bool),
@@ -264,6 +285,7 @@ pub struct ParticipantInfo {
     pub stream_audio: bool,
     pub watched: bool,
     pub quality: Quality,
+    pub route: Option<&'static str>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -286,6 +308,7 @@ impl ShareState {
 /// Immutable snapshot of the client; replaced (never mutated) on change.
 #[derive(Debug, Clone, Default)]
 pub struct RoomState {
+    pub p2p_invite: Option<Invitation>,
     pub connection: Connection,
     pub room: String,
     pub local_identity: String,
@@ -524,6 +547,7 @@ pub fn summarize(
         stream_audio: pubs.iter().any(|p| p.source == TrackSource::ScreenshareAudio),
         watched: false,
         quality,
+        route: None,
     }
 }
 
@@ -776,7 +800,7 @@ enum Internal {
     ShareStarted {
         generation: u64,
         /// The participant it was published as (for cleanup when cancelled).
-        participant: LocalParticipant,
+        participant: Option<LocalParticipant>,
         result: Result<ScreenShare>,
     },
     MicPublished {
@@ -810,6 +834,7 @@ enum Share {
 }
 
 enum Input {
+    Mesh(Option<p2p::Event>),
     Cmd(Option<Command>),
     Room(Option<RoomEvent>),
     Internal(Internal),
@@ -843,6 +868,8 @@ struct Actor {
     /// not on re-joins: chat sends belong to it.
     session_epoch: u64,
     session: Option<Session>,
+    mesh: Option<p2p::Mesh>,
+    chat_serial: u64,
     connection: Connection,
     room_name: String,
     local_identity: String,
@@ -893,6 +920,8 @@ impl Actor {
             generation: 0,
             session_epoch: 0,
             session: None,
+            mesh: None,
+            chat_serial: 0,
             connection: Connection::Idle,
             room_name: String::new(),
             local_identity: String::new(),
@@ -920,12 +949,19 @@ impl Actor {
         loop {
             let input = {
                 let room_events = self.session.as_mut().map(|s| &mut s.events);
+                let mesh = self.mesh.as_mut();
                 let share = match &self.share {
                     Share::Live(s) => Some(s),
                     _ => None,
                 };
                 let rejoin_at = self.rejoin_at;
                 tokio::select! {
+                    event = async {
+                        match mesh {
+                            Some(m) => m.events.recv().await,
+                            None => std::future::pending().await,
+                        }
+                    } => Input::Mesh(event),
                     c = commands.recv() => Input::Cmd(c),
                     e = async { match room_events { Some(rx) => rx.recv().await, None => std::future::pending().await } } => Input::Room(e),
                     Some(m) = self.internal_rx.recv() => Input::Internal(m),
@@ -936,6 +972,8 @@ impl Actor {
             };
             match input {
                 Input::Cmd(None) | Input::Cmd(Some(Command::Shutdown)) => break,
+                Input::Mesh(Some(e)) => self.on_mesh(e),
+                Input::Mesh(None) => self.leave(Some("P2P 连接已关闭".into())),
                 Input::Cmd(Some(c)) => self.on_command(c),
                 Input::Room(Some(e)) => self.on_room_event(e),
                 Input::Room(None) => self.on_disconnected(DisconnectReason::UnknownReason),
@@ -1036,6 +1074,7 @@ impl Actor {
             },
         };
         let state = RoomState {
+            p2p_invite: self.mesh.as_ref().map(|m| Invitation(m.invite.clone())),
             connection: self.connection,
             room: self.room_name.clone(),
             local_identity: self.local_identity.clone(),
@@ -1154,6 +1193,7 @@ impl Actor {
 
     fn on_command(&mut self, cmd: Command) {
         match cmd {
+            Command::P2p { name, room, invite } => self.start_mesh(name, room, invite),
             Command::Join(req) => {
                 if self.target.is_some() {
                     self.leave(None);
@@ -1250,6 +1290,7 @@ impl Actor {
 
     /// Tears the session down. With `error == None` this was the user leaving.
     fn leave(&mut self, error: Option<String>) {
+        self.mesh = None;
         self.target = None;
         self.generation += 1;
         self.session_epoch += 1;
@@ -1757,6 +1798,10 @@ impl Actor {
     }
 
     fn refresh_local(&mut self) {
+        if self.mesh.is_some() {
+            self.refresh_mesh();
+            return;
+        }
         let Some(s) = &self.session else { return };
         let lp = s.room.local_participant();
         let identity = lp.identity().to_string();
@@ -1774,6 +1819,7 @@ impl Actor {
             stream_audio: false,
             watched: false,
             quality: lp.connection_quality().into(),
+            route: None,
         };
         if self.participants.get(&identity) != Some(&info) {
             self.participants.insert(identity, info);
@@ -1791,7 +1837,9 @@ impl Actor {
         }
         // Speaking indicators: our own engine levels react faster than the
         // server's active-speaker updates; use either.
-        if let (Some(v), Some(_)) = (&self.voice, &self.session) {
+        if let Some(v) = &self.voice
+            && (self.session.is_some() || self.mesh.is_some())
+        {
             for p in self.participants.values_mut() {
                 let speaking = if p.is_local {
                     !p.mic_muted
@@ -1864,6 +1912,18 @@ impl Actor {
         if self.watching.contains(&identity) {
             return;
         }
+        if let Some(mesh) = &self.mesh {
+            if let Some(p) = self.participants.get_mut(&identity)
+                && !p.is_local
+                && p.streaming
+                && mesh.watch(&identity, true)
+            {
+                self.watching.begin(&identity);
+                p.watched = true;
+                self.dirty = true;
+            }
+            return;
+        }
         let Some(p) = self.find_remote(&identity) else { return };
         let pubs: Vec<RemoteTrackPublication> = p.track_publications().into_values().collect();
         if !pubs.iter().any(|t| t.source() == TrackSource::Screenshare) {
@@ -1907,6 +1967,14 @@ impl Actor {
         if !self.watching.end(identity) {
             return;
         }
+        if let Some(mesh) = &self.mesh {
+            if unsubscribe {
+                mesh.watch(identity, false);
+            }
+            if let Some(p) = self.participants.get_mut(identity) {
+                p.watched = false;
+            }
+        }
         let k = key(identity, StreamKind::ScreenAudio);
         self.audio_routes.remove(&k);
         if let Some(v) = &self.voice {
@@ -1932,15 +2000,15 @@ impl Actor {
         if !matches!(self.share, Share::Off) {
             return;
         }
-        let Some(s) = &self.session else {
+        let lp = self.session.as_ref().map(|s| s.room.local_participant());
+        if lp.is_none() && (self.mesh.is_none() || self.connection != Connection::Connected) {
             self.emit(Event::Error("尚未连接到房间".into()));
             return;
-        };
-        let lp = s.room.local_participant();
+        }
         let generation = self.generation;
         let tx = self.internal_tx.clone();
         self.rt.spawn(async move {
-            let result = ScreenShare::start(&lp, opts).await;
+            let result = ScreenShare::capture(lp.as_ref(), opts).await;
             let _ = tx.send(Internal::ShareStarted {
                 generation,
                 participant: lp,
@@ -1951,7 +2019,12 @@ impl Actor {
         self.dirty = true;
     }
 
-    fn on_share_started(&mut self, generation: u64, participant: LocalParticipant, result: Result<ScreenShare>) {
+    fn on_share_started(
+        &mut self,
+        generation: u64,
+        participant: Option<LocalParticipant>,
+        result: Result<ScreenShare>,
+    ) {
         let wanted = generation == self.generation && matches!(self.share, Share::Starting);
         match result {
             Ok(share) if wanted => {
@@ -1966,7 +2039,7 @@ impl Actor {
             }
             Ok(share) => {
                 // Cancelled (stop or leave) while starting.
-                self.spawn_cleanup(Some(share), Some(participant), None);
+                self.spawn_cleanup(Some(share), participant, None);
             }
             Err(e) => {
                 if wanted {
@@ -2018,7 +2091,7 @@ impl Actor {
         let text = text.trim().to_string();
         let error = if text.is_empty() {
             Some("消息为空")
-        } else if self.session.is_none() {
+        } else if self.session.is_none() && self.mesh.is_none() {
             Some("尚未连接到房间")
         } else if self.connection != Connection::Connected {
             Some("正在重新连接")
@@ -2031,6 +2104,16 @@ impl Actor {
                 text,
                 error: error.into(),
             });
+            return;
+        }
+        if let Some(mesh) = &self.mesh {
+            if !mesh.chat(id, text.clone()) {
+                self.emit(Event::ChatFailed {
+                    id,
+                    text,
+                    error: "消息过长或连接繁忙".into(),
+                });
+            }
             return;
         }
         let Some(s) = &self.session else { return };

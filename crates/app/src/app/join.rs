@@ -1,4 +1,4 @@
-//! Join screen (Meet addresses and invite links are parsed in `meet_url`).
+//! Create a P2P room, accept an invitation or join a LiveKit server.
 
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::button::{Button, ButtonVariants};
@@ -139,7 +139,42 @@ impl LoopcastApp {
                 )
         }));
 
-        let target_room = self.room_input.read(cx).value().trim().to_string();
+        let p2p = self.p2p;
+        let invited = p2p && self.peer_input.read(cx).value().trim().starts_with("loopcast:");
+        let creating = p2p && !invited;
+        let address = self.peer_input.read(cx).value();
+        let accepted = address
+            .trim()
+            .strip_prefix("loopcast://")
+            .and_then(|s| s.split_once('/'))
+            .and_then(|(addr, _)| addr.parse::<std::net::SocketAddrV4>().ok());
+        let mode = h_flex().gap_1().p_1().rounded_md().bg(t.background).children(
+            [
+                (true, "P2P", "通过 EasyTier 直接连接"),
+                (false, "LiveKit", "使用服务器，可与网页版互通"),
+            ]
+            .into_iter()
+            .map(|(peer, text, tip)| {
+                Button::new(text)
+                    .flex_1()
+                    .small()
+                    .label(text)
+                    .tooltip(tip)
+                    .disabled(connecting)
+                    .when(p2p != peer, |b| b.ghost())
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.p2p = peer;
+                        this.join_error = None;
+                        this.focus_join_field(window, cx);
+                        cx.notify();
+                    }))
+            }),
+        );
+        let target_room = if p2p {
+            String::new()
+        } else {
+            self.room_input.read(cx).value().trim().to_string()
+        };
         let join_row = if connecting {
             h_flex()
                 .gap_2()
@@ -149,7 +184,9 @@ impl LoopcastApp {
                         .flex_1()
                         .loading(true)
                         .disabled(true)
-                        .label(if target_room.is_empty() {
+                        .label(if creating {
+                            "正在创建…".to_string()
+                        } else if target_room.is_empty() {
                             "正在加入…".to_string()
                         } else {
                             format!("正在加入「{target_room}」…")
@@ -187,8 +224,18 @@ impl LoopcastApp {
                     Button::new("join")
                         .primary()
                         .flex_1()
-                        .label(if muted { "静音加入" } else { "开麦加入" })
-                        .tooltip("加入房间（Enter）")
+                        .label(if creating {
+                            "创建房间"
+                        } else if muted {
+                            "静音加入"
+                        } else {
+                            "开麦加入"
+                        })
+                        .tooltip(if creating {
+                            "创建 P2P 房间（Enter）"
+                        } else {
+                            "加入房间（Enter）"
+                        })
                         .on_click(cx.listener(|this, _, window, cx| this.join(window, cx))),
                 )
         };
@@ -207,7 +254,11 @@ impl LoopcastApp {
                 h_flex()
                     .gap_3()
                     .items_center()
-                    .child(div().flex_1().text_xl().font_weight(FontWeight::BOLD).child("加入房间"))
+                    .child(div().flex_1().text_xl().font_weight(FontWeight::BOLD).child(if p2p {
+                        "创建或加入房间"
+                    } else {
+                        "加入房间"
+                    }))
                     .child(
                         Button::new("join-settings")
                             .ghost()
@@ -217,10 +268,41 @@ impl LoopcastApp {
                             .on_click(cx.listener(|this, _, window, cx| this.open_settings(window, cx))),
                     ),
             )
-            .child(server)
+            .child(mode)
+            .when(!p2p, |d| d.child(server))
             .child(field("昵称", &self.name_input))
-            .child(field("房间", &self.room_input))
-            .when(!self.settings.recent_rooms.is_empty(), |d| {
+            .when(p2p && accepted.is_none(), |d| {
+                d.child(field("EasyTier 房间", &self.peer_input))
+            })
+            .when_some(accepted.filter(|_| p2p), |d, addr| {
+                d.child(
+                    h_flex()
+                        .items_center()
+                        .gap_2()
+                        .bg(t.background)
+                        .px_3()
+                        .py_2()
+                        .rounded_md()
+                        .child(small_icon(Lucide::Users, t.muted_foreground))
+                        .child(div().flex_1().text_sm().child(format!("来自 {} 的邀请", addr.ip())))
+                        .child(
+                            Button::new("clear-invite")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Close)
+                                .tooltip("清除邀请")
+                                .disabled(connecting)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.peer_input.update(cx, |i, cx| i.set_value("", window, cx));
+                                    this.join_error = None;
+                                    this.focus_join_field(window, cx);
+                                    cx.notify();
+                                })),
+                        ),
+                )
+            })
+            .when(!p2p, |d| d.child(field("房间", &self.room_input)))
+            .when(!p2p && !self.settings.recent_rooms.is_empty(), |d| {
                 d.child(v_flex().gap_1p5().child(label("最近的房间")).child(chips))
             })
             .children(self.join_error.clone().map(|e| {

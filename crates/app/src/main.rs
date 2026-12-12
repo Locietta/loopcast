@@ -33,6 +33,9 @@ fn main() {
     let activations = match shell::single_instance() {
         Ok(shell::Instance::Primary { activations }) => Some(activations),
         Ok(shell::Instance::Secondary) => {
+            if shell::links::forward().is_err() {
+                warn!("无法转发邀请链接");
+            }
             info!("another instance is running; asked it to show itself");
             return;
         }
@@ -53,6 +56,7 @@ fn main() {
         .expect("tokio runtime");
     let (client, events) = RoomClient::spawn(runtime.handle(), app::client_config(&settings));
     let app_client = client.clone();
+    let invitations = shell::links::listen(runtime.handle());
 
     gpui_kit::application().with_assets(assets::AppAssets).run(move |cx| {
         gpui_kit::init(cx);
@@ -72,7 +76,11 @@ fn main() {
             ..Default::default()
         };
         let task = gpui_kit::open_window(options, cx, move |window, cx| {
-            cx.new(|cx| LoopcastApp::new(app_client, events, settings, app_writer, activations, window, cx))
+            cx.new(|cx| {
+                let mut app = LoopcastApp::new(app_client, events, settings, app_writer, activations, window, cx);
+                app.attach_invites(invitations, window, cx);
+                app
+            })
         });
         cx.spawn(async move |cx| match task.await {
             Ok((handle, _)) => {

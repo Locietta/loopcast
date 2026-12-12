@@ -25,6 +25,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging",
 ] }
 windows.workspace = true
+windows-registry = "0.6"
 # Frame type of gpui's RenderImage (same major as gpui-pre uses).
 image = { version = "0.25", default-features = false }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }

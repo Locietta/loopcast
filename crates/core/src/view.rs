@@ -191,6 +191,10 @@ impl RemoteVideo {
     /// before the last `RemoteVideo` is dropped cannot panic the thread. `_rt`
     /// is kept for the contract.
     pub fn start(track: RemoteVideoTrack, _rt: &tokio::runtime::Handle) -> Self {
+        Self::start_rtc(track.rtc_track())
+    }
+
+    pub(crate) fn start_rtc(track: livekit::webrtc::prelude::RtcVideoTrack) -> Self {
         let mailbox = FrameMailbox::new();
         let shared = Arc::new(Shared {
             thread: OnceLock::new(),
@@ -210,7 +214,7 @@ impl RemoteVideo {
         });
         let (mb, sh) = (mailbox.clone(), shared.clone());
         let spawned = std::thread::Builder::new()
-            .name(format!("loopcast-video-{}", track.sid()))
+            .name(format!("loopcast-video-{}", track.id()))
             .spawn(move || {
                 decode_loop(track, mb, &sh);
                 sh.ended.store(true, Ordering::Release);
@@ -306,8 +310,7 @@ impl Wake for Unpark {
     }
 }
 
-fn decode_loop(track: RemoteVideoTrack, mailbox: FrameMailbox, shared: &Shared) {
-    let rtc = track.rtc_track();
+fn decode_loop(rtc: livekit::webrtc::prelude::RtcVideoTrack, mailbox: FrameMailbox, shared: &Shared) {
     // The default queue keeps only the newest decoded frame, so frames that
     // arrive while we convert replace each other instead of piling up.
     let mut stream = NativeVideoStream::new(rtc.clone());
@@ -338,7 +341,7 @@ fn decode_loop(track: RemoteVideoTrack, mailbox: FrameMailbox, shared: &Shared) 
             Poll::Pending => std::thread::park_timeout(END_POLL),
         }
     }
-    log::debug!("video decode for track {} stopped", track.sid());
+    log::debug!("video decode for track {} stopped", rtc.id());
 }
 
 /// Converts decoded frames to BGRA, recycling pixel buffers of earlier frames

@@ -4613,7 +4613,7 @@ dependencies = [
 
 [[package]]
 name = "loopcast"
-version = "0.2.0"
+version = "0.3.0-dev.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -4630,12 +4630,13 @@ dependencies = [
  "tokio",
  "tray-icon",
  "windows 0.62.2",
+ "windows-registry 0.6.1",
  "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "loopcast-cli"
-version = "0.2.0"
+version = "0.3.0-dev.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -4649,7 +4650,7 @@ dependencies = [
 
 [[package]]
 name = "loopcast-core"
-version = "0.2.0"
+version = "0.3.0-dev.1"
 dependencies = [
  "anyhow",
  "dirs 6.0.0",
@@ -4658,8 +4659,10 @@ dependencies = [
  "log",
  "parking_lot",
  "reqwest 0.13.5",
+ "ring",
  "rtrb",
  "serde",
+ "serde_json",
  "tempfile",
  "tokio",
  "toml 1.2.3+spec-1.1.0",

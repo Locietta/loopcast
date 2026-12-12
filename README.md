@@ -1,21 +1,36 @@
 # loopcast
 
-自建 [LiveKit](https://livekit.io) 上的语音频道 + 屏幕直播桌面客户端（Windows）。为朋友之间开黑、看直播、开远程会议而写，用来替代 Discord / QQ 的语音和共享屏幕；与浏览器端 [LiveKit Meet](https://github.com/livekit-examples/meet) 互通。
+Windows 语音和屏幕共享客户端。朋友在同一个 [EasyTier](https://www.easytier.cn/) 内网时，可以用 P2P 房间直接通话和看直播。需要浏览器用户加入时，切换到自建 [LiveKit](https://livekit.io) 房间，与 [LiveKit Meet](https://github.com/livekit-examples/meet) 互通。
 
-*Discord-style voice channels and Go Live screen sharing on your own LiveKit server. Rust + GPUI, hardware H.264 (NVENC / AMF / Quick Sync via Media Foundation), WebRTC audio processing, WASAPI per-process loopback.*
+*Voice chat and on-demand screen sharing over EasyTier or a self-hosted LiveKit server. Rust + GPUI, hardware H.264, WebRTC, WASAPI per-process audio.*
 
 ## 功能
 
 - **语音**支持语音激活和常开，可调阈值、输入增益、回声消除、降噪及自动增益。支持麦克风自测和设备热切换。
 - **共享**可选屏幕或窗口，支持 720p、1080p 的 30 / 60 帧预设及原始分辨率（最高 1440p60）。使用显卡硬件编码，所选窗口关闭时自动停止。
 - **观看**支持网格、聚焦、全屏和无边框独立窗口。只订阅主动观看的直播。独立窗口可拖动画面移动，缩放时保持比例，悬停显示置顶、统计和全屏等控件。
-- **房间**支持邀请链接、文字聊天、自动重连和托盘驻留。浏览器用户可从 Meet 网页加入。设置自动保存在 %APPDATA% 下的 loopcast 目录。
+- **房间**支持邀请链接、文字聊天、断线重试和托盘驻留。LiveKit 房间支持网页端。设置自动保存在 %APPDATA% 下的 loopcast 目录。
 
 ## 使用
 
+**2026-12-12**　P2P 已加入 `0.3.0-dev.1` 开发版，需使用本版客户端。已发布的 `v0.2.0` 只支持 LiveKit。开发版可按下方「构建」说明编译。
+
 从 [GitHub Releases](https://github.com/Locietta/loopcast/releases/latest) 下载 Windows x64 的 ZIP，解压后运行 `loopcast.exe`。程序未签名，可用 PowerShell 的 `Get-FileHash 文件名.zip -Algorithm SHA256` 与发布页上 ZIP 旁的 SHA-256 核对。
 
-1. 粘贴邀请链接，或填写服务器和房间。输入昵称，点麦克风图标选择「静音加入」或「开麦加入」。回车和最近房间都使用这个选择。
+### 选择房间
+
+- **P2P（默认）**　双方先连接 EasyTier，确保 Windows 中有名称包含 EasyTier 的虚拟网卡，且 IPv4 地址在同一子网。仅有 SOCKS5 代理无法使用此模式。填写昵称，房间名可留空，点「创建房间」。点「复制邀请链接」，把链接私发给朋友。同名新建会创建独立房间。
+- **加入 P2P**　将 `loopcast://` 邀请粘贴到「EasyTier 房间」，确认昵称和麦克风状态，再点加入。可选「设置 → 常规 → P2P 邀请链接 → 用 Loopcast 打开」，允许 Windows 在点击链接时打开加入页。移动程序后需重新关联。链接含入房密钥，请勿公开。客户端不会将它写入最近房间。
+- **邀请人离开**　已互连的其他成员可继续通话、聊天和共享。原链接指向邀请人的客户端，离开后请让任一在线成员重新复制链接。所有人离开后房间结束。
+- **LiveKit**　选择 LiveKit，粘贴 Meet 邀请，或填写服务器地址和房间。已有的服务器与最近房间记录保留在此模式下。两种房间独立，不能互通。
+
+P2P 无需专用媒体服务器。EasyTier 打洞失败时仍可能走中继。成员旁的「直连」「中继」来自 `easytier-cli.exe -o json peer`。可把该程序放在 Loopcast 旁边、加入 PATH，或用 `LOOPCAST_EASYTIER_CLI` 指定绝对路径。查不到时显示「P2P」，不推测实际线路。若无法连接，请确认 EasyTier 互通，且 Windows 防火墙允许此程序在虚拟网卡上接收 TCP 信令和 UDP 媒体。
+
+只给点了观看的人发送画面和设备声音。视频只编码一次，每位观众占用一份上行带宽。例如 6 Mbps 的直播有 3 位观众时，视频上行约 18 Mbps，另需音频和协议开销。P2P 适合小群体，单个客户端最多连接 16 位其他成员。上行不足或观众较多时建议选 LiveKit。
+
+### 通话与共享
+
+1. 点击麦克风图标选择入房时是否静音，按回车使用当前选择。
 2. 麦克风控制发言。耳机静音同时暂停收听和发言，恢复收听时保留原来的麦克风静音状态。两个操作都可以在「设置 → 快捷键」中绑定。
 3. 点「共享屏幕」，选来源、画质和声音。下次共享会记住画质，码率和编码器在「设置 → 直播 → 高级编码设置」中。
 4. 点直播卡片直接观看。聚焦时成员列表自动缩为头像栏，可手动展开。双击画面或按 F11 切换全屏，Esc 逐级退出。移动鼠标可显示控件。从画面右上角或成员头像分别调整语音和直播音量（0–200%，按昵称记住）。
@@ -32,7 +47,7 @@
 
 整屏共享可选系统声音或不共享声音。系统声音会排除此客户端播放的房间语音和正在观看的直播。若另开浏览器加入语音，浏览器声音仍可能被系统声音采集。扬声器外放经过麦克风产生的回声由「设置 → 语音 → 消除扬声器回声」处理。
 
-命令行版 `loopcast-cli` 用于诊断和无界面推流：
+命令行版 `loopcast-cli` 用于诊断和 LiveKit 无界面推流：
 
 ```powershell
 loopcast-cli list                                    # 列出屏幕、窗口、硬件编码器
@@ -49,7 +64,7 @@ Meet 地址用 `--meet` 或环境变量 `LOOPCAST_MEET_URL` 指定。
 
 - Windows 10 2004 或更新（按进程采集声音需要）；无边框采集需要 Windows 11。
 - 有 H.264 硬件编码器的显卡（NVIDIA GTX 600 以后、AMD、Intel 核显基本都有）。
-- 一个 LiveKit 服务器和一个提供 `/api/connection-details` 的 LiveKit Meet 站点。loopcast 从那里拿令牌，本身不保存任何密钥。令牌需要带 `canUpdateOwnMetadata` 才能广播耳机静音状态（没有也能用，只是别人看不到耳机静音图标）。
+- 仅 LiveKit 模式需要一个 LiveKit 服务器和一个提供 `/api/connection-details` 的 LiveKit Meet 站点。loopcast 从那里拿令牌，本身不保存任何密钥。令牌需要带 `canUpdateOwnMetadata` 才能广播耳机静音状态（没有也能用，只是别人看不到耳机静音图标）。
 
 ## 构建
 
@@ -86,6 +101,21 @@ LiveKit 的 libwebrtc 使用静态 CRT，仓库里的 `.cargo/config.toml` 已�
 | `crates/core` | 采集、编码、语音引擎、远端解码、房间客户端（`RoomClient`）、设置 |
 | `crates/cli` | `loopcast-cli` |
 | `crates/app` | `loopcast`，[GPUI](https://www.gpui.rs) + [GPUI Kit](https://github.com/longbridge/gpui-kit) 界面 |
+
+## P2P 验证（2026-12-12）
+
+已在一台 Windows 电脑的 EasyTier 网卡上运行多个独立客户端实例。三方建立语音连接，两名观众分别解码同一份合成 H.264 画面、麦克风音频和设备音频。创建者离开后画面和文字聊天继续，剩余成员邀请新成员成功。另测了静音入房、耳机静音同步、退房清理、错误邀请和进程间链接转发。桌面测试只采集测试程序自身窗口，另一客户端成功解码 1068×720 画面，停止共享后可用对方的邀请重新入房。另用模拟画面验证网格、聚焦和全屏。未验证跨机器 NAT、中继性能及真实多人听感。
+
+以下测试需要 EasyTier 虚拟网卡。`three_peers` 另需带 libx264 的 FFmpeg，测试信号在内存中生成。`mesh_client_lifecycle` 使用本机音频设备并静音加入。`native_mesh` 还需要 Windows 桌面和硬件 H.264 编码器，使用独立测试配置。
+
+```powershell
+cargo test --locked -p loopcast-core voice_pair -- --ignored
+cargo test --locked -p loopcast-core three_peers -- --ignored
+cargo test --locked -p loopcast-core mesh_client_lifecycle -- --ignored
+$env:LOOPCAST_DEV_PROFILE = 'p2p-smoke'
+cargo test --locked -p loopcast --bin loopcast native_mesh -- --ignored
+Remove-Item Env:LOOPCAST_DEV_PROFILE
+```
 
 ## 音频验证（2026-12-12）
 

@@ -75,6 +75,8 @@ pub struct LoopcastApp {
     /// Root focus target (Esc: cancel joining / leave focus mode).
     focus_handle: FocusHandle,
 
+    p2p: bool,
+    peer_input: Entity<InputState>,
     meet_input: Entity<InputState>,
     name_input: Entity<InputState>,
     room_input: Entity<InputState>,
@@ -91,6 +93,7 @@ pub struct LoopcastApp {
     /// Identity whose stream fills the stage.
     focus: Option<String>,
     sidebar_collapsed: Option<bool>,
+    hovered_stream: Option<String>,
     video_controls_until: Option<Instant>,
     volume_open: Option<String>,
     sliders: HashMap<String, VolumeSliders>,
@@ -167,13 +170,14 @@ impl LoopcastApp {
                     .default_value(value)
             })
         };
+        let peer_input = input("", "粘贴邀请链接，或输入新房间名", window, cx);
         let meet_input = input(&settings.meet_url, "https://meet.example.com 或邀请链接", window, cx);
         let name_input = input(&settings.display_name, "在房间里显示的名字", window, cx);
         let room_input = input(&settings.last_room, "房间名，或粘贴邀请链接", window, cx);
         let chat = cx.new(|cx| ChatPanel::new(client.clone(), settings.ui.chat_open, window, cx));
 
         let mut subscriptions = Vec::new();
-        for input in [&meet_input, &name_input, &room_input] {
+        for input in [&meet_input, &name_input, &room_input, &peer_input] {
             subscriptions.push(cx.subscribe_in(input, window, Self::on_join_input));
         }
         subscriptions.push(
@@ -270,6 +274,8 @@ impl LoopcastApp {
             writer,
             state: Arc::default(),
             focus_handle: cx.focus_handle(),
+            p2p: true,
+            peer_input,
             meet_input,
             name_input,
             room_input,
@@ -281,6 +287,7 @@ impl LoopcastApp {
             preview: None,
             focus: None,
             sidebar_collapsed: None,
+            hovered_stream: None,
             video_controls_until: None,
             volume_open: None,
             sliders: HashMap::new(),
@@ -311,6 +318,7 @@ impl LoopcastApp {
         }
         // Debug builds: `LOOPCAST_DEV_AUTOJOIN=<room>` joins right away (UI testing).
         if let Some(room) = dev_env("LOOPCAST_DEV_AUTOJOIN") {
+            this.p2p = false;
             this.room_input.update(cx, |i, cx| i.set_value(room, window, cx));
             this.join(window, cx);
         }
@@ -335,6 +343,26 @@ impl LoopcastApp {
                 }
             }
         })
+    }
+
+    pub fn attach_invites(
+        &mut self,
+        rx: futures::channel::mpsc::UnboundedReceiver<loopcast_core::room::Invitation>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self._tasks.push(Self::drain(rx, window, cx, |this, link, window, cx| {
+            this.show_window(window, cx);
+            if this.is_joining() || this.state.in_room() {
+                window.push_notification(Notification::warning("请先离开当前房间，再打开邀请链接"), cx);
+                return;
+            }
+            this.p2p = true;
+            this.join_error = None;
+            this.peer_input.update(cx, |i, cx| i.set_value(link.0, window, cx));
+            this.focus_join_field(window, cx);
+            cx.notify();
+        }));
     }
 
     fn drain_events(mut rx: UnboundedReceiver<Event>, window: &mut Window, cx: &mut Context<Self>) -> Task<()> {
@@ -515,7 +543,11 @@ impl LoopcastApp {
             Event::Joined { room } => {
                 info!("joined {room}");
                 self.join_error = None;
-                self.settings.remember_room(&room);
+                if !self.p2p {
+                    self.settings.remember_room(&room);
+                } else {
+                    self.peer_input.update(cx, |i, cx| i.set_value("", window, cx));
+                }
                 self.save_settings(cx);
                 self.dev_after_join(window, cx);
             }
@@ -621,6 +653,9 @@ impl LoopcastApp {
             Event::ShareStats(_) => {}
             Event::Error(e) => window.push_notification(Notification::error(e), cx),
             Event::Notice(e) => window.push_notification(Notification::warning(e), cx),
+        }
+        if self.hovered_stream.as_ref().is_some_and(|id| !self.is_stream_tile(id)) {
+            self.hovered_stream = None;
         }
         if self.volume_open != self.focus {
             self.volume_open = None;
@@ -871,7 +906,20 @@ impl LoopcastApp {
             InputEvent::Change => {
                 let value = input.read(cx).value().to_string();
                 if *input != self.name_input {
-                    self.take_invite(&value, window, cx);
+                    if value.trim().starts_with("loopcast://") {
+                        self.p2p = true;
+                        if *input != self.peer_input {
+                            self.peer_input
+                                .update(cx, |i, cx| i.set_value(value.trim().to_owned(), window, cx));
+                            input.update(cx, |i, cx| i.set_value("", window, cx));
+                        }
+                        self.focus_join_field(window, cx);
+                    } else if (!self.p2p && *input != self.peer_input)
+                        || (*input == self.peer_input && value.trim().starts_with("http"))
+                    {
+                        self.take_invite(&value, window, cx);
+                    }
+                    cx.notify();
                 }
                 if self.join_error.take().is_some() {
                     cx.notify();
@@ -884,6 +932,7 @@ impl LoopcastApp {
     /// A pasted invite link fills both the server and the room.
     fn take_invite(&mut self, value: &str, window: &mut Window, cx: &mut Context<Self>) {
         if let Some((meet, room)) = join::parse_invite(value) {
+            self.p2p = false;
             self.meet_input.update(cx, |i, cx| i.set_value(meet, window, cx));
             self.room_input.update(cx, |i, cx| i.set_value(room, window, cx));
             self.room_input.update(cx, |i, cx| i.focus(window, cx));
@@ -894,7 +943,11 @@ impl LoopcastApp {
     /// Puts the cursor where the user most likely types next.
     fn focus_join_field(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let empty = |i: &Entity<InputState>, cx: &App| i.read(cx).value().trim().is_empty();
-        let target = if self.editing_server && empty(&self.meet_input, cx) {
+        let target = if self.p2p && self.peer_input.read(cx).value().trim().starts_with("loopcast://") {
+            &self.name_input
+        } else if self.p2p && !empty(&self.name_input, cx) {
+            &self.peer_input
+        } else if !self.p2p && self.editing_server && empty(&self.meet_input, cx) {
             &self.meet_input
         } else if empty(&self.name_input, cx) {
             &self.name_input
@@ -915,6 +968,32 @@ impl LoopcastApp {
             return;
         }
         let read = |i: &Entity<InputState>, cx: &App| i.read(cx).value().trim().to_string();
+        if self.p2p {
+            let name = read(&self.name_input, cx);
+            if name.is_empty() {
+                self.join_error = Some("请填写昵称".into());
+                self.focus_join_field(window, cx);
+                cx.notify();
+                return;
+            }
+            let raw = read(&self.peer_input, cx);
+            let (room, invite) = if raw.starts_with("loopcast://") {
+                (String::new(), Some(loopcast_core::room::Invitation(raw)))
+            } else if raw.contains("://") || raw.starts_with("loopcast:") {
+                self.join_error = Some("邀请链接无效，请重新复制".into());
+                cx.notify();
+                return;
+            } else if raw.is_empty() {
+                (format!("{name}的房间"), None)
+            } else {
+                (raw, None)
+            };
+            self.join_error = None;
+            self.settings.display_name = name.clone();
+            self.save_settings(cx);
+            self.begin_join(Command::P2p { name, room, invite }, window, cx);
+            return;
+        }
         let mut room = read(&self.room_input, cx);
         let mut meet_raw = read(&self.meet_input, cx);
         if let Some((m, r)) = join::parse_invite(&room) {
@@ -952,14 +1031,22 @@ impl LoopcastApp {
         self.settings.meet_url = meet.clone();
         self.settings.display_name = name.clone();
         self.save_settings(cx);
+        self.begin_join(
+            Command::Join(loopcast_core::room::JoinRequest {
+                meet_url: meet,
+                room,
+                name,
+            }),
+            window,
+            cx,
+        );
+    }
+
+    fn begin_join(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
         // Queue mute before Join so the publication starts in the selected state.
         self.client.send(Command::SetDeafened(false));
         self.client.send(Command::SetMuted(self.settings.ui.join_muted));
-        self.client.send(Command::Join(loopcast_core::room::JoinRequest {
-            meet_url: meet,
-            room,
-            name,
-        }));
+        self.client.send(command);
         self.joining = true;
         // Esc cancels while connecting (the inputs are disabled meanwhile).
         window.focus(&self.focus_handle, cx);
@@ -987,9 +1074,14 @@ impl LoopcastApp {
     // -- room actions -------------------------------------------------------------
 
     fn copy_invite(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let url = invite_url(&self.settings.meet_url, &self.state.room);
-        cx.write_to_clipboard(ClipboardItem::new_string(url.clone()));
-        window.push_notification(Notification::success(url).title("邀请链接已复制"), cx);
+        let url = self
+            .state
+            .p2p_invite
+            .as_ref()
+            .map(|i| i.0.clone())
+            .unwrap_or_else(|| invite_url(&self.settings.meet_url, &self.state.room));
+        cx.write_to_clipboard(ClipboardItem::new_string(url));
+        window.push_notification(Notification::success("邀请链接已复制"), cx);
         let id = self.invite_copied.map_or(0, |n| n + 1);
         self.invite_copied = Some(id);
         cx.spawn(async move |this, cx| {

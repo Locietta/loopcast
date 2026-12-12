@@ -19,6 +19,8 @@ mod accelerator;
 mod hotkeys;
 #[path = "shell/instance.rs"]
 mod instance;
+#[path = "shell/links.rs"]
+pub mod links;
 #[path = "shell/logging.rs"]
 mod logging;
 #[path = "shell/tray.rs"]

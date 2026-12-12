@@ -261,6 +261,9 @@ impl VoiceEngine {
         Shared::device_ok(&s.render_failed, &s.rendered)
     }
     pub fn add_remote(&self, key: PlaybackKey, track: RemoteAudioTrack) {
+        self.add_rtc(key, track.rtc_track());
+    }
+    pub(crate) fn add_rtc(&self, key: PlaybackKey, track: livekit::webrtc::prelude::RtcAudioTrack) {
         self.0.state.mixer.lock().add(key, track, &self.0.rt);
     }
     pub fn remove_remote(&self, key: &PlaybackKey) {
