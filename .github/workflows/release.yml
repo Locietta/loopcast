@@ -1,38 +1,76 @@
 name: Windows release
 on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Version to rehearse (e.g. v0.2.0)
+        required: true
+        type: string
   push:
     tags: ['v*']
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  release:
+  ci:
+    if: github.event_name == 'workflow_dispatch'
+    uses: ./.github/workflows/ci.yml
+
+  package:
+    if: github.event_name == 'workflow_dispatch'
     runs-on: windows-latest
+    env:
+      TAG: ${{ inputs.tag }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
+      - name: Check version and notes
+        run: ./scripts/release.ps1 -Tag $env:TAG
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --locked --release -p loopcast -p loopcast-cli
-      - name: Package binaries and licenses
-        shell: pwsh
-        run: |
-          $archive = "loopcast-$env:GITHUB_REF_NAME-windows-x64.zip"
-          $files = 'target/release/loopcast.exe', 'target/release/loopcast-cli.exe', 'README.md', 'LICENSE-MIT', 'LICENSE-APACHE'
-          $sdkLicense = Get-ChildItem target/release/build -Filter LICENSE.md -Recurse |
-            Where-Object { $_.Directory.Name -eq 'win-x64-release' } | Select-Object -First 1
-          if (!$sdkLicense) { throw "Missing license from the WebRTC prebuilt" }
-          $files += $sdkLicense.FullName
-          Compress-Archive -LiteralPath $files -DestinationPath $archive
-          "ARCHIVE=$archive" >> $env:GITHUB_ENV
-      - name: Publish archive
-        shell: pwsh
+      - name: Package, extract and test binaries
+        run: ./scripts/release.ps1 -Tag $env:TAG -Mode Package
+      - uses: actions/upload-artifact@v7
+        with:
+          name: loopcast-${{ inputs.tag }}-windows-x64
+          path: target/dist/*.zip*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
+  publish:
+    if: github.event_name == 'push'
+    runs-on: windows-latest
+    permissions:
+      actions: read
+      contents: write
+    env:
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check tag and notes
+        run: ./scripts/release.ps1 -Tag $env:TAG
+      # The entire manual run must have passed, including its reusable Windows CI job.
+      - name: Fetch the tested bundle for this commit
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          gh release view "$env:GITHUB_REF_NAME" --json tagName *> $null
-          if ($LASTEXITCODE -eq 0) {
-            gh release upload "$env:GITHUB_REF_NAME" "$env:ARCHIVE" --clobber
-          } else {
-            gh release create "$env:GITHUB_REF_NAME" "$env:ARCHIVE" --verify-tag --generate-notes
-          }
+          $sha = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot resolve tagged commit' }
+          $run = gh run list --repo $env:GITHUB_REPOSITORY --workflow release.yml --event workflow_dispatch --branch main --commit $sha --status success --limit 1 --json databaseId --jq '.[0].databaseId'
+          if ($LASTEXITCODE -ne 0 -or !$run) { throw "No successful dry run on main for $sha" }
+          Write-Host "Publishing from dry run $run at $sha"
+          gh run download $run --repo $env:GITHUB_REPOSITORY --name "loopcast-$env:TAG-windows-x64" --dir target/dist
+      - name: Verify SHA-256
+        run: ./scripts/release.ps1 -Tag $env:TAG -Mode Verify
+      - name: Publish the verified ZIP and checksum
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $zip = "target/dist/loopcast-$env:TAG-windows-x64.zip"
+          gh release create $env:TAG $zip "$zip.sha256" --repo $env:GITHUB_REPOSITORY --verify-tag --title "loopcast $env:TAG" --notes-file "release-notes/$env:TAG.md"

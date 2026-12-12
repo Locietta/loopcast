@@ -13,6 +13,8 @@
 
 ## 使用
 
+从 [GitHub Releases](https://github.com/Locietta/loopcast/releases/latest) 下载 Windows x64 的 ZIP，解压后运行 `loopcast.exe`。程序未签名，可用 PowerShell 的 `Get-FileHash 文件名.zip -Algorithm SHA256` 与同名的 `.zip.sha256` 文件核对。
+
 1. 粘贴邀请链接，或填写服务器和房间。输入昵称，点麦克风图标选择「静音加入」或「开麦加入」。回车和最近房间都使用这个选择。
 2. 麦克风控制发言。耳机静音同时暂停收听和发言，恢复收听时保留原来的麦克风静音状态。两个操作都可以在「设置 → 快捷键」中绑定。
 3. 点「共享屏幕」，选来源、画质和声音。下次共享会记住画质，码率和编码器在「设置 → 直播 → 高级编码设置」中。
@@ -58,7 +60,13 @@ cargo build --release
 # target\release\loopcast.exe、target\release\loopcast-cli.exe
 ```
 
-LiveKit 的 libwebrtc 使用静态 CRT，仓库里的 `.cargo/config.toml` 已经为 MSVC 打开了 `+crt-static`。推送 `v*` 标签时 GitHub Actions 会打包 zip 发布。
+LiveKit 的 libwebrtc 使用静态 CRT，仓库里的 `.cargo/config.toml` 已经为 MSVC 打开了 `+crt-static`。
+
+### 发布流程（2026-12-12）
+
+1. 更新工作区版本、`Cargo.lock` 和 `release-notes/v版本号.md`，提交到 `main`。
+2. 在 GitHub Actions 的 **Windows release** 中选择 `main`，填入标签（如 `v0.2.0`）并手动运行。也可执行 `gh workflow run release.yml --ref main -f tag=v0.2.0`。这一步只试打包，运行格式检查、Clippy、全目标构建和测试，另行构建发布版、检查解压内容和命令行版本。
+3. 确认整次运行通过，下载产物并核对 ZIP 和 SHA-256。在 14 天保留期内，给这次运行的**确切提交**打标签并推送。发布任务核对版本和校验值后，将该提交最近一次成功试打包的原始 ZIP 和校验文件上传到 GitHub Releases。缺少匹配的成功试运行或产物时，发布会失败。
 
 ## 实现
 

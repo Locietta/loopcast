@@ -4613,7 +4613,7 @@ dependencies = [
 
 [[package]]
 name = "loopcast"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -4635,7 +4635,7 @@ dependencies = [
 
 [[package]]
 name = "loopcast-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -4649,7 +4649,7 @@ dependencies = [
 
 [[package]]
 name = "loopcast-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "dirs 6.0.0",
