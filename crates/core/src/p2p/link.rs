@@ -1,12 +1,12 @@
 //! One authenticated TCP signaling link per participant pair. Media is WebRTC.
 use super::{
     Event, Local, Update,
-    rtc::Call,
+    rtc::{Call, Description},
     wire::{Cipher, Message},
 };
 use anyhow::{Result, bail, ensure};
 use livekit::webrtc::{audio_source::native::NativeAudioSource, prelude::*};
-use std::{net::SocketAddrV4, time::Duration};
+use std::{net::SocketAddrV4, pin::Pin, time::Duration};
 use tokio::{
     net::TcpStream,
     sync::{mpsc, watch},
@@ -23,6 +23,29 @@ pub(super) struct Link {
     pub mic: NativeAudioSource,
     pub updates: mpsc::Sender<Update>,
     pub local: watch::Receiver<Local>,
+    pub subscription: watch::Receiver<bool>,
+}
+
+// Poll screen setup alongside voice and signaling. Replacing a job drops its
+// unfinished Call, including when the remote stops watching during ICE gathering.
+type Setup<T> = Pin<Box<dyn Future<Output = (u64, Result<T>)> + Send>>;
+type Sending = (Call, Option<Description>);
+type Receiving = (Call, mpsc::UnboundedReceiver<MediaStreamTrack>, Description);
+
+fn setup<T: 'static>(n: u64, work: impl Future<Output = Result<T>> + Send + 'static) -> Setup<T> {
+    Box::pin(async move {
+        let result = timeout(Duration::from_secs(8), work)
+            .await
+            .unwrap_or_else(|e| Err(e.into()));
+        (n, result)
+    })
+}
+
+async fn complete<T>(job: &mut Option<Setup<T>>) -> (u64, Result<T>) {
+    match job {
+        Some(f) => f.await,
+        None => std::future::pending().await,
+    }
 }
 
 enum Input {
@@ -31,6 +54,9 @@ enum Input {
     Screen(MediaStreamTrack),
     Local,
     Command(Message),
+    Subscription,
+    SendReady(u64, Result<Sending>),
+    ReceiveReady(u64, Result<Receiving>),
     Remote(Message),
 }
 
@@ -63,14 +89,16 @@ impl Link {
         };
         let send = |m| out.try_send(m).map_err(|_| anyhow::anyhow!("连接拥塞"));
         let factory = self.factory;
-        let call = || Call::new(&factory, *me.ip(), *peer.ip());
         let media = async {
-            let voice = call()?;
+            let voice = Call::new(&factory, *me.ip(), *peer.ip())?;
             let mut mic = voice.tracks();
             voice.voice(&factory, self.mic)?;
             let mut incoming_screen: Option<(Call, mpsc::UnboundedReceiver<MediaStreamTrack>)> = None;
             let mut sending: Option<(u64, Call)> = None;
             let mut request = None;
+            let mut serial = 0;
+            let mut outgoing_setup = None;
+            let mut incoming_setup = None;
             let mut local = self.local.borrow_and_update().clone();
             send(Message::Status(local.status.clone()))?;
             if me < peer {
@@ -89,6 +117,9 @@ impl Link {
                             None => std::future::pending().await,
                         }
                     } => Input::Screen(track),
+                    (n, result) = complete(&mut outgoing_setup) => Input::SendReady(n, result),
+                    (n, result) = complete(&mut incoming_setup) => Input::ReceiveReady(n, result),
+                    changed = self.subscription.changed() => { changed?; Input::Subscription },
                     changed = self.local.changed() => { changed?; Input::Local },
                     Some(cmd) = commands.recv() => Input::Command(cmd),
                     Some(msg) = incoming.recv() => Input::Remote(msg),
@@ -113,6 +144,7 @@ impl Link {
                                 request = request.map(|(n, _)| (n, Instant::now()));
                             } else if Instant::now().duration_since(start) > Duration::from_secs(12) {
                                 request = None;
+                                incoming_setup = None;
                                 incoming_screen = None;
                                 send(Message::StopWatching)?;
                                 emit(Event::WatchFailed(id.clone()))?;
@@ -128,24 +160,54 @@ impl Link {
                     Input::Local => {
                         let next = self.local.borrow_and_update().clone();
                         if next.stream_id != local.stream_id {
+                            outgoing_setup = None;
                             sending = None;
                         }
                         local = next;
                         send(Message::Status(local.status.clone()))?;
                     }
-                    Input::Command(cmd) => {
-                        match cmd {
-                            Message::Watch(n) => {
-                                request = Some((n, Instant::now()));
-                                incoming_screen = None;
-                            }
-                            Message::StopWatching => {
-                                request = None;
-                                incoming_screen = None;
-                            }
-                            _ => {}
+                    Input::Command(cmd) => send(cmd)?,
+                    Input::Subscription => {
+                        incoming_setup = None;
+                        incoming_screen = None;
+                        if *self.subscription.borrow_and_update() {
+                            serial += 1;
+                            request = Some((serial, Instant::now()));
+                            send(Message::Watch(serial))?;
+                        } else {
+                            request = None;
+                            send(Message::StopWatching)?;
                         }
-                        send(cmd)?;
+                    }
+                    Input::SendReady(n, result) => {
+                        outgoing_setup = None;
+                        match result {
+                            Ok((screen, offer)) => {
+                                if let Some(offer) = offer {
+                                    send(Message::ScreenOffer(n, offer))?;
+                                }
+                                sending = Some((n, screen));
+                            }
+                            Err(e) => {
+                                log::debug!("P2P screen sender setup failed: {e}");
+                                send(Message::ScreenFailed(n))?;
+                            }
+                        }
+                    }
+                    Input::ReceiveReady(n, result) => {
+                        incoming_setup = None;
+                        match result {
+                            Ok((screen, tracks, answer)) => {
+                                send(Message::ScreenAnswer(n, answer))?;
+                                incoming_screen = Some((screen, tracks));
+                            }
+                            Err(e) => {
+                                log::debug!("P2P screen receiver setup failed: {e}");
+                                request = None;
+                                send(Message::StopWatching)?;
+                                emit(Event::WatchFailed(id.clone()))?;
+                            }
+                        }
                     }
                     Input::Remote(msg) => match msg {
                         Message::Ping => {}
@@ -157,6 +219,7 @@ impl Link {
                         }
                         Message::Status(status) => {
                             if !status.sharing {
+                                incoming_setup = None;
                                 incoming_screen = None;
                                 request = None;
                             }
@@ -176,29 +239,49 @@ impl Link {
                         }
                         Message::VoiceAnswer(answer) => voice.apply(answer, SdpType::Answer).await?,
                         Message::Watch(n) => {
-                            if let Some(feed) = &local.feed {
-                                let mut screen = call()?;
-                                screen.screen(&factory, feed)?;
-                                send(Message::ScreenOffer(n, screen.offer().await?))?;
-                                sending = Some((n, screen));
+                            sending = None;
+                            outgoing_setup = None;
+                            if let Some(feed) = local.feed.clone() {
+                                let factory = factory.clone();
+                                outgoing_setup = Some(setup(n, async move {
+                                    let mut screen = Call::new(&factory, *me.ip(), *peer.ip())?;
+                                    screen.screen(&factory, &feed)?;
+                                    let offer = screen.offer().await?;
+                                    Ok((screen, Some(offer)))
+                                }));
                             } else {
                                 send(Message::Status(local.status.clone()))?;
                             }
                         }
-                        Message::StopWatching => sending = None,
+                        Message::StopWatching => {
+                            outgoing_setup = None;
+                            sending = None;
+                        }
                         Message::ScreenOffer(n, offer) => {
                             if request.is_some_and(|(wanted, _)| wanted == n) {
-                                let screen = call()?;
-                                let tracks = screen.tracks();
-                                send(Message::ScreenAnswer(n, screen.answer(offer).await?))?;
-                                incoming_screen = Some((screen, tracks));
+                                let factory = factory.clone();
+                                incoming_setup = Some(setup(n, async move {
+                                    let screen = Call::new(&factory, *me.ip(), *peer.ip())?;
+                                    let tracks = screen.tracks();
+                                    let answer = screen.answer(offer).await?;
+                                    Ok((screen, tracks, answer))
+                                }));
                             }
                         }
                         Message::ScreenAnswer(n, answer) => {
-                            if let Some((sent, screen)) = &sending
-                                && n == *sent
-                            {
-                                screen.apply(answer, SdpType::Answer).await?;
+                            if let Some((_, screen)) = sending.take_if(|(sent, _)| n == *sent) {
+                                outgoing_setup = Some(setup(n, async move {
+                                    screen.apply(answer, SdpType::Answer).await?;
+                                    Ok((screen, None))
+                                }));
+                            }
+                        }
+                        Message::ScreenFailed(n) => {
+                            if request.is_some_and(|(wanted, _)| wanted == n) {
+                                incoming_setup = None;
+                                incoming_screen = None;
+                                request = None;
+                                emit(Event::WatchFailed(id.clone()))?;
                             }
                         }
                     },

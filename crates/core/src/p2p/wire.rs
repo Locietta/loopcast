@@ -64,6 +64,7 @@ pub(super) enum Message {
     StopWatching,
     ScreenOffer(u64, Description),
     ScreenAnswer(u64, Description),
+    ScreenFailed(u64),
     Chat(u64, String),
     Ack(u64),
     Ping,

@@ -11,6 +11,7 @@ use livekit::webrtc::{audio_source::native::NativeAudioSource, prelude::*};
 use std::{
     collections::{HashMap, HashSet},
     net::{SocketAddr, SocketAddrV4},
+    sync::Arc,
     time::Duration,
 };
 use tokio::{
@@ -63,16 +64,35 @@ enum Update {
     Members(SocketAddrV4, Vec<SocketAddrV4>),
     Event(SocketAddrV4, Event),
 }
-enum Control {
-    Watch(SocketAddrV4, bool),
-    Chat(u64, String),
+// Each link observes its latest subscription independently of the chat queues.
+// Replacing a link always starts with a fresh, unsubscribed receiver.
+#[derive(Default, Clone)]
+struct Subscriptions(Arc<parking_lot::Mutex<HashMap<SocketAddrV4, watch::Sender<bool>>>>);
+
+impl Subscriptions {
+    fn add(&self, peer: SocketAddrV4) -> watch::Receiver<bool> {
+        let (tx, rx) = watch::channel(false);
+        self.0.lock().insert(peer, tx);
+        rx
+    }
+
+    fn set(&self, peer: SocketAddrV4, on: bool) -> bool {
+        self.0.lock().get(&peer).is_some_and(|tx| tx.send(on).is_ok())
+    }
+
+    fn remove(&self, peer: SocketAddrV4) {
+        self.0.lock().remove(&peer);
+    }
 }
+
+struct Chat(u64, String);
 
 pub(crate) struct Mesh {
     pub events: mpsc::Receiver<Event>,
     pub invite: String,
     local: watch::Sender<Local>,
-    commands: mpsc::Sender<Control>,
+    commands: mpsc::Sender<Chat>,
+    subscriptions: Subscriptions,
     task: tokio::task::JoinHandle<()>,
 }
 impl Drop for Mesh {
@@ -106,7 +126,9 @@ impl Mesh {
         let (commands, rx) = mpsc::channel(64);
         let (local, status) = watch::channel(Local::default());
         let mic = mic.unwrap_or_else(|| NativeAudioSource::new(AudioSourceOptions::default(), 48000, 1, 0));
+        let subscriptions = Subscriptions::default();
         let manager = Manager {
+            subscriptions: subscriptions.clone(),
             me,
             secret,
             network,
@@ -122,6 +144,7 @@ impl Mesh {
         };
         let task = tokio::spawn(async move {
             if let Err(e) = manager.run(seed, rx).await {
+                log::debug!("P2P connection failed: {e:#}");
                 let _ = tx.send(Event::Error(format!("P2P 连接失败：{e}"))).await;
             }
         });
@@ -130,6 +153,7 @@ impl Mesh {
             invite: wire::invite(me, &secret),
             local,
             commands,
+            subscriptions,
             task,
         })
     }
@@ -147,15 +171,15 @@ impl Mesh {
         });
     }
     pub fn watch(&self, id: &str, on: bool) -> bool {
-        id.parse()
-            .is_ok_and(|peer| self.commands.try_send(Control::Watch(peer, on)).is_ok())
+        id.parse().is_ok_and(|peer| self.subscriptions.set(peer, on))
     }
     pub fn chat(&self, id: u64, text: String) -> bool {
-        text.len() <= 8192 && self.commands.try_send(Control::Chat(id, text)).is_ok()
+        text.len() <= 8192 && self.commands.try_send(Chat(id, text)).is_ok()
     }
 }
 
 struct Manager {
+    subscriptions: Subscriptions,
     me: SocketAddrV4,
     network: network::Network,
     secret: Secret,
@@ -174,7 +198,7 @@ struct Established {
 }
 enum Job {
     Routes,
-    Open(Option<SocketAddrV4>, bool, Result<Box<Established>>),
+    Open(Option<SocketAddrV4>, usize, Result<Box<Established>>),
     Closed(SocketAddrV4, bool, Result<()>),
 }
 
@@ -201,10 +225,18 @@ enum Input {
     Incoming(TcpStream, SocketAddr),
     Job(Job),
     Peer(Update),
-    Control(Control),
+    Chat(Chat),
 }
+const RETRY_SECONDS: [u64; 5] = [2, 4, 8, 16, 30];
+
 impl Manager {
-    fn connect(&self, jobs: &mut JoinSet<Job>, target: Option<SocketAddrV4>, accepted: Option<TcpStream>, retry: bool) {
+    fn connect(
+        &self,
+        jobs: &mut JoinSet<Job>,
+        target: Option<SocketAddrV4>,
+        accepted: Option<TcpStream>,
+        retry: usize,
+    ) {
         let key = self.secret;
         let local = self.me;
         let hello = Hello {
@@ -213,8 +245,8 @@ impl Manager {
             port: local.port(),
         };
         jobs.spawn(async move {
-            if retry {
-                tokio::time::sleep(Duration::from_secs(2)).await;
+            if retry > 0 {
+                tokio::time::sleep(Duration::from_secs(RETRY_SECONDS[retry - 1])).await;
             }
             let open = async {
                 let mut stream = if let Some(socket) = accepted {
@@ -246,7 +278,7 @@ impl Manager {
             Job::Open(target, retry, result.map(Box::new))
         });
     }
-    async fn run(mut self, seed: Option<SocketAddrV4>, mut commands: mpsc::Receiver<Control>) -> Result<()> {
+    async fn run(mut self, seed: Option<SocketAddrV4>, mut commands: mpsc::Receiver<Chat>) -> Result<()> {
         let mut jobs = JoinSet::new();
         let mut peers = HashMap::<SocketAddrV4, mpsc::Sender<Message>>::new();
         let mut dialing = HashSet::new();
@@ -258,7 +290,7 @@ impl Manager {
         let mut sweep = tokio::time::interval(Duration::from_millis(500));
         let mut routes = tokio::time::interval(Duration::from_secs(15));
         if let Some(addr) = seed {
-            self.connect(&mut jobs, Some(addr), None, false);
+            self.connect(&mut jobs, Some(addr), None, 0);
             dialing.insert(addr);
         } else {
             self.tx
@@ -275,7 +307,7 @@ impl Manager {
                 }
                 Some(done) = jobs.join_next() => Input::Job(done?),
                 Some(msg) = incoming.recv() => Input::Peer(msg),
-                Some(command) = commands.recv() => Input::Control(command),
+                Some(command) = commands.recv() => Input::Chat(command),
             };
             match input {
                 Input::Timeout => {
@@ -302,7 +334,7 @@ impl Manager {
                         && self.network.allows(*from.ip())
                         && peers.len() < LIMIT
                     {
-                        self.connect(&mut jobs, None, Some(stream), false);
+                        self.connect(&mut jobs, None, Some(stream), 0);
                     }
                 }
                 Input::Job(done) => match done {
@@ -313,14 +345,22 @@ impl Manager {
                         }
                         let est = match result {
                             Ok(est) => *est,
-                            Err(e) if joining.is_some() => return Err(e),
-                            Err(_) if target.is_some() && !retry => {
-                                self.tx
-                                    .send(Event::Notice("部分成员未能连接，请检查 EasyTier".into()))
-                                    .await?;
+                            Err(e) if joining.is_some() => {
+                                return Err(e.context("无法加入，请检查 EasyTier 或请在线成员重新邀请"));
+                            }
+                            Err(_) => {
+                                if let Some(addr) = target
+                                    && !peers.contains_key(&addr)
+                                    && retry < RETRY_SECONDS.len()
+                                    && dialing.insert(addr)
+                                {
+                                    if retry == 0 {
+                                        self.tx.send(Event::Notice("部分成员未连接，正在重试".into())).await?;
+                                    }
+                                    self.connect(&mut jobs, Some(addr), None, retry + 1);
+                                }
                                 continue;
                             }
-                            Err(_) => continue,
                         };
                         let peer = est.peer;
                         if peer == self.me || peers.contains_key(&peer) || peers.len() >= LIMIT {
@@ -349,6 +389,7 @@ impl Manager {
                             mic: self.mic.clone(),
                             updates: updates.clone(),
                             local: self.status.clone(),
+                            subscription: self.subscriptions.add(peer),
                         };
                         peers.insert(peer, tx);
                         self.tx.send(Event::Joined(peer.to_string(), est.hello.name)).await?;
@@ -356,6 +397,7 @@ impl Manager {
                     }
                     Job::Closed(peer, dialed, result) => {
                         peers.remove(&peer);
+                        self.subscriptions.remove(peer);
                         // A leave and a chat send can cross in flight. Only live
                         // recipients can still acknowledge the message.
                         let settled: Vec<_> = pending
@@ -371,7 +413,7 @@ impl Manager {
                         if let Err(e) = result {
                             log::debug!("P2P link closed: {e}");
                             if dialed && dialing.insert(peer) {
-                                self.connect(&mut jobs, Some(peer), None, true);
+                                self.connect(&mut jobs, Some(peer), None, 1);
                             }
                         }
                     }
@@ -400,45 +442,32 @@ impl Manager {
                                     && !peers.contains_key(&peer)
                                     && dialing.insert(peer)
                                 {
-                                    self.connect(&mut jobs, Some(peer), None, false);
+                                    self.connect(&mut jobs, Some(peer), None, 0);
                                 }
                             }
                         }
                     }
                 },
-                Input::Control(command) => match command {
-                    Control::Watch(peer, on) => {
-                        serial += 1;
-                        let message = if on {
-                            Message::Watch(serial)
-                        } else {
-                            Message::StopWatching
-                        };
-                        if !peers.get(&peer).is_some_and(|tx| tx.try_send(message).is_ok()) && on {
-                            self.tx.send(Event::WatchFailed(peer.to_string())).await?;
-                        }
+                Input::Chat(Chat(id, text)) => {
+                    if peers.is_empty() || pending.len() >= 64 || peers.values().any(|tx| tx.capacity() == 0) {
+                        self.tx.send(Event::ChatResult(id, text, false)).await?;
+                        continue;
                     }
-                    Control::Chat(id, text) => {
-                        if peers.is_empty() || pending.len() >= 64 || peers.values().any(|tx| tx.capacity() == 0) {
-                            self.tx.send(Event::ChatResult(id, text, false)).await?;
-                            continue;
-                        }
-                        serial += 1;
-                        for tx in peers.values() {
-                            let _ = tx.try_send(Message::Chat(serial, text.clone()));
-                        }
-                        pending.insert(
-                            serial,
-                            Pending {
-                                client_id: id,
-                                text,
-                                waiting: peers.keys().copied().collect(),
-                                sent: tokio::time::Instant::now(),
-                                delivered: false,
-                            },
-                        );
+                    serial += 1;
+                    for tx in peers.values() {
+                        let _ = tx.try_send(Message::Chat(serial, text.clone()));
                     }
-                },
+                    pending.insert(
+                        serial,
+                        Pending {
+                            client_id: id,
+                            text,
+                            waiting: peers.keys().copied().collect(),
+                            sent: tokio::time::Instant::now(),
+                            delivered: false,
+                        },
+                    );
+                }
             }
         }
     }
@@ -447,6 +476,90 @@ impl Manager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn latest_subscription_survives_bursts_and_resets_on_reconnect() {
+        let subscriptions = Subscriptions::default();
+        let peer = "10.0.0.2:1234".parse().unwrap();
+        let mut rx = subscriptions.add(peer);
+        for i in 0..1000 {
+            assert!(subscriptions.set(peer, i % 2 == 0));
+        }
+        assert!(rx.has_changed().unwrap());
+        assert!(!*rx.borrow_and_update());
+        assert!(subscriptions.set(peer, true));
+        subscriptions.remove(peer);
+        assert!(!subscriptions.set(peer, true));
+        assert!(!*subscriptions.add(peer).borrow());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    #[ignore = "requires a running EasyTier adapter"]
+    async fn screen_failure_and_reconnect() -> Result<()> {
+        timeout(Duration::from_secs(35), exercise_recovery()).await?
+    }
+
+    async fn exercise_recovery() -> Result<()> {
+        let ip = network::detect()?.ip;
+        let listener = TcpListener::bind((ip, 0)).await?;
+        let addr = SocketAddrV4::new(ip, listener.local_addr()?.port());
+        let key = wire::random()?;
+        let hello = Hello {
+            name: "publisher".into(),
+            room: "test".into(),
+            port: addr.port(),
+        };
+        let mut guest = Mesh::start("guest".into(), String::new(), Some(&wire::invite(addr, &key)), None)?;
+        let (mut socket, _) = listener.accept().await?;
+        let (remote, mut tx, mut rx) = wire::handshake(&mut socket, &key, &hello).await?;
+        let factory = PeerConnectionFactory::default();
+        let voice = rtc::Call::new(&factory, ip, ip)?;
+        voice.voice(
+            &factory,
+            NativeAudioSource::new(AudioSourceOptions::default(), 48000, 1, 0),
+        )?;
+        if hello.port < remote.port {
+            tx.send(&mut socket, &Message::VoiceOffer(voice.offer().await?)).await?;
+        }
+        loop {
+            match rx.recv(&mut socket).await? {
+                Message::VoiceOffer(offer) => {
+                    tx.send(&mut socket, &Message::VoiceAnswer(voice.answer(offer).await?))
+                        .await?;
+                    break;
+                }
+                Message::VoiceAnswer(answer) => {
+                    voice.apply(answer, SdpType::Answer).await?;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        while !matches!(guest.events.recv().await.context("mesh ended")?, Event::Online(_)) {}
+        ensure!(guest.watch(&addr.to_string(), true));
+        loop {
+            if let Message::Watch(n) = rx.recv(&mut socket).await? {
+                let invalid = serde_json::from_str(r#"{"sdp":"","candidates":[]}"#)?;
+                tx.send(&mut socket, &Message::ScreenOffer(n, invalid)).await?;
+                break;
+            }
+        }
+        while !matches!(guest.events.recv().await.context("mesh ended")?, Event::WatchFailed(_)) {}
+        while !matches!(rx.recv::<Message>(&mut socket).await?, Message::StopWatching) {}
+        tx.send(&mut socket, &Message::Chat(1, "test".into())).await?;
+        while !matches!(rx.recv::<Message>(&mut socket).await?, Message::Ack(1)) {}
+        assert_eq!(voice.state(), PeerConnectionState::Connected);
+
+        // Drop the established link and reject the first retry. The second
+        // reconnect must authenticate and rejoin without another invitation.
+        drop(socket);
+        drop(listener.accept().await?);
+        let (mut socket, _) = listener.accept().await?;
+        wire::handshake(&mut socket, &key, &hello).await?;
+        while !matches!(guest.events.recv().await.context("mesh ended")?, Event::Left(_)) {}
+        while !matches!(guest.events.recv().await.context("mesh ended")?, Event::Joined(_, _)) {}
+        Ok(())
+    }
+
     #[test]
     fn delivery_survives_departure_in_either_order() {
         let a = "10.0.0.2:1234".parse().unwrap();
