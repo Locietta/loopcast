@@ -260,7 +260,7 @@ impl SharePicker {
         let q = self.quality.read(cx).selected_index(cx).map(|i| i.row).unwrap_or(2);
         let preset = &PRESETS[q.min(PRESETS.len() - 1)];
         let audio = self.audio_choice(cx);
-        let options = share_options(
+        let mut options = share_options(
             &source.picked,
             preset,
             self.settings.bitrate_mbps,
@@ -268,6 +268,9 @@ impl SharePicker {
             self.settings.cursor,
             audio,
         );
+        if let Some(mbps) = self.settings.p2p_upload_mbps.filter(|v| v.is_finite()) {
+            options.p2p_upload_bps = (mbps.clamp(2., 200.) * 1_000_000.) as u32;
+        }
         cx.emit(PickerEvent::Start {
             options,
             profile: preset.key.to_string(),

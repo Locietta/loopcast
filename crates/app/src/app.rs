@@ -170,7 +170,7 @@ impl LoopcastApp {
                     .default_value(value)
             })
         };
-        let peer_input = input("", "粘贴邀请链接，或输入新房间名", window, cx);
+        let peer_input = input("", "粘贴邀请加入，或留空创建房间", window, cx);
         let meet_input = input(&settings.meet_url, "https://meet.example.com 或邀请链接", window, cx);
         let name_input = input(&settings.display_name, "在房间里显示的名字", window, cx);
         let room_input = input(&settings.last_room, "房间名，或粘贴邀请链接", window, cx);

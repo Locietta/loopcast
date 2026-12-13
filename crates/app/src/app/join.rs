@@ -150,7 +150,7 @@ impl LoopcastApp {
             .and_then(|(addr, _)| addr.parse::<std::net::SocketAddrV4>().ok());
         let mode = h_flex().gap_1().p_1().rounded_md().bg(t.background).children(
             [
-                (true, "P2P", "通过 EasyTier 直接连接"),
+                (true, "EasyTier", "P2P 房间，支持直连和中继"),
                 (false, "LiveKit", "使用服务器，可与网页版互通"),
             ]
             .into_iter()
@@ -272,7 +272,7 @@ impl LoopcastApp {
             .when(!p2p, |d| d.child(server))
             .child(field("昵称", &self.name_input))
             .when(p2p && accepted.is_none(), |d| {
-                d.child(field("EasyTier 房间", &self.peer_input))
+                d.child(field("邀请链接或新房间名", &self.peer_input))
             })
             .when_some(accepted.filter(|_| p2p), |d, addr| {
                 d.child(

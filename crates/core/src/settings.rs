@@ -120,6 +120,7 @@ pub struct ShareSettings {
     pub profile: String,
     /// Overrides the preset bitrate when set.
     pub bitrate_mbps: Option<f32>,
+    pub p2p_upload_mbps: Option<f32>,
     /// Encoder friendly name; `None` = automatic.
     pub encoder: Option<String>,
     pub cursor: bool,
@@ -131,6 +132,7 @@ impl Default for ShareSettings {
         Self {
             profile: "1080p30".into(),
             bitrate_mbps: None,
+            p2p_upload_mbps: None,
             encoder: None,
             cursor: true,
             audio: ShareAudio::App,

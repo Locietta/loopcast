@@ -284,6 +284,8 @@ pub struct ParticipantInfo {
     /// Has a `ScreenshareAudio` publication.
     pub stream_audio: bool,
     pub watched: bool,
+    /// A connected P2P viewer of our local screen.
+    pub watching_me: bool,
     pub quality: Quality,
     pub route: Option<&'static str>,
 }
@@ -546,6 +548,7 @@ pub fn summarize(
         streaming: pubs.iter().any(|p| p.source == TrackSource::Screenshare),
         stream_audio: pubs.iter().any(|p| p.source == TrackSource::ScreenshareAudio),
         watched: false,
+        watching_me: false,
         quality,
         route: None,
     }
@@ -1816,8 +1819,9 @@ impl Actor {
             mic_muted: !has_mic || self.local.mic_muted(),
             deafened: self.local.deafened,
             streaming: matches!(self.share, Share::Live(_)),
-            stream_audio: false,
+            stream_audio: matches!(&self.share, Share::Live(s) if s.feed.audio.is_some()),
             watched: false,
+            watching_me: false,
             quality: lp.connection_quality().into(),
             route: None,
         };

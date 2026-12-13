@@ -19,14 +19,16 @@ Windows 语音和屏幕共享客户端。朋友在同一个 [EasyTier](https://w
 
 ### 选择房间
 
-- **P2P（默认）**　双方先连接 EasyTier，确保 Windows 中有名称包含 EasyTier 的虚拟网卡，且 IPv4 地址在同一子网。仅有 SOCKS5 代理无法使用此模式。填写昵称，房间名可留空，点「创建房间」。点「复制邀请链接」，把链接私发给朋友。同名新建会创建独立房间。
-- **加入 P2P**　将 `loopcast://` 邀请粘贴到「EasyTier 房间」，确认昵称和麦克风状态，再点加入。可选「设置 → 常规 → P2P 邀请链接 → 用 Loopcast 打开」，允许 Windows 在点击链接时打开加入页。移动程序后需重新关联。链接含入房密钥，请勿公开。客户端不会将它写入最近房间。
+- **EasyTier（默认，P2P）**　双方先连接 EasyTier，确保 Windows 中有名称包含 EasyTier 的虚拟网卡，且 IPv4 地址在同一子网。仅有 SOCKS5 代理无法使用此模式。填写昵称，房间名可留空，点「创建房间」。点「复制邀请链接」，把链接私发给朋友。同名新建会创建独立房间。
+- **加入 P2P**　将 `loopcast://` 邀请粘贴到「邀请链接或新房间名」，确认昵称和麦克风状态，再点加入。可选「设置 → 常规 → P2P 邀请链接 → 用 Loopcast 打开」，允许 Windows 在点击链接时打开加入页。移动程序后需重新关联。链接含入房密钥，请勿公开。客户端不会将它写入最近房间。
 - **邀请人离开**　已互连的其他成员可继续通话、聊天和共享。原链接指向邀请人的客户端，离开后请让任一在线成员重新复制链接。所有人离开后房间结束。
 - **LiveKit**　选择 LiveKit，粘贴 Meet 邀请，或填写服务器地址和房间。已有的服务器与最近房间记录保留在此模式下。两种房间独立，不能互通。
 
 P2P 无需专用媒体服务器。EasyTier 打洞失败时仍可能走中继。成员旁的「直连」「中继」来自 `easytier-cli.exe -o json peer`。可把该程序放在 Loopcast 旁边、加入 PATH，或用 `LOOPCAST_EASYTIER_CLI` 指定绝对路径。查不到时显示「P2P」，不推测实际线路。若无法连接，请确认 EasyTier 互通，且 Windows 防火墙允许此程序在虚拟网卡上接收 TCP 信令和 UDP 媒体。
 
-只给点了观看的人发送画面和设备声音。视频只编码一次，每位观众占用一份上行带宽。例如 6 Mbps 的直播有 3 位观众时，视频上行约 18 Mbps，另需音频和协议开销。P2P 适合小群体，单个客户端最多连接 16 位其他成员。上行不足或观众较多时建议选 LiveKit。
+只有点击观看的成员才会接收画面和设备声音。共享者能在画面上看到观众人数，在成员列表中看到谁在观看。没人观看时暂停视频编码，保留本地预览。语音独立传输，停止观看后仍可通话。
+
+每位观众会占用一份上行带宽。P2P 默认按 12 Mbps 总上行预算为语音、设备声音和网络开销预留带宽，再按观众人数分配视频码率。可在「设置 → 直播 → 高级编码设置」调整预算（2–200 Mbps），下次共享生效。实际流量会随网络和编码器变化，可能短时超出预算。多人观看时若通话卡顿，可调低预算或画质。
 
 ### 通话与共享
 
@@ -116,13 +118,14 @@ pwsh -NoProfile -File scripts/dev.ps1 verify
 
 ## P2P 验证（2026-12-12）
 
-已在一台 Windows 电脑的 EasyTier 网卡上运行多个独立客户端实例。三方建立语音连接，两名观众分别解码同一份合成 H.264 画面、麦克风音频和设备音频。创建者离开后画面和文字聊天继续，剩余成员邀请新成员成功。另测了静音入房、耳机静音同步、退房清理、错误邀请和进程间链接转发。桌面测试只采集测试程序自身窗口，另一客户端成功解码 1068×720 画面，停止共享后可用对方的邀请重新入房。另用模拟画面验证网格、聚焦和全屏。未验证跨机器 NAT、中继性能及真实多人听感。
+已在一台 Windows 电脑的 EasyTier 网卡上运行多个独立客户端实例。四方建立语音连接，三名观众分别解码同一份合成 H.264 画面、麦克风音频和设备音频。创建者离开后画面和文字聊天继续，剩余成员邀请新成员成功。另测了静音入房、耳机静音同步、退房清理、错误邀请和进程间链接转发。桌面测试只采集测试程序自身窗口，另一客户端成功解码 1068×720 画面，停止共享后可用对方的邀请重新入房。另用模拟画面验证网格、聚焦和全屏。未验证跨机器 NAT、中继性能及真实多人听感。
 
-以下测试需要 EasyTier 虚拟网卡。`three_peers` 另需带 libx264 的 FFmpeg，测试信号在内存中生成。`mesh_client_lifecycle` 使用本机音频设备并静音加入。`native_mesh` 还需要 Windows 桌面和硬件 H.264 编码器，使用独立测试配置。
+以下测试需要 EasyTier 虚拟网卡。`four_peers` 另需带 libx264 的 FFmpeg，测试信号在内存中生成。`mesh_client_lifecycle` 使用本机音频设备并静音加入。`native_mesh` 还需要 Windows 桌面和硬件 H.264 编码器，使用独立测试配置。
 
 ```powershell
 cargo test --locked -p loopcast-core voice_pair -- --ignored
-cargo test --locked -p loopcast-core three_peers -- --ignored
+cargo test --locked -p loopcast-core screen_failure_and_reconnect -- --ignored
+cargo test --locked -p loopcast-core four_peers -- --ignored
 cargo test --locked -p loopcast-core mesh_client_lifecycle -- --ignored
 $env:LOOPCAST_DEV_PROFILE = 'p2p-smoke'
 cargo test --locked -p loopcast --bin loopcast native_mesh -- --ignored
@@ -142,7 +145,7 @@ cargo test --locked --workspace simultaneous_loopback -- --ignored --nocapture
 
 ## 已知限制
 
-- 只发一路画质（预编码直通不支持 simulcast），网络差的观众靠拥塞控制降码率。
+- P2P 只编码一路画质。网络较差的观众可能降低所有人的画质，停止观看后会重新计算码率。
 - Windows 版 libwebrtc 只有软件 H.264 解码，同时看多路 1080p60 会比较吃 CPU。
 - 只支持 Windows；没有摄像头。
 - 不同电脑与外放环境的通话听感、物理拔插设备、弹出窗口的拖动和缩放手感仍需实测。

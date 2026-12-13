@@ -126,6 +126,7 @@ pub fn share_options(
         },
         audio: audio_target(audio, source, std::process::id()),
         audio_bitrate_bps: 128_000,
+        p2p_upload_bps: 12_000_000,
     }
 }
 

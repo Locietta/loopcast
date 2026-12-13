@@ -95,6 +95,8 @@ impl Link {
             voice.voice(&factory, self.mic)?;
             let mut incoming_screen: Option<(Call, mpsc::UnboundedReceiver<MediaStreamTrack>)> = None;
             let mut sending: Option<(u64, Call)> = None;
+            let mut viewer = false;
+            let mut screen_ok = Instant::now();
             let mut request = None;
             let mut serial = 0;
             let mut outgoing_setup = None;
@@ -137,6 +139,18 @@ impl Link {
                             }
                             PeerConnectionState::Failed | PeerConnectionState::Closed => bail!("语音连接中断"),
                             _ => ensure!(last_ok.elapsed() < Duration::from_secs(16), "语音连接超时"),
+                        }
+                        if let Some((n, screen)) = &sending {
+                            if screen.state() == PeerConnectionState::Connected {
+                                screen_ok = Instant::now();
+                                if !viewer {
+                                    viewer = true;
+                                    emit(Event::Viewer(id.clone(), true))?;
+                                }
+                            } else if screen_ok.elapsed() > Duration::from_secs(16) {
+                                send(Message::ScreenFailed(*n))?;
+                                sending = None;
+                            }
                         }
                         if let Some((_, start)) = request {
                             let state = incoming_screen.as_ref().map(|(call, _)| call.state());
@@ -186,6 +200,7 @@ impl Link {
                                 if let Some(offer) = offer {
                                     send(Message::ScreenOffer(n, offer))?;
                                 }
+                                screen_ok = Instant::now();
                                 sending = Some((n, screen));
                             }
                             Err(e) => {
@@ -285,6 +300,10 @@ impl Link {
                             }
                         }
                     },
+                }
+                if viewer && sending.is_none() {
+                    viewer = false;
+                    emit(Event::Viewer(id.clone(), false))?;
                 }
             }
         };

@@ -217,6 +217,9 @@ impl LoopcastApp {
                                 p.name.clone()
                             }),
                     )
+                    .when(p.watching_me, |row| {
+                        row.child(div().text_xs().text_color(t.foreground).child("观看中"))
+                    })
                     .when_some(p.route.filter(|_| !p.is_local), |row, label| {
                         row.child(div().text_xs().text_color(t.muted_foreground).child(label))
                     })

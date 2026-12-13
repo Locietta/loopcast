@@ -93,7 +93,7 @@ impl Call {
         );
         tx.set_codec_preferences(codecs)?;
         self.pc.set_bitrate(BitrateSettings {
-            start_bitrate_bps: Some(feed.bitrate.into()),
+            start_bitrate_bps: Some(feed.start_bitrate().into()),
             ..Default::default()
         })?;
         if let Some(audio) = feed.audio.clone() {

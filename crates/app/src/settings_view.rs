@@ -65,6 +65,18 @@ fn bitrate_value(text: &str) -> Result<Option<f32>, &'static str> {
         .ok_or("请输入 0.5 到 50 之间的数字，或留空使用自动码率。")
 }
 
+fn upload_value(text: &str) -> Result<Option<f32>, &'static str> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    text.parse::<f32>()
+        .ok()
+        .filter(|value| (2.0..=200.).contains(value))
+        .map(Some)
+        .ok_or("请输入 2 到 200 之间的数字，或留空使用 12 Mbps。")
+}
+
 fn meet_url(text: &str) -> Result<String, &'static str> {
     crate::meet_url::normalize(text).ok_or("请输入 Meet 服务器地址，例如 meet.example.com。")
 }
@@ -221,6 +233,7 @@ pub struct SettingsView {
     encoder_select: Choice,
     encoders: Vec<String>,
     bitrate: Entity<InputState>,
+    upload: Entity<InputState>,
 
     capturing: Option<HotkeyField>,
     hotkey_error: Option<SharedString>,
@@ -279,6 +292,15 @@ impl SettingsView {
             InputState::new(window, cx)
                 .placeholder("按画质自动")
                 .default_value(settings.share.bitrate_mbps.map(|b| b.to_string()).unwrap_or_default())
+        });
+        let upload = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("12").default_value(
+                settings
+                    .share
+                    .p2p_upload_mbps
+                    .map(|b| b.to_string())
+                    .unwrap_or_default(),
+            )
         });
         let meet = cx.new(|cx| {
             InputState::new(window, cx)
@@ -359,6 +381,19 @@ impl SettingsView {
             InputEvent::Blur => this.flush(cx),
             _ => {}
         }));
+        subs.push(cx.subscribe(&upload, |this, input, ev: &InputEvent, cx| match ev {
+            InputEvent::Change => {
+                if let Ok(value) = upload_value(&input.read(cx).value())
+                    && value != this.settings.share.p2p_upload_mbps
+                {
+                    this.settings.share.p2p_upload_mbps = value;
+                    this.text_changed(cx);
+                }
+                cx.notify();
+            }
+            InputEvent::Blur => this.flush(cx),
+            _ => {}
+        }));
         subs.push(
             cx.subscribe_in(&meet, window, |this, input, ev: &InputEvent, window, cx| {
                 let raw = input.read(cx).value();
@@ -422,6 +457,7 @@ impl SettingsView {
             encoder_select,
             encoders: Vec::new(),
             bitrate,
+            upload,
             capturing: None,
             hotkey_error: None,
             capture_focus,
@@ -879,6 +915,24 @@ impl SettingsView {
                         .err()
                         .map(|msg| Self::row("", Self::error(msg, cx), cx)),
                 )
+                .child(Self::row(
+                    "P2P 上行预算 Mbps",
+                    h_flex()
+                        .gap_2()
+                        .child(div().w(px(100.)).child(Input::new(&self.upload)))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child("多人合计，预留语音带宽"),
+                        ),
+                    cx,
+                ))
+                .children(
+                    upload_value(&self.upload.read(cx).value())
+                        .err()
+                        .map(|msg| Self::row("", Self::error(msg, cx), cx)),
+                )
                 .child(Self::row("编码器", Select::new(&self.encoder_select), cx))
             })
     }
@@ -1093,6 +1147,16 @@ impl Render for SettingsView {
 mod tests {
     use super::accelerator;
     use gpui_kit::Keystroke;
+
+    #[test]
+    fn validates_p2p_upload_budget() {
+        assert_eq!(super::upload_value(" "), Ok(None));
+        assert_eq!(super::upload_value("2"), Ok(Some(2.)));
+        assert_eq!(super::upload_value("200"), Ok(Some(200.)));
+        for value in ["0", "-1", "NaN", "201", "abc"] {
+            assert!(super::upload_value(value).is_err());
+        }
+    }
 
     #[test]
     fn validates_bitrate_and_server_edits() {

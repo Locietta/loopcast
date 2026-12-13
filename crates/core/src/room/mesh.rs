@@ -33,6 +33,9 @@ impl Actor {
             Share::Live(share) => Some(share.feed.clone()),
             _ => None,
         };
+        if let Some(feed) = &feed {
+            feed.set_peer_count(self.participants.len().saturating_sub(1));
+        }
         let status = Presence {
             mic: self.voice.is_some(),
             muted: self.voice.is_none() || self.local.mic_muted(),
@@ -40,6 +43,11 @@ impl Actor {
             sharing: feed.is_some(),
             audio: feed.as_ref().is_some_and(|f| f.audio.is_some()),
         };
+        if !status.sharing {
+            for p in self.participants.values_mut() {
+                p.watching_me = false;
+            }
+        }
         mesh.publish(status.clone(), feed);
         if let Some(p) = self.participants.get_mut(&self.local_identity) {
             set_presence(p, status);
@@ -78,6 +86,7 @@ impl Actor {
                     self.apply_volumes_to(v, &p);
                 }
                 self.participants.insert(id, p);
+                self.refresh_mesh();
                 self.cue(Cue::PeerJoin);
             }
             Peer::Online(id) => {
@@ -116,7 +125,13 @@ impl Actor {
                     v.remove_remote(&key(&id, StreamKind::Voice));
                 }
                 self.participants.remove(&id);
+                self.refresh_mesh();
                 self.cue(Cue::PeerLeave);
+            }
+            Peer::Viewer(id, connected) => {
+                if let Some(p) = self.participants.get_mut(&id) {
+                    p.watching_me = connected && matches!(self.share, Share::Live(_));
+                }
             }
             Peer::WatchFailed(id) => self.unwatch(&id, true, WatchEnd::Lost),
             Peer::Audio(id, screen, track) => {

@@ -54,6 +54,7 @@ pub(crate) enum Event {
     Chat(String, String),
     ChatResult(u64, String, bool),
     WatchFailed(String),
+    Viewer(String, bool),
     Error(String),
     Notice(String),
     Routes(HashMap<std::net::Ipv4Addr, bool>),

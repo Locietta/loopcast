@@ -319,6 +319,7 @@ async fn publish(
             video,
             audio,
             audio_bitrate_bps: 128_000,
+            p2p_upload_bps: 0,
         },
     )
     .await?;

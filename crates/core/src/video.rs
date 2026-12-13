@@ -84,6 +84,10 @@ pub trait VideoSink: Send + 'static {
     fn keyframe_requested(&mut self) -> bool {
         false
     }
+    /// No subscribers. Keep the preview and last texture, skip encoding.
+    fn idle(&self) -> bool {
+        false
+    }
     /// Polled every loop iteration; congestion-control target in bit/s.
     fn target_bitrate(&mut self) -> Option<u32> {
         None
@@ -310,6 +314,7 @@ fn run<S: VideoSink>(
     let unix_start_us = SystemTime::now().duration_since(UNIX_EPOCH)?.as_micros() as i64;
     let mut converter: Option<Converter> = None;
     let mut last: Option<ID3D11Texture2D> = None;
+    let mut idle = false;
     let mut last_encode = Instant::now();
     let mut next_due = started;
     let mut last_change = started;
@@ -360,6 +365,16 @@ fn run<S: VideoSink>(
                 next_due = now;
             }
         }
+        if idle != sink.idle() {
+            idle = !idle;
+            next_due = now;
+            if !idle {
+                keyframes = KeyframeGate {
+                    pending: true,
+                    ..Default::default()
+                };
+            }
+        }
         if sink.keyframe_requested() && target_bps > 0 {
             keyframes.request(now);
         }
@@ -385,6 +400,9 @@ fn run<S: VideoSink>(
             continue;
         }
 
+        // Idle shares sample only at preview cadence. A static window may
+        // never produce another frame, so retain its last converted texture.
+        let interval = if idle { Duration::from_millis(200) } else { interval };
         // Sample the single latest-frame slot on a fixed clock. A WGC callback
         // arriving just after this tick must not delay subsequent deadlines.
         let missed = now.duration_since(next_due).as_nanos() / interval.as_nanos();
@@ -436,6 +454,9 @@ fn run<S: VideoSink>(
             }
             None => None,
         };
+        if idle {
+            continue;
+        }
         let Some(texture) = texture else { continue };
 
         // Timestamp the scheduled sample, before any variable GPU readback or

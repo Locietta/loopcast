@@ -256,6 +256,27 @@ impl LoopcastApp {
                     .whitespace_nowrap()
                     .child(name),
             )
+            .when(stream && p.is_local && self.state.p2p_invite.is_some(), |d| {
+                let count = self
+                    .state
+                    .participants
+                    .iter()
+                    .filter(|member| member.watching_me)
+                    .count();
+                let label = if count == 0 {
+                    "暂无观众".to_owned()
+                } else {
+                    format!("{count} 人观看")
+                };
+                d.child(div().flex_none().text_xs().child(label))
+            })
+            .when(stream && p.is_local && !compact, |d| {
+                d.child(div().flex_none().text_xs().child(if p.stream_audio {
+                    "设备声音已开"
+                } else {
+                    "无设备声音"
+                }))
+            })
             .when(stream && p.stream_audio && !p.is_local, |d| {
                 d.child(small_icon(Lucide::Volume2, white()).xsmall())
             })

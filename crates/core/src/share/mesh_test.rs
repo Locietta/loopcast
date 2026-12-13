@@ -30,10 +30,10 @@ async fn ready(m: &mut Mesh) -> Result<String> {
         _ => bail!("unexpected room"),
     }
 }
-async fn fully_connected(m: &mut Mesh, source: &str) -> Result<Option<NativeAudioStream>> {
+async fn fully_connected(m: &mut Mesh, peers: usize, source: &str) -> Result<Option<NativeAudioStream>> {
     let mut connected = HashSet::new();
     let mut voice = None;
-    while connected.len() < 2 || (!source.is_empty() && voice.is_none()) {
+    while connected.len() < peers || (!source.is_empty() && voice.is_none()) {
         match next(m).await? {
             Event::Online(id) => {
                 connected.insert(id);
@@ -74,7 +74,7 @@ async fn signal(s: &mut NativeAudioStream) -> Result<()> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 5)]
 #[ignore = "requires EasyTier and ffmpeg with libx264"]
-async fn three_peers() -> Result<()> {
+async fn four_peers() -> Result<()> {
     timeout(Duration::from_secs(42), exercise()).await?
 }
 async fn exercise() -> Result<()> {
@@ -85,12 +85,15 @@ async fn exercise() -> Result<()> {
     let publisher = ready(&mut b).await?;
     let mut c = Mesh::start("guest".into(), String::new(), Some(&a.invite), None)?;
     ready(&mut c).await?;
-    let (ax, _, cx) = tokio::try_join!(
-        fully_connected(&mut a, &publisher),
-        fully_connected(&mut b, ""),
-        fully_connected(&mut c, &publisher)
+    let mut d = Mesh::start("fourth".into(), String::new(), Some(&a.invite), None)?;
+    let fourth = ready(&mut d).await?;
+    let (ax, _, cx, dx) = tokio::try_join!(
+        fully_connected(&mut a, 3, &publisher),
+        fully_connected(&mut b, 3, ""),
+        fully_connected(&mut c, 3, &publisher),
+        fully_connected(&mut d, 3, &publisher)
     )?;
-    let (mut ax, mut cx) = (ax.unwrap(), cx.unwrap());
+    let (mut ax, mut cx, mut dx) = (ax.unwrap(), cx.unwrap(), dx.unwrap());
     let audio = NativeAudioSource::new(AudioSourceOptions::default(), 48000, 2, 0);
     let feed = Feed {
         audio: Some(audio.clone()),
@@ -114,7 +117,11 @@ async fn exercise() -> Result<()> {
     );
     sleep(Duration::from_millis(200)).await;
     assert!(video.active().is_empty());
-    let ((av, mut aa), (cv, mut ca)) = tokio::try_join!(watch(&mut a, &publisher), watch(&mut c, &publisher))?;
+    let ((av, mut aa), (cv, mut ca), (dv, mut da)) = tokio::try_join!(
+        watch(&mut a, &publisher),
+        watch(&mut c, &publisher),
+        watch(&mut d, &publisher)
+    )?;
     let output = std::process::Command::new("ffmpeg")
         .args([
             "-loglevel",
@@ -166,14 +173,36 @@ async fn exercise() -> Result<()> {
         }
     });
     timeout(Duration::from_secs(8), async {
-        tokio::try_join!(signal(&mut ax), signal(&mut cx), signal(&mut aa), signal(&mut ca))?;
-        while av.stats().width != 320 || cv.stats().width != 320 {
+        tokio::try_join!(
+            signal(&mut ax),
+            signal(&mut cx),
+            signal(&mut aa),
+            signal(&mut ca),
+            signal(&mut dx),
+            signal(&mut da)
+        )?;
+        while av.stats().width != 320 || cv.stats().width != 320 || dv.stats().width != 320 {
             sleep(Duration::from_millis(50)).await;
         }
         Ok::<_, anyhow::Error>(())
     })
     .await??;
-    println!("Both watchers decoded H.264, mic and device audio");
+    println!("Three watchers decoded H.264, mic and device audio");
+    let mut viewers = HashSet::new();
+    while viewers.len() < 3 {
+        if let Event::Viewer(id, true) = next(&mut b).await? {
+            viewers.insert(id);
+        }
+    }
+    ensure!(d.watch(&publisher, false));
+    while !matches!(next(&mut b).await?, Event::Viewer(ref id, false) if id == &fourth) {}
+    assert_eq!(VideoOutputs(outputs.clone(), None).active().len(), 2);
+    sleep(Duration::from_millis(250)).await;
+    let stopped = dv.mailbox.latest().unwrap().0;
+    sleep(Duration::from_millis(400)).await;
+    assert_eq!(dv.mailbox.latest().unwrap().0, stopped);
+    signal(&mut dx).await?;
+    drop(d);
     drop(a);
     loop {
         if matches!(next(&mut c).await?,Event::Left(ref id) if id==&creator) {
@@ -204,7 +233,7 @@ async fn exercise() -> Result<()> {
     .await?;
     let mut d = Mesh::start("new".into(), String::new(), Some(&c.invite), None)?;
     ready(&mut d).await?;
-    fully_connected(&mut d, "").await?;
+    fully_connected(&mut d, 2, "").await?;
     sender.abort();
     println!("Media and chat survived creator departure, replacement invite worked");
     Ok(())

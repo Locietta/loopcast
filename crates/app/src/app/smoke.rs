@@ -148,6 +148,7 @@ fn native_mesh() {
     let (host, events) = RoomClient::spawn(rt.handle(), config.clone());
     let (guest, mut remote) = RoomClient::spawn(rt.handle(), config);
     let host_ui = host.clone();
+    let host_state = host.clone();
     let guest_ui = guest.clone();
     let (tx, rx) = std::sync::mpsc::channel();
     gpui_kit::application()
@@ -226,7 +227,10 @@ fn native_mesh() {
                     app.read_with(cx, |a, _| a.client.send(Command::StartShare(options)));
                     wait_for!(guest_ui.state().participants.iter().any(|p| p.streaming));
                     let id = app.read_with(cx, |a, _| a.state.local_identity.clone());
-                    guest_ui.send(Command::Watch(id));
+                    wait_for!(app.read_with(cx, |a, _| {
+                        a.preview.as_ref().is_some_and(|p| p.mailbox.latest().is_some())
+                    }));
+                    guest_ui.send(Command::Watch(id.clone()));
                     let mut video = None;
                     wait_for!({
                         while let Ok(e) = remote.try_recv() {
@@ -238,6 +242,21 @@ fn native_mesh() {
                     });
                     let stats = video.unwrap().stats();
                     println!("GPU capture -> peer decoded {}x{}", stats.width, stats.height);
+                    wait_for!(host_state.state().participants.iter().any(|p| p.watching_me));
+                    guest_ui.send(Command::Unwatch(id.clone()));
+                    wait_for!(host_state.state().participants.iter().all(|p| !p.watching_me));
+                    wait_for!(matches!(&host_state.state().share, ShareState::Live { stats, .. }
+                        if stats.fps == 0. && stats.target_kbps == 0));
+                    guest_ui.send(Command::Watch(id));
+                    let mut resumed = None;
+                    wait_for!({
+                        while let Ok(e) = remote.try_recv() {
+                            if let Event::WatchStarted { video, .. } = e {
+                                resumed = Some(video);
+                            }
+                        }
+                        resumed.as_ref().is_some_and(|v| v.stats().width > 0)
+                    });
                     app.read_with(cx, |a, _| a.client.send(Command::StopShare));
                     wait_for!(guest_ui.state().participants.iter().all(|p| !p.watched && !p.streaming));
                     app.read_with(cx, |a, _| a.client.send(Command::Leave));

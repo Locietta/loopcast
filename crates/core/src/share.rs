@@ -33,6 +33,8 @@ pub struct ShareOptions {
     pub video: VideoOptions,
     pub audio: Option<AudioTarget>,
     pub audio_bitrate_bps: u32,
+    /// Aggregate upstream budget for P2P only, including audio and transport headroom.
+    pub p2p_upload_bps: u32,
     // No simulcast: the PreEncoded passthrough encoder only supports a single
     // L1T1 layer. Congestion control drives the encoder bitrate instead.
 }
@@ -83,12 +85,59 @@ struct Output {
     source: Weak<NativeVideoSource>,
     rate: Option<u32>,
 }
-type Outputs = Arc<parking_lot::Mutex<Vec<Output>>>;
+#[derive(Default)]
+struct Audience {
+    outputs: Vec<Output>,
+    budget: Option<UploadBudget>,
+}
+type Outputs = Arc<parking_lot::Mutex<Audience>>;
+
+struct UploadBudget {
+    total: u32,
+    peers: u32,
+    device_audio: bool,
+}
+
+impl UploadBudget {
+    fn per_viewer(&self, viewers: u32) -> u32 {
+        // This is an encoder target, not a traffic shaper. Keep room for RTP,
+        // EasyTier and retransmits, then reserve voice even for non-viewers.
+        let available = (self.total / 10 * 9).saturating_sub(self.peers * 128_000);
+        let device = if self.device_audio { 160_000 } else { 0 };
+        (available / viewers.max(1)).saturating_sub(device).max(64_000)
+    }
+}
+
+impl Audience {
+    fn target(&self) -> Option<u32> {
+        let mut rates = self.outputs.iter().filter_map(|output| output.rate);
+        let feedback = rates.clone().filter(|rate| *rate > 0).min().or_else(|| rates.next());
+        let Some(budget) = &self.budget else { return feedback };
+        if self.outputs.is_empty() {
+            return Some(0);
+        }
+        let cap = budget.per_viewer(self.outputs.len() as u32);
+        Some(feedback.unwrap_or(cap).min(cap))
+    }
+}
 
 impl Feed {
+    pub fn set_peer_count(&self, peers: usize) {
+        if let Some(budget) = &mut self.outputs.lock().budget {
+            budget.peers = peers as u32;
+        }
+    }
+
+    pub fn start_bitrate(&self) -> u32 {
+        let audience = self.outputs.lock();
+        audience.budget.as_ref().map_or(self.bitrate, |budget| {
+            self.bitrate.min(budget.per_viewer(audience.outputs.len() as u32))
+        })
+    }
+
     pub fn subscribe(&self) -> Arc<NativeVideoSource> {
         let source = Arc::new(NativeVideoSource::new_encoded(self.resolution.clone()));
-        self.outputs.lock().push(Output {
+        self.outputs.lock().outputs.push(Output {
             source: Arc::downgrade(&source),
             rate: None,
         });
@@ -99,7 +148,8 @@ impl Feed {
 struct VideoOutputs(Outputs, Option<u32>);
 impl VideoOutputs {
     fn active(&self) -> Vec<Arc<NativeVideoSource>> {
-        let mut outputs = self.0.lock();
+        let mut audience = self.0.lock();
+        let outputs = &mut audience.outputs;
         outputs.retain(|s| s.source.strong_count() > 0);
         outputs.iter().filter_map(|s| s.source.upgrade()).collect()
     }
@@ -133,26 +183,25 @@ impl VideoSink for VideoOutputs {
         requested
     }
 
+    fn idle(&self) -> bool {
+        let audience = self.0.lock();
+        audience.budget.is_some() && audience.outputs.is_empty()
+    }
+
     fn target_bitrate(&mut self) -> Option<u32> {
         // Feedback arrives at different times per viewer. Preserve each last
         // estimate, but a paused viewer must not stall everyone else's feed.
-        let mut outputs = self.0.lock();
-        let mut paused = false;
-        let mut rate = None;
-        for output in outputs.iter_mut() {
+        let mut audience = self.0.lock();
+        audience.outputs.retain_mut(|output| {
             let Some(source) = output.source.upgrade() else {
-                continue;
+                return false;
             };
             if let Some(r) = source.take_rate_control_request() {
                 output.rate = Some(r.target_bitrate_bps.min(u32::MAX as u64) as u32);
             }
-            match output.rate {
-                Some(0) => paused = true,
-                Some(value) => rate = Some(value.min(rate.unwrap_or(u32::MAX))),
-                None => {}
-            }
-        }
-        let next = rate.or_else(|| paused.then_some(0));
+            true
+        });
+        let next = audience.target();
         if self.1 == next {
             return None;
         }
@@ -230,8 +279,14 @@ impl ScreenShare {
         let worker_preview = preview.clone();
         let (tx, ended) = watch::channel(None);
         let rt = tokio::runtime::Handle::current();
+        let budget = participant.is_none().then_some(UploadBudget {
+            total: opts.p2p_upload_bps,
+            peers: 0,
+            device_audio: opts.audio.is_some(),
+        });
         let (workers, feed) = tokio::task::spawn_blocking(move || -> Result<_> {
             let outputs = Outputs::default();
+            outputs.lock().budget = budget;
             let sink = VideoOutputs(outputs.clone(), None);
             let bitrate = opts.video.max_bitrate_bps;
             let fps = opts.video.fps;
@@ -473,3 +528,72 @@ impl Thumbnailer {
 
 #[cfg(test)]
 mod mesh_test;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_bitrate_reserves_audio_and_recovers_when_viewers_leave() {
+        let mut audience = Audience {
+            budget: Some(UploadBudget {
+                total: 12_000_000,
+                peers: 3,
+                device_audio: true,
+            }),
+            ..Default::default()
+        };
+        assert_eq!(audience.target(), Some(0));
+        for rate in [Some(8_000_000), None, Some(1_000_000)] {
+            audience.outputs.push(Output {
+                source: Weak::new(),
+                rate,
+            });
+        }
+        assert_eq!(audience.target(), Some(1_000_000));
+        audience.outputs[2].rate = Some(0);
+        assert_eq!(audience.target(), Some(3_312_000));
+        audience.outputs.pop();
+        assert_eq!(audience.target(), Some(5_048_000));
+        audience.outputs.pop();
+        assert_eq!(audience.target(), Some(8_000_000));
+        audience.outputs[0].rate = Some(0);
+        assert_eq!(audience.target(), Some(0));
+        audience.outputs[0].rate = None;
+        assert_eq!(audience.target(), Some(10_256_000));
+        audience.budget = None;
+        assert_eq!(audience.target(), None);
+    }
+
+    #[test]
+    fn idle_is_distinct_from_a_paused_subscriber() {
+        let outputs = Outputs::default();
+        let mut sink = VideoOutputs(outputs.clone(), None);
+        assert!(!sink.idle());
+        outputs.lock().budget = Some(UploadBudget {
+            total: 2_000_000,
+            peers: 16,
+            device_audio: false,
+        });
+        assert!(sink.idle());
+        assert_eq!(sink.target_bitrate(), Some(0));
+        let feed = Feed {
+            outputs,
+            audio: None,
+            bitrate: 6_000_000,
+            fps: 30,
+            resolution: VideoResolution {
+                width: 320,
+                height: 180,
+            },
+        };
+        let viewer = feed.subscribe();
+        assert!(!sink.idle());
+        assert_eq!(sink.target_bitrate(), Some(64_000));
+        feed.set_peer_count(1);
+        assert_eq!(sink.target_bitrate(), Some(1_672_000));
+        drop(viewer);
+        assert_eq!(sink.target_bitrate(), Some(0));
+        assert!(sink.idle());
+    }
+}
