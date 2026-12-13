@@ -13,9 +13,9 @@ Windows 语音和屏幕共享客户端。朋友在同一个 [EasyTier](https://w
 
 ## 使用
 
-**2026-12-12**　P2P 已加入 `0.3.0-dev.1` 开发版，需使用本版客户端。已发布的 `v0.2.0` 只支持 LiveKit。开发版可按下方「构建」说明编译。
+**P2P 试用**　请所有成员下载 [v0.3.0-rc.1 预发布版](https://github.com/Locietta/loopcast/releases/tag/v0.3.0-rc.1)，解压到新目录后运行 `loopcast.exe`。稳定版 v0.2.0 只支持 LiveKit。
 
-从 [GitHub Releases](https://github.com/Locietta/loopcast/releases/latest) 下载 Windows x64 的 ZIP，解压后运行 `loopcast.exe`。程序未签名，可用 PowerShell 的 `Get-FileHash 文件名.zip -Algorithm SHA256` 与发布页上 ZIP 旁的 SHA-256 核对。
+如需稳定版，从 [GitHub Releases](https://github.com/Locietta/loopcast/releases/latest) 下载 Windows x64 的 ZIP，解压后运行 `loopcast.exe`。程序未签名，可用 PowerShell 的 `Get-FileHash 文件名.zip -Algorithm SHA256` 与发布页上 ZIP 旁的 SHA-256 核对。
 
 ### 选择房间
 
@@ -95,7 +95,7 @@ pwsh -NoProfile -File scripts/dev.ps1 verify
 
 1. 更新工作区版本、`Cargo.lock` 和 `release-notes/v版本号.md`，提交到 `main`。
 2. 在 GitHub Actions 的 **Windows release** 中选择 `main`，填入标签（如 `v0.2.0`）并手动运行。也可执行 `gh workflow run release.yml --ref main -f tag=v0.2.0`。这一步只试打包，运行格式检查、Clippy、全目标构建和测试，另行构建发布版、检查解压内容和命令行版本。
-3. 确认整次运行通过，下载产物并核对 ZIP 和 SHA-256。在 14 天保留期内，给这次运行的**确切提交**打标签并推送。发布任务核对版本和校验值后，将该提交最近一次成功试打包的原始 ZIP 上传到 GitHub Releases。校验文件仅供工作流内部使用。缺少匹配的成功试运行或产物时，发布会失败。
+3. 确认整次运行通过，下载产物并核对 ZIP 和 SHA-256。在 14 天保留期内，给这次运行的**确切提交**打标签并推送。发布任务核对版本和校验值后，将该提交最近一次成功试打包的原始 ZIP 上传到 GitHub Releases。校验文件仅供工作流内部使用。缺少匹配的成功试运行或产物时，发布会失败。带预发布后缀的版本（如 `v0.3.0-rc.1`）会标记为预发布，保留原稳定版下载入口。
 
 ## 实现
 
@@ -116,9 +116,9 @@ pwsh -NoProfile -File scripts/dev.ps1 verify
 | `crates/cli` | `loopcast-cli` |
 | `crates/app` | `loopcast`，[GPUI](https://www.gpui.rs) + [GPUI Kit](https://github.com/longbridge/gpui-kit) 界面 |
 
-## P2P 验证（2026-12-12）
+## P2P 验证（2026-12-13）
 
-已在一台 Windows 电脑的 EasyTier 网卡上运行多个独立客户端实例。四方建立语音连接，三名观众分别解码同一份合成 H.264 画面、麦克风音频和设备音频。创建者离开后画面和文字聊天继续，剩余成员邀请新成员成功。另测了静音入房、耳机静音同步、退房清理、错误邀请和进程间链接转发。桌面测试只采集测试程序自身窗口，另一客户端成功解码 1068×720 画面，停止共享后可用对方的邀请重新入房。另用模拟画面验证网格、聚焦和全屏。未验证跨机器 NAT、中继性能及真实多人听感。
+已在一台 Windows 电脑的 EasyTier 网卡上运行多个独立客户端实例。四方建立语音连接，三名观众分别解码同一份合成 H.264 画面、麦克风音频和设备音频。创建者离开后画面和文字聊天继续，剩余成员邀请新成员成功。另测了画面协商失败时语音和聊天继续、断线重试、静音入房、耳机静音同步、退房清理、错误邀请和进程间链接转发。桌面测试只采集测试程序自身窗口，另一客户端成功解码画面，停止观看后编码暂停，再次观看时恢复。停止共享后可用对方的邀请重新入房。另用模拟画面验证网格、聚焦和全屏。未验证跨机器 NAT、中继性能及真实多人听感。
 
 以下测试需要 EasyTier 虚拟网卡。`four_peers` 另需带 libx264 的 FFmpeg，测试信号在内存中生成。`mesh_client_lifecycle` 使用本机音频设备并静音加入。`native_mesh` 还需要 Windows 桌面和硬件 H.264 编码器，使用独立测试配置。
 

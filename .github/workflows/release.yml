@@ -73,4 +73,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           $zip = "target/dist/loopcast-$env:TAG-windows-x64.zip"
-          gh release create $env:TAG $zip --repo $env:GITHUB_REPOSITORY --verify-tag --title "loopcast $env:TAG" --notes-file "release-notes/$env:TAG.md"
+          $flags = @()
+          if ($env:TAG -match '^v\d+\.\d+\.\d+-') {
+            $flags = @('--prerelease', '--latest=false')
+          }
+          gh release create $env:TAG $zip --repo $env:GITHUB_REPOSITORY --verify-tag --title "loopcast $env:TAG" --notes-file "release-notes/$env:TAG.md" @flags
