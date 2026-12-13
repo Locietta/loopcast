@@ -1,0 +1,9 @@
+# loopcast
+
+Windows x64 客户端，为小群朋友提供语音、游戏画面与设备声音共享。默认使用 EasyTier P2P，LiveKit 模式用于网页互通。先看 `git status -sb`，有 `AGENTS.local.md` 时也读它。
+
+- **定位代码**　`crates/core` 管房间、P2P、采集、编解码和混音，`crates/app` 管 GPUI、窗口与托盘，`crates/cli` 管诊断工具。交互见 [DESIGN.md](DESIGN.md)，传输与媒体见 [docs/DESIGN.md](docs/DESIGN.md)。界面和用户文档用简体中文，代码标识符与注释用英文。
+- **构建与检查**　在仓库根目录执行 `pwsh -NoProfile -File scripts/dev.ps1 verify`，与 Windows CI 一致。按需单跑 `format-check`、`lint`、`build`、`test`，`format` 会改文件。保留 MSVC 的静态 CRT 配置和 Cargo.lock。新增行为补回归测试。
+- **桌面验证**　`pwsh -NoProfile -File scripts/dev.ps1 run` 使用独立调试配置。按 [README.md](README.md) 选择需要设备的测试，说明实测范围。只采集专用测试窗口，避免操作用户的键鼠、录制桌面或加入真实房间。不要记录邀请密钥、令牌或私人配置。
+- **媒体约束**　麦克风与设备声音独立，系统声音排除本进程树。应用声音采集失败时保持无声。只向主动观看的成员发画面和设备声音，验证停止观看与退房后的清理。区分 EasyTier 直连和中继。
+- **协作**　保留其他人的改动。临时工作树放在 `.worktrees/`，日志放在 `notes/runs/` 或 `target/`。提交前检查暂存差异；发布按 README 的试打包流程，只有用户要求时才推送、打标签或发布。

@@ -77,6 +77,18 @@ cargo build --release
 
 LiveKit 的 libwebrtc 使用静态 CRT，仓库里的 `.cargo/config.toml` 已经为 MSVC 打开了 `+crt-static`。
 
+### 开发检查（2026-12-13）
+
+使用 PowerShell 7.4+，Rust 工具链需包含 rustfmt 和 Clippy。在仓库根目录执行以下命令。
+
+```powershell
+pwsh -NoProfile -File scripts/dev.ps1 verify
+```
+
+`verify` 与 Windows CI 共用入口，依次运行格式检查、Clippy（警告视作错误）、全目标构建和工作区测试。可将参数换为 `format-check`、`lint`、`build` 或 `test` 单独执行。`format` 会格式化整个工作区。`run` 启动调试版桌面客户端，默认使用独立的 `workspace` 配置，可通过 `LOOPCAST_DEV_PROFILE` 指定其他调试配置。需要音频设备、EasyTier 或可交互桌面的测试仍须单独执行。
+
+本地可用 `git config --local core.hooksPath hooks` 启用提交检查。已有自定义钩子时请先检查现有设置。钩子检查暂存内容的空白错误和 Rust 格式，保留未暂存的编辑。协作约定见 [AGENTS.md](AGENTS.md)，本机说明可写入 Git 忽略的 `AGENTS.local.md`。
+
 ### 发布流程（2026-12-12）
 
 1. 更新工作区版本、`Cargo.lock` 和 `release-notes/v版本号.md`，提交到 `main`。

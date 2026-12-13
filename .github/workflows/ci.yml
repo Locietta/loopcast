@@ -20,7 +20,5 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
-      - run: cargo fmt --all --check
-      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
-      - run: cargo build --locked --workspace --all-targets
-      - run: cargo test --locked --workspace
+      - name: Check formatting, lint, build and test
+        run: ./scripts/dev.ps1 verify

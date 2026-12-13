@@ -1,0 +1,2 @@
+#!/bin/sh
+exec pwsh -NoProfile -File scripts/dev.ps1 staged

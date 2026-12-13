@@ -102,7 +102,7 @@ crates/
 - **聊天**：Meet（`@livekit/components` 2.9）用 Text Stream，话题 `lk.chat`：发 `send_text(text, topic="lk.chat")`，收 `RoomEvent::TextStreamOpened` 中 `topic == "lk.chat"`。不要用 `send_chat_message`，忽略旧的 `lk-chat-topic` 数据包。
 - **attributes**：Meet 签发的令牌没有 `canUpdateOwnMetadata`，`set_attributes` 会被拒。编排者会给服务器上的 Meet 补丁加上该权限；客户端在被拒时只记警告、功能降级，不得报错退出。
 
-## 6. 工作包
+## 6. 工作包（早期开发分工，现已结束）
 
 | WP | 负责 | 分支 | 拥有的文件 |
 |---|---|---|---|
@@ -117,7 +117,7 @@ crates/
 ## 7. 开发约定
 
 - 构建：`cargo build --workspace`；必须保留 `.cargo/config.toml` 的 `+crt-static`（libwebrtc 预编译为 /MT）。首次全量构建约 5–6 分钟。
-- 提交前：`cargo fmt --all`、`cargo clippy --workspace`、`cargo build --workspace` 零警告、`cargo test --workspace` 通过。
+- 提交前运行 `pwsh -NoProfile -File scripts/dev.ps1 verify`，各项检查见 [开发检查](../README.md#开发检查2026-12-13)。
 - 测试服务器：Meet 地址通过环境变量 `LOOPCAST_MEET_URL` 提供（不要写进仓库）。测试房间名用 `loopcast-dev-<wp>-*`，不要进入其他房间。**不要打印或记录参与者令牌。**
 - 启动时必须调用 `clear_proxy_env()`（LiveKit 会读 `HTTPS_PROXY` 但不认 `NO_PROXY`）和 `sources::enable_dpi_awareness()`。
 - 代码注释与标识符用英文；用户可见文案用简体中文。
