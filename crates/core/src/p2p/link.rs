@@ -14,16 +14,70 @@ use tokio::{
 };
 
 pub(super) struct Link {
+    pub ice_tcp: bool,
     pub stream: TcpStream,
     pub tx: Cipher,
     pub rx: Cipher,
     pub me: SocketAddrV4,
     pub peer: SocketAddrV4,
     pub factory: PeerConnectionFactory,
-    pub mic: NativeAudioSource,
+    pub voice: Voice,
     pub updates: mpsc::Sender<Update>,
     pub local: watch::Receiver<Local>,
     pub subscription: watch::Receiver<bool>,
+}
+
+pub(super) struct Voice {
+    call: Call,
+    tracks: mpsc::UnboundedReceiver<MediaStreamTrack>,
+    early: Vec<Message>,
+}
+
+impl Voice {
+    pub(super) async fn connect(
+        est: &mut super::Established,
+        me: SocketAddrV4,
+        factory: &PeerConnectionFactory,
+        mic: NativeAudioSource,
+    ) -> Result<Self> {
+        let peer = est.peer;
+        let call = Call::new(factory, *me.ip(), *peer.ip(), est.hello.ice_tcp)?;
+        let tracks = call.tracks();
+        call.voice(factory, mic)?;
+        let mut early = Vec::new();
+        if me < peer {
+            est.tx
+                .send(&mut est.stream, &Message::VoiceOffer(call.offer().await?))
+                .await?;
+        }
+        loop {
+            match est.rx.recv(&mut est.stream).await? {
+                Message::VoiceOffer(offer) if me > peer => {
+                    let answer = call.answer(offer).await?;
+                    est.tx.send(&mut est.stream, &Message::VoiceAnswer(answer)).await?;
+                    break;
+                }
+                Message::VoiceAnswer(answer) if me < peer => {
+                    call.apply(answer, SdpType::Answer).await?;
+                    break;
+                }
+                // Legacy clients can send presence and introductions before SDP.
+                Message::Ping => {}
+                msg @ (Message::Status(_) | Message::Members(_) | Message::Chat(_, _)) if early.len() < 16 => {
+                    early.push(msg)
+                }
+                _ => bail!("语音协商顺序异常"),
+            }
+        }
+        loop {
+            match call.state() {
+                PeerConnectionState::Connected => break,
+                PeerConnectionState::Failed | PeerConnectionState::Closed => bail!("语音通道不可用"),
+                _ => tokio::time::sleep(Duration::from_millis(25)).await,
+            }
+        }
+        Ok(Self { call, tracks, early })
+    }
 }
 
 // Poll screen setup alongside voice and signaling. Replacing a job drops its
@@ -65,6 +119,9 @@ impl Link {
         let (mut r, mut w) = self.stream.split();
         let (in_tx, mut incoming) = mpsc::channel(32);
         let (out, mut outgoing) = mpsc::channel(32);
+        for msg in self.voice.early {
+            in_tx.try_send(msg).map_err(|_| anyhow::anyhow!("入房消息过多"))?;
+        }
         // Keep partial TCP reads alive when UI commands or media callbacks arrive.
         let reader = async {
             loop {
@@ -89,10 +146,10 @@ impl Link {
         };
         let send = |m| out.try_send(m).map_err(|_| anyhow::anyhow!("连接拥塞"));
         let factory = self.factory;
+        let tcp = self.ice_tcp;
         let media = async {
-            let voice = Call::new(&factory, *me.ip(), *peer.ip())?;
-            let mut mic = voice.tracks();
-            voice.voice(&factory, self.mic)?;
+            let voice = self.voice.call;
+            let mut mic = self.voice.tracks;
             let mut incoming_screen: Option<(Call, mpsc::UnboundedReceiver<MediaStreamTrack>)> = None;
             let mut sending: Option<(u64, Call)> = None;
             let mut viewer = false;
@@ -103,11 +160,7 @@ impl Link {
             let mut incoming_setup = None;
             let mut local = self.local.borrow_and_update().clone();
             send(Message::Status(local.status.clone()))?;
-            if me < peer {
-                send(Message::VoiceOffer(voice.offer().await?))?;
-            }
             let mut tick = tokio::time::interval(Duration::from_secs(2));
-            let mut connected = false;
             let mut last_ok = Instant::now();
             loop {
                 let input = tokio::select! {
@@ -132,10 +185,6 @@ impl Link {
                         match voice.state() {
                             PeerConnectionState::Connected => {
                                 last_ok = Instant::now();
-                                if !connected {
-                                    connected = true;
-                                    emit(Event::Online(id.clone()))?;
-                                }
                             }
                             PeerConnectionState::Failed | PeerConnectionState::Closed => bail!("语音连接中断"),
                             _ => ensure!(last_ok.elapsed() < Duration::from_secs(16), "语音连接超时"),
@@ -248,18 +297,14 @@ impl Link {
                         Message::Ack(n) => updates
                             .try_send(Update::Ack(peer, n))
                             .map_err(|_| anyhow::anyhow!("回执队列已满"))?,
-                        Message::VoiceOffer(offer) => {
-                            ensure!(me > peer, "重复连接");
-                            send(Message::VoiceAnswer(voice.answer(offer).await?))?;
-                        }
-                        Message::VoiceAnswer(answer) => voice.apply(answer, SdpType::Answer).await?,
+                        Message::VoiceOffer(_) | Message::VoiceAnswer(_) => bail!("重复语音协商"),
                         Message::Watch(n) => {
                             sending = None;
                             outgoing_setup = None;
                             if let Some(feed) = local.feed.clone() {
                                 let factory = factory.clone();
                                 outgoing_setup = Some(setup(n, async move {
-                                    let mut screen = Call::new(&factory, *me.ip(), *peer.ip())?;
+                                    let mut screen = Call::new(&factory, *me.ip(), *peer.ip(), tcp)?;
                                     screen.screen(&factory, &feed)?;
                                     let offer = screen.offer().await?;
                                     Ok((screen, Some(offer)))
@@ -276,7 +321,7 @@ impl Link {
                             if request.is_some_and(|(wanted, _)| wanted == n) {
                                 let factory = factory.clone();
                                 incoming_setup = Some(setup(n, async move {
-                                    let screen = Call::new(&factory, *me.ip(), *peer.ip())?;
+                                    let screen = Call::new(&factory, *me.ip(), *peer.ip(), tcp)?;
                                     let tracks = screen.tracks();
                                     let answer = screen.answer(offer).await?;
                                     Ok((screen, tracks, answer))

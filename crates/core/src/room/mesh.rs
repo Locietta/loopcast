@@ -79,7 +79,7 @@ impl Actor {
                     identity: id.clone(),
                     name,
                     mic_muted: true,
-                    route: Some("连接中"),
+                    route: Some("P2P"),
                     ..Default::default()
                 };
                 if let Some(v) = &self.voice {
@@ -89,19 +89,8 @@ impl Actor {
                 self.refresh_mesh();
                 self.cue(Cue::PeerJoin);
             }
-            Peer::Online(id) => {
-                if let Some(p) = self.participants.get_mut(&id)
-                    && p.route == Some("连接中")
-                {
-                    p.route = Some("P2P");
-                }
-            }
             Peer::Routes(map) => {
-                for p in self
-                    .participants
-                    .values_mut()
-                    .filter(|p| !p.is_local && p.route != Some("连接中"))
-                {
+                for p in self.participants.values_mut().filter(|p| !p.is_local) {
                     if let Ok(addr) = p.identity.parse::<std::net::SocketAddrV4>() {
                         p.route = Some(match map.get(addr.ip()) {
                             Some(true) => "直连",

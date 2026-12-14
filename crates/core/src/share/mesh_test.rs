@@ -18,7 +18,6 @@ async fn next(m: &mut Mesh) -> Result<Event> {
         Event::Error(e) => bail!("{e}"),
         Event::Joined(_, name) => println!("joined {name}"),
         Event::Left(id) => println!("left {id}"),
-        Event::Online(id) => println!("media connected {id}"),
         Event::WatchFailed(_) => bail!("watch failed"),
         _ => {}
     }
@@ -35,9 +34,10 @@ async fn fully_connected(m: &mut Mesh, peers: usize, source: &str) -> Result<Opt
     let mut voice = None;
     while connected.len() < peers || (!source.is_empty() && voice.is_none()) {
         match next(m).await? {
-            Event::Online(id) => {
-                connected.insert(id);
+            Event::Joined(id, _) => {
+                ensure!(connected.insert(id), "duplicate participant");
             }
+            Event::Left(_) => bail!("participant left during setup"),
             Event::Audio(id, false, a) if id == source => voice = Some(NativeAudioStream::new(a, 48000, 1)),
             _ => {}
         }

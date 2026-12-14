@@ -16,12 +16,16 @@ pub(super) struct Description {
     candidates: Vec<(String, i32, String)>,
 }
 
-fn allowed(candidate: &str, ip: Ipv4Addr) -> bool {
+fn allowed(candidate: &str, ip: Ipv4Addr, tcp: bool) -> bool {
     let fields: Vec<_> = candidate.split_ascii_whitespace().collect();
     fields.len() >= 8
-        && fields[2].eq_ignore_ascii_case("udp")
         && fields[4].parse::<Ipv4Addr>() == Ok(ip)
+        && fields[5].parse::<u16>().is_ok_and(|port| port >= 1024)
         && fields[6..8] == ["typ", "host"]
+        && (fields[2].eq_ignore_ascii_case("udp")
+            || (tcp
+                && fields[2].eq_ignore_ascii_case("tcp")
+                && fields.get(8..10) == Some(["tcptype", "passive"].as_slice())))
 }
 
 pub(super) struct Call {
@@ -29,6 +33,7 @@ pub(super) struct Call {
     candidates: Arc<parking_lot::Mutex<Vec<(String, i32, String)>>>,
     local: Ipv4Addr,
     remote: Ipv4Addr,
+    tcp: bool,
     video: Option<Arc<NativeVideoSource>>,
 }
 
@@ -39,7 +44,7 @@ impl Drop for Call {
 }
 
 impl Call {
-    pub fn new(factory: &PeerConnectionFactory, local: Ipv4Addr, remote: Ipv4Addr) -> Result<Self> {
+    pub fn new(factory: &PeerConnectionFactory, local: Ipv4Addr, remote: Ipv4Addr, tcp: bool) -> Result<Self> {
         let mut config = RtcConfiguration::default();
         config.continual_gathering_policy = ContinualGatheringPolicy::GatherOnce;
         let pc = factory.create_peer_connection(config)?;
@@ -47,7 +52,7 @@ impl Call {
         let out = candidates.clone();
         pc.on_ice_candidate(Some(Box::new(move |c| {
             let s = c.candidate();
-            if allowed(&s, local) {
+            if allowed(&s, local, tcp) {
                 out.lock().push((c.sdp_mid(), c.sdp_mline_index(), s));
             }
         })));
@@ -56,6 +61,7 @@ impl Call {
             candidates,
             local,
             remote,
+            tcp,
             video: None,
         })
     }
@@ -162,7 +168,7 @@ impl Call {
             .set_remote_description(SessionDescription::parse(&desc.sdp, kind)?)
             .await?;
         for (mid, index, candidate) in desc.candidates {
-            ensure!(allowed(&candidate, self.remote), "非 EasyTier 路径");
+            ensure!(allowed(&candidate, self.remote, self.tcp), "非 EasyTier 路径");
             self.pc
                 .add_ice_candidate(IceCandidate::parse(&mid, index, &candidate)?)
                 .await?;
@@ -175,12 +181,18 @@ impl Call {
 mod tests {
     use super::*;
     #[test]
-    fn only_overlay_udp() {
+    fn only_negotiated_overlay_candidates() {
         let ip = Ipv4Addr::new(192, 0, 2, 5);
         let c = "candidate:1 1 udp 2122194687 192.0.2.5 43214 typ host";
-        assert!(allowed(c, ip));
-        assert!(!allowed(c, Ipv4Addr::LOCALHOST));
-        assert!(!allowed(&c.replace("udp", "tcp"), ip));
+        assert!(allowed(c, ip, false));
+        assert!(!allowed(c, Ipv4Addr::LOCALHOST, true));
+        let tcp = format!("{} tcptype passive generation 0", c.replace("udp", "tcp"));
+        assert!(allowed(&tcp, ip, true));
+        assert!(!allowed(&tcp, ip, false));
+        assert!(!allowed(&tcp, Ipv4Addr::LOCALHOST, true));
+        assert!(!allowed(&tcp.replace("passive", "active"), ip, true));
+        assert!(!allowed(&tcp.replace("host", "relay"), ip, true));
+        assert!(!allowed(&tcp.replace("43214", "9"), ip, true));
     }
 }
 
@@ -188,10 +200,22 @@ mod tests {
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 #[ignore = "requires a running EasyTier adapter"]
 async fn voice_pair() -> Result<()> {
+    check_pair(false).await
+}
+
+#[cfg(test)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+#[ignore = "requires a running EasyTier adapter"]
+async fn voice_pair_tcp_only() -> Result<()> {
+    check_pair(true).await
+}
+
+#[cfg(test)]
+async fn check_pair(tcp_only: bool) -> Result<()> {
     let ip = super::network::detect()?.ip;
     let factory = PeerConnectionFactory::default();
-    let a = Call::new(&factory, ip, ip)?;
-    let b = Call::new(&factory, ip, ip)?;
+    let a = Call::new(&factory, ip, ip, tcp_only)?;
+    let b = Call::new(&factory, ip, ip, tcp_only)?;
     let mut ax = a.tracks();
     let mut bx = b.tracks();
     for call in [&a, &b] {
@@ -200,8 +224,15 @@ async fn voice_pair() -> Result<()> {
             NativeAudioSource::new(AudioSourceOptions::default(), 48000, 1, 0),
         )?;
     }
-    let offer = a.offer().await?;
-    let answer = b.answer(offer).await?;
+    let restrict = |mut desc: Description| {
+        if tcp_only {
+            desc.candidates.retain(|(_, _, s)| s.contains(" tcptype passive"));
+        }
+        assert!(!desc.candidates.is_empty());
+        desc
+    };
+    let offer = restrict(a.offer().await?);
+    let answer = restrict(b.answer(offer).await?);
     a.apply(answer, SdpType::Answer).await?;
     tokio::time::timeout(Duration::from_secs(8), async {
         assert!(matches!(ax.recv().await, Some(MediaStreamTrack::Audio(_))));

@@ -46,7 +46,6 @@ struct Local {
 pub(crate) enum Event {
     Ready(String, String),
     Joined(String, String),
-    Online(String),
     Status(String, Presence),
     Left(String),
     Audio(String, bool, RtcAudioTrack),
@@ -129,12 +128,14 @@ impl Mesh {
         let mic = mic.unwrap_or_else(|| NativeAudioSource::new(AudioSourceOptions::default(), 48000, 1, 0));
         let subscriptions = Subscriptions::default();
         let manager = Manager {
+            factory: PeerConnectionFactory::default(),
             subscriptions: subscriptions.clone(),
             me,
             secret,
             network,
             listener,
             hello: Hello {
+                ice_tcp: true,
                 port: me.port(),
                 room,
                 name,
@@ -180,6 +181,7 @@ impl Mesh {
 }
 
 struct Manager {
+    factory: PeerConnectionFactory,
     subscriptions: Subscriptions,
     me: SocketAddrV4,
     network: network::Network,
@@ -199,8 +201,8 @@ struct Established {
 }
 enum Job {
     Routes,
-    Open(Option<SocketAddrV4>, usize, Result<Box<Established>>),
-    Closed(SocketAddrV4, bool, Result<()>),
+    Open(Option<SocketAddrV4>, usize, Result<Box<(Established, link::Voice)>>),
+    Closed(SocketAddrV4, Option<usize>, Result<()>),
 }
 
 struct Pending {
@@ -230,6 +232,15 @@ enum Input {
 }
 const RETRY_SECONDS: [u64; 5] = [2, 4, 8, 16, 30];
 
+// A rapidly flapping link must not restart the retry sequence forever.
+fn next_retry(previous: usize, online: Duration) -> usize {
+    if online >= Duration::from_secs(30) {
+        1
+    } else {
+        previous + 1
+    }
+}
+
 impl Manager {
     fn connect(
         &self,
@@ -238,9 +249,12 @@ impl Manager {
         accepted: Option<TcpStream>,
         retry: usize,
     ) {
+        let factory = self.factory.clone();
+        let mic = self.mic.clone();
         let key = self.secret;
         let local = self.me;
         let hello = Hello {
+            ice_tcp: self.hello.ice_tcp,
             name: self.hello.name.clone(),
             room: self.hello.room.clone(),
             port: local.port(),
@@ -264,7 +278,7 @@ impl Manager {
                 let (hello, tx, rx) = wire::handshake(&mut stream, &key, &hello).await?;
                 peer.set_port(hello.port);
                 ensure!(target.is_none_or(|addr| addr == peer), "地址不匹配");
-                Ok(Established {
+                Ok::<_, anyhow::Error>(Established {
                     peer,
                     hello,
                     stream,
@@ -272,11 +286,22 @@ impl Manager {
                     rx,
                 })
             };
-            let result = timeout(Duration::from_secs(8), open)
+            let result = async {
+                let mut est = timeout(Duration::from_secs(8), open)
+                    .await
+                    .context("连接超时，请检查 EasyTier 和防火墙")??;
+                // Finish ICE before advertising a participant or announcing the room.
+                let voice = timeout(
+                    Duration::from_secs(14),
+                    link::Voice::connect(&mut est, local, &factory, mic),
+                )
                 .await
-                .context("连接超时，请检查 EasyTier 和防火墙")
-                .and_then(|r| r);
-            Job::Open(target, retry, result.map(Box::new))
+                .context("语音连接超时，请检查双方 EasyTier 与防火墙")?
+                .context("无法建立语音连接，请双方更新客户端并检查 EasyTier")?;
+                Ok(Box::new((est, voice)))
+            }
+            .await;
+            Job::Open(target, retry, result)
         });
     }
     async fn run(mut self, seed: Option<SocketAddrV4>, mut commands: mpsc::Receiver<Chat>) -> Result<()> {
@@ -285,7 +310,6 @@ impl Manager {
         let mut dialing = HashSet::new();
         let mut joining = seed;
         let (updates, mut incoming) = mpsc::channel(128);
-        let factory = PeerConnectionFactory::default();
         let mut serial = 0u64;
         let mut pending = HashMap::<u64, Pending>::new();
         let mut sweep = tokio::time::interval(Duration::from_millis(500));
@@ -344,21 +368,27 @@ impl Manager {
                         if let Some(addr) = target {
                             dialing.remove(&addr);
                         }
-                        let est = match result {
+                        let (est, voice) = match result {
                             Ok(est) => *est,
                             Err(e) if joining.is_some() => {
-                                return Err(e.context("无法加入，请检查 EasyTier 或请在线成员重新邀请"));
+                                log::warn!("P2P join failed: {e}");
+                                return Err(e);
                             }
-                            Err(_) => {
-                                if let Some(addr) = target
-                                    && !peers.contains_key(&addr)
-                                    && retry < RETRY_SECONDS.len()
-                                    && dialing.insert(addr)
-                                {
+                            Err(e) => {
+                                let Some(addr) = target.filter(|addr| !peers.contains_key(addr)) else {
+                                    continue;
+                                };
+                                log::warn!("P2P reconnect attempt {retry} failed: {e}");
+                                if retry < RETRY_SECONDS.len() {
                                     if retry == 0 {
                                         self.tx.send(Event::Notice("部分成员未连接，正在重试".into())).await?;
                                     }
+                                    dialing.insert(addr);
                                     self.connect(&mut jobs, Some(addr), None, retry + 1);
+                                } else {
+                                    self.tx
+                                        .send(Event::Notice("无法重新连接，请让在线成员重新邀请".into()))
+                                        .await?;
                                 }
                                 continue;
                             }
@@ -381,22 +411,28 @@ impl Manager {
                             tx.try_send(Message::Members(peers.keys().copied().collect())).ok();
                         }
                         let link = link::Link {
+                            ice_tcp: est.hello.ice_tcp,
                             stream: est.stream,
                             tx: est.tx,
                             rx: est.rx,
                             me: self.me,
                             peer,
-                            factory: factory.clone(),
-                            mic: self.mic.clone(),
+                            factory: self.factory.clone(),
+                            voice,
                             updates: updates.clone(),
                             local: self.status.clone(),
                             subscription: self.subscriptions.add(peer),
                         };
                         peers.insert(peer, tx);
                         self.tx.send(Event::Joined(peer.to_string(), est.hello.name)).await?;
-                        jobs.spawn(async move { Job::Closed(peer, target.is_some(), link.run(rx).await) });
+                        jobs.spawn(async move {
+                            let started = tokio::time::Instant::now();
+                            let result = link.run(rx).await;
+                            let next = next_retry(retry, started.elapsed());
+                            Job::Closed(peer, target.map(|_| next), result)
+                        });
                     }
-                    Job::Closed(peer, dialed, result) => {
+                    Job::Closed(peer, next, result) => {
                         peers.remove(&peer);
                         self.subscriptions.remove(peer);
                         // A leave and a chat send can cross in flight. Only live
@@ -411,10 +447,16 @@ impl Manager {
                             }
                         }
                         self.tx.send(Event::Left(peer.to_string())).await?;
-                        if let Err(e) = result {
-                            log::debug!("P2P link closed: {e}");
-                            if dialed && dialing.insert(peer) {
-                                self.connect(&mut jobs, Some(peer), None, 1);
+                        if let Err(e) = result
+                            && let Some(attempt) = next
+                        {
+                            log::info!("P2P link closed (retry {attempt}): {e}");
+                            if attempt > RETRY_SECONDS.len() {
+                                self.tx
+                                    .send(Event::Notice("连接反复中断，请让在线成员重新邀请".into()))
+                                    .await?;
+                            } else if dialing.insert(peer) {
+                                self.connect(&mut jobs, Some(peer), None, attempt);
                             }
                         }
                     }
@@ -505,6 +547,7 @@ mod tests {
         let addr = SocketAddrV4::new(ip, listener.local_addr()?.port());
         let key = wire::random()?;
         let hello = Hello {
+            ice_tcp: false,
             name: "publisher".into(),
             room: "test".into(),
             port: addr.port(),
@@ -512,8 +555,14 @@ mod tests {
         let mut guest = Mesh::start("guest".into(), String::new(), Some(&wire::invite(addr, &key)), None)?;
         let (mut socket, _) = listener.accept().await?;
         let (remote, mut tx, mut rx) = wire::handshake(&mut socket, &key, &hello).await?;
+        // Legacy publishers announce their share before negotiating voice.
+        let status = Presence {
+            sharing: true,
+            ..Default::default()
+        };
+        tx.send(&mut socket, &Message::Status(status.clone())).await?;
         let factory = PeerConnectionFactory::default();
-        let voice = rtc::Call::new(&factory, ip, ip)?;
+        let voice = rtc::Call::new(&factory, ip, ip, false)?;
         voice.voice(
             &factory,
             NativeAudioSource::new(AudioSourceOptions::default(), 48000, 1, 0),
@@ -535,7 +584,21 @@ mod tests {
                 _ => {}
             }
         }
-        while !matches!(guest.events.recv().await.context("mesh ended")?, Event::Online(_)) {}
+        assert!(matches!(guest.events.recv().await, Some(Event::Ready(_, _))));
+        assert!(matches!(
+            guest.events.recv().await,
+            Some(Event::Joined(id, name)) if id == addr.to_string() && name == "publisher"
+        ));
+        loop {
+            match guest.events.recv().await.context("mesh ended")? {
+                Event::Status(_, s) => {
+                    assert_eq!(s, status);
+                    break;
+                }
+                Event::Audio(_, false, _) | Event::Routes(_) => {}
+                _ => bail!("unexpected event before initial status"),
+            }
+        }
         ensure!(guest.watch(&addr.to_string(), true));
         loop {
             if let Message::Watch(n) = rx.recv(&mut socket).await? {
@@ -555,9 +618,77 @@ mod tests {
         drop(socket);
         drop(listener.accept().await?);
         let (mut socket, _) = listener.accept().await?;
-        wire::handshake(&mut socket, &key, &hello).await?;
+        let (remote, tx, rx) = wire::handshake(&mut socket, &key, &hello).await?;
+        let mut rejoined = Established {
+            peer: SocketAddrV4::new(ip, remote.port),
+            hello: remote,
+            stream: socket,
+            tx,
+            rx,
+        };
+        let _voice = link::Voice::connect(
+            &mut rejoined,
+            addr,
+            &factory,
+            NativeAudioSource::new(AudioSourceOptions::default(), 48000, 1, 0),
+        )
+        .await?;
         while !matches!(guest.events.recv().await.context("mesh ended")?, Event::Left(_)) {}
         while !matches!(guest.events.recv().await.context("mesh ended")?, Event::Joined(_, _)) {}
+        Ok(())
+    }
+
+    #[test]
+    fn reconnect_budget_only_resets_after_stable_media() {
+        let mut attempt = 0;
+        for _ in 0..=RETRY_SECONDS.len() {
+            attempt = next_retry(attempt, Duration::from_secs(2));
+        }
+        assert!(attempt > RETRY_SECONDS.len());
+        assert_eq!(next_retry(4, Duration::from_secs(30)), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    #[ignore = "requires a running EasyTier adapter"]
+    async fn signaling_alone_never_announces_a_peer() -> Result<()> {
+        let ip = network::detect()?.ip;
+        let listener = TcpListener::bind((ip, 0)).await?;
+        let addr = SocketAddrV4::new(ip, listener.local_addr()?.port());
+        let key = wire::random()?;
+        let mut guest = Mesh::start("guest".into(), String::new(), Some(&wire::invite(addr, &key)), None)?;
+        let (mut socket, _) = timeout(Duration::from_secs(5), listener.accept()).await??;
+        let hello = Hello {
+            ice_tcp: true,
+            name: "host".into(),
+            room: "test".into(),
+            port: addr.port(),
+        };
+        wire::handshake(&mut socket, &key, &hello).await?;
+        // Old behavior reported Ready and Joined even though no media was exchanged.
+        assert!(timeout(Duration::from_millis(300), guest.events.recv()).await.is_err());
+        drop(socket);
+        assert!(matches!(
+            timeout(Duration::from_secs(5), guest.events.recv()).await?,
+            Some(Event::Error(_))
+        ));
+
+        // The inviter must also stay quiet when a guest repeatedly connects
+        // and closes the control socket without establishing voice.
+        let mut host = Mesh::start("host".into(), "test".into(), None, None)?;
+        assert!(matches!(host.events.recv().await, Some(Event::Ready(_, _))));
+        let (addr, key) = wire::parse(&host.invite)?;
+        let hello = Hello {
+            ice_tcp: true,
+            name: "guest".into(),
+            room: String::new(),
+            port: listener.local_addr()?.port(),
+        };
+        for _ in 0..2 {
+            let mut socket = TcpStream::connect(addr).await?;
+            timeout(Duration::from_secs(5), wire::handshake(&mut socket, &key, &hello)).await??;
+            assert!(timeout(Duration::from_millis(300), host.events.recv()).await.is_err());
+        }
+        assert!(timeout(Duration::from_millis(300), host.events.recv()).await.is_err());
         Ok(())
     }
 

@@ -49,6 +49,9 @@ pub(super) fn parse(input: &str) -> Result<(SocketAddrV4, Secret)> {
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct Hello {
+    // Old clients reject every non-UDP candidate, so negotiate before offering TCP.
+    #[serde(default)]
+    pub ice_tcp: bool,
     pub port: u16,
     pub room: String,
     pub name: String,
@@ -135,7 +138,8 @@ pub(super) async fn handshake(
     let mut tx = Cipher::derive(secret, &mine, &theirs)?;
     let mut rx = Cipher::derive(secret, &theirs, &mine)?;
     tx.send(stream, local).await?;
-    let peer: Hello = rx.recv(stream).await?;
+    let mut peer: Hello = rx.recv(stream).await?;
+    peer.ice_tcp &= local.ice_tcp;
     ensure!(
         peer.port >= 1024 && !peer.name.trim().is_empty() && peer.name.len() <= 160 && peer.room.len() <= 256,
         "无效房间信息"
@@ -158,6 +162,7 @@ mod tests {
     async fn wrong_invite_cannot_exchange_membership() {
         let (mut a, mut b) = tokio::io::duplex(4096);
         let hello = Hello {
+            ice_tcp: false,
             port: 54222,
             room: "test".into(),
             name: "guest".into(),
