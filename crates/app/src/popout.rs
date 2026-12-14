@@ -45,11 +45,16 @@ impl Popout {
 }
 
 impl Render for Popout {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         let layer = StyleRefinement::default().absolute().size_full();
         div()
             .relative()
             .size_full()
+            // GPUI reuses mouse listeners but drops native control hitboxes
+            // when replaying cached paint. Register drag on every video frame.
+            .when(!window.is_fullscreen(), |d| {
+                d.window_control_area(WindowControlArea::Drag)
+            })
             .child(self.video.clone().cached(layer.clone()))
             .child(self.controls.clone().cached(layer))
     }
@@ -376,7 +381,6 @@ impl Render for Controls {
             .track_focus(&self.focus)
             .size_full()
             .relative()
-            .when(!full, |d| d.window_control_area(WindowControlArea::Drag))
             .on_mouse_move(cx.listener(|this, _, window, cx| this.moved(window, cx)))
             .on_hover(cx.listener(|this, over, window, cx| {
                 if *over {
@@ -464,6 +468,40 @@ mod tests {
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
 
+    use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
+    use windows::Win32::Graphics::Gdi::ClientToScreen;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetClientRect, HTCAPTION, HTCLIENT, HTTOP, SendMessageW, WM_MOUSEMOVE, WM_NCHITTEST,
+    };
+
+    // Exercise GPUI's last rendered hitboxes without moving the user's pointer.
+    fn check_drag_regions(handle: isize, scale: f32) -> anyhow::Result<()> {
+        let h = HWND(handle as _);
+        let packed = |x: i32, y: i32| Some(LPARAM(((x & 0xffff) | (y << 16)) as isize));
+        let mut rect = RECT::default();
+        let mut origin = POINT::default();
+        // SAFETY: the test owns this window, on the current UI thread.
+        unsafe {
+            GetClientRect(h, &mut rect)?;
+            ClientToScreen(h, &mut origin).ok()?;
+            let inset = (28. * scale) as i32;
+            for (x, y, expected) in [
+                (rect.right / 2, rect.bottom / 2, HTCAPTION),
+                (rect.right - inset, inset, HTCLIENT),
+                (rect.right / 2, 1, HTTOP),
+            ] {
+                SendMessageW(h, WM_MOUSEMOVE, None, packed(x, y));
+                let hit = SendMessageW(h, WM_NCHITTEST, None, packed(origin.x + x, origin.y + y));
+                anyhow::ensure!(
+                    hit.0 as u32 == expected,
+                    "hit at {x},{y}: expected {expected}, got {}",
+                    hit.0
+                );
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     #[ignore = "opens a native window on an interactive Windows desktop"]
     fn native_window_follows_mailbox_resolution() {
@@ -478,7 +516,17 @@ mod tests {
                     let outcome: anyhow::Result<()> = async {
                         let popout = opened.await?;
                         let window = popout.handle;
-                        let video = popout.view.read_with(cx, |p, _| p.video().clone());
+                        let video = popout.view.update(cx, |p, cx| {
+                            // A real pointer outside the test window can hide the toolbar
+                            // before we probe its hitboxes.
+                            p.controls.update(cx, |controls, cx| {
+                                controls.timer = None;
+                                controls.keep_controls = true;
+                                controls.visible = true;
+                                cx.notify();
+                            });
+                            p.video().clone()
+                        });
                         for (w, h) in [(480, 360), (360, 480), (640, 360)] {
                             mailbox.push(VideoFrame {
                                 width: w,
@@ -500,6 +548,20 @@ mod tests {
                                 anyhow::ensure!(Instant::now() < deadline, "frame {w}×{h}, client stayed {cw}×{ch}");
                             }
                         }
+                        // Repaint only the video, leaving the controls cached.
+                        for _ in 0..3 {
+                            mailbox.push(VideoFrame {
+                                width: 640,
+                                height: 360,
+                                bgra: vec![80; 640 * 360 * 4],
+                                timestamp_us: 0,
+                            });
+                            cx.background_executor().timer(Duration::from_millis(80)).await;
+                        }
+                        let (hwnd, scale) = window.update(cx, |_, window, _| {
+                            (super::win32::window_hwnd(window).unwrap(), window.scale_factor())
+                        })?;
+                        check_drag_regions(hwnd, scale)?;
                         popout.view.update(cx, |p, cx| p.stream_ended(cx));
                         let deadline = Instant::now() + Duration::from_secs(3);
                         while video.read_with(cx, |v, _| v.info().has_frame) {
