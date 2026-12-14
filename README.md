@@ -93,9 +93,34 @@ LiveKit 的 libwebrtc 使用静态 CRT，仓库里的 `.cargo/config.toml` 已�
 pwsh -NoProfile -File scripts/dev.ps1 verify
 ```
 
-`verify` 与 Windows CI 共用入口，依次运行格式检查、Clippy（警告视作错误）、全目标构建和工作区测试。可将参数换为 `format-check`、`lint`、`build` 或 `test` 单独执行。`format` 会格式化整个工作区。`run` 启动调试版桌面客户端，默认使用独立的 `workspace` 配置，可通过 `LOOPCAST_DEV_PROFILE` 指定其他调试配置。需要音频设备、EasyTier 或可交互桌面的测试仍须单独执行。
+`verify` 与 Windows CI 共用入口，依次运行格式检查、Clippy（警告视作错误）、全目标构建和工作区测试。可将参数换为 `format-check`、`lint`、`build` 或 `test` 单独执行。`format` 会格式化整个工作区。`run` 启动调试版桌面客户端，默认按槽位使用独立的 `workspace-1` 至 `workspace-3` 配置，可通过 `LOOPCAST_DEV_PROFILE` 指定其他调试配置。需要音频设备、EasyTier 或可交互桌面的测试仍须单独执行。
 
 本地可用 `git config --local core.hooksPath hooks` 启用提交检查。已有自定义钩子时请先检查现有设置。钩子检查暂存内容的空白错误和 Rust 格式，保留未暂存的编辑。协作约定见 [AGENTS.md](AGENTS.md)，本机说明可写入 Git 忽略的 `AGENTS.local.md`。
+
+### 联网开发与防火墙（2026-12-14）
+
+Windows 防火墙按程序路径识别应用。开发入口从 Cargo 的构建结果选择可执行文件，复制到当前用户的 `%LOCALAPPDATA%\loopcast-dev\slot-1\loopcast-dev.exe` 等固定位置再启动。三个槽位由所有工作树共享，互斥使用，程序退出后删除副本。全忙时等待一个任务结束再试。仅在信任的检出目录中使用。正式版和直接运行的 Cargo 测试不经过这些路径。
+
+```powershell
+pwsh -NoProfile -File scripts/dev.ps1 run
+pwsh -NoProfile -File scripts/dev.ps1 cli --version
+pwsh -NoProfile -File scripts/dev.ps1 net-test core voice_pair
+```
+
+`net-test core` 或 `net-test app` 每次执行一个指定的忽略测试。填写完整函数名，重名时加模块路径。示例程序使用 `example <示例名> [参数]`。常规 `verify` 保留原来的离线测试流程。
+
+如需预先配置防火墙，连接 EasyTier 后在仓库根目录使用系统自带的 Windows PowerShell。先预览，再以同一用户的管理员权限单独运行安装命令。普通开发和测试使用非管理员权限。
+
+```powershell
+powershell.exe -NoProfile -File scripts/dev-firewall.ps1 Preview
+powershell.exe -NoProfile -File scripts/dev-firewall.ps1 Install
+```
+
+只允许三个固定程序从当前 EasyTier 网卡、当前本机 IPv4 和该网卡子网接收入站 TCP 与 UDP，适用于网卡的任意网络类别。检测到多个 EasyTier 地址或掩码超出 /16 至 /30 时停止。网卡或地址变化后重新安装。将 `Install` 换成 `Remove` 可删除本用户的开发规则。
+
+清理历史弹窗规则时，先运行 `Preview -Prune`，确认后再运行 `Install -Prune`。它仅清理本仓库中未运行的 Cargo 哈希测试程序和已删除工作树程序的自动允许规则。保留拒绝规则、自定义规则与正式版规则。清理不会删除任何构建产物，之后直接运行旧测试程序仍可能弹窗。
+
+已在本机验证三个槽位的 UDP 与 TCP 连接测试、全忙时拒绝第四次启动、退出清理和 CLI 复用，验证前后开发规则均为 6 条。连接 EasyTier 并确认没有其他测试在运行后，可用 `pwsh -NoProfile -File scripts/test-dev-slots.ps1` 复测。
 
 ### 发布流程（2026-12-12）
 
@@ -131,15 +156,14 @@ pwsh -NoProfile -File scripts/dev.ps1 verify
 以下测试需要 EasyTier 虚拟网卡。`four_peers` 另需带 libx264 的 FFmpeg，测试信号在内存中生成。`mesh_client_lifecycle` 使用本机音频设备并静音加入。`native_mesh` 还需要 Windows 桌面和硬件 H.264 编码器，使用独立测试配置。
 
 ```powershell
-cargo test --locked -p loopcast-core voice_pair -- --ignored --test-threads=1
-cargo test --locked -p loopcast-core signaling_alone -- --ignored
-cargo test --locked -p loopcast-core screen_failure_and_reconnect -- --ignored
-cargo test --locked -p loopcast-core four_peers -- --ignored
-cargo test --locked -p loopcast-core mesh_client_lifecycle -- --ignored
-$env:LOOPCAST_DEV_PROFILE = 'p2p-smoke'
-cargo test --locked -p loopcast --bin loopcast native_mesh -- --ignored
-cargo test --locked -p loopcast --bin loopcast native_window_follows_mailbox_resolution -- --ignored
-Remove-Item Env:LOOPCAST_DEV_PROFILE
+pwsh -NoProfile -File scripts/dev.ps1 net-test core voice_pair
+pwsh -NoProfile -File scripts/dev.ps1 net-test core voice_pair_tcp_only
+pwsh -NoProfile -File scripts/dev.ps1 net-test core signaling_alone_never_announces_a_peer
+pwsh -NoProfile -File scripts/dev.ps1 net-test core screen_failure_and_reconnect
+pwsh -NoProfile -File scripts/dev.ps1 net-test core four_peers
+pwsh -NoProfile -File scripts/dev.ps1 net-test core mesh_client_lifecycle
+pwsh -NoProfile -File scripts/dev.ps1 net-test app native_mesh
+pwsh -NoProfile -File scripts/dev.ps1 net-test app native_window_follows_mailbox_resolution
 ```
 
 ## 音频验证
@@ -152,7 +176,7 @@ Remove-Item Env:LOOPCAST_DEV_PROFILE
 ```powershell
 cargo test --locked -p loopcast-core opens_audio_on_default_and_pinned_devices -- --ignored
 cargo test --locked -p loopcast-core voice_preserves_other_app_volume -- --ignored --nocapture
-cargo test --locked -p loopcast-core livekit_sender_stays_silent -- --ignored --nocapture
+pwsh -NoProfile -File scripts/dev.ps1 net-test core livekit_sender_stays_silent
 ```
 
 `simultaneous_loopback` 用系统声音判断哪些频率被排除。请暂停其他应用的音频后运行。2026-12-14 首次复测受同频背景声音干扰，暂停其他音频后五个频率的背景幅度均为零。两个测试客户端的系统声音隔离分别为 43.8 和 61.3 dB，应用声音隔离均为 54.7 dB，均通过 30 dB 的检查。

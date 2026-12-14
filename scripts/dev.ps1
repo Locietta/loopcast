@@ -1,7 +1,7 @@
 #requires -Version 7.4
 # Run the same checks locally and in Windows CI. No global toolchain changes.
 param(
-    [ValidateSet('format', 'format-check', 'lint', 'build', 'test', 'verify', 'run', 'staged')]
+    [ValidateSet('format', 'format-check', 'lint', 'build', 'test', 'verify', 'run', 'cli', 'example', 'net-test', 'staged')]
     [string] $Task = 'verify'
 )
 
@@ -42,9 +42,8 @@ foreach ($step in $tasks) {
         'build'        { cargo build --locked --workspace --all-targets }
         'test'         { cargo test --locked --workspace }
         'staged'       { Test-StagedFormat }
-        'run'          {
-            if (!$env:LOOPCAST_DEV_PROFILE) { $env:LOOPCAST_DEV_PROFILE = 'workspace' }
-            cargo run --locked -p loopcast --bin loopcast
+        { $_ -in 'run','cli','example','net-test' } {
+            & "$PSScriptRoot/dev-build.ps1" -Task $step -Options $args
         }
     }
 }
