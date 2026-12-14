@@ -3,7 +3,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, ensure};
-use wasapi::{AudioClient, DeviceEnumerator, Direction, Handle, Role, SampleType, StreamMode, WaveFormat};
+use wasapi::{
+    AudioClient, AudioClientProperties, DeviceEnumerator, Direction, Handle, SampleType, StreamCategory, StreamMode,
+    WaveFormat,
+};
 
 use crate::com::Apartment;
 
@@ -16,10 +19,7 @@ pub(super) fn enumerate(direction: Direction) -> Result<Vec<AudioDevice>> {
         .spawn(move || {
             let _com = Apartment::enter()?;
             let enumerator = DeviceEnumerator::new()?;
-            let default = enumerator
-                .get_default_device_for_role(direction, Role::Communications)
-                .and_then(|d| d.get_id())
-                .ok();
+            let default = enumerator.get_default_device(direction).and_then(|d| d.get_id()).ok();
             let devices = enumerator.get_device_collection(direction)?;
             (0..devices.get_nbr_devices()?)
                 .map(|index| {
@@ -85,11 +85,19 @@ impl Endpoint {
         let selection = selected(config, direction).clone();
         let device = match &selection {
             Some(id) => enumerator.get_device(id)?,
-            None => enumerator.get_default_device_for_role(direction, Role::Communications)?,
+            None => enumerator.get_default_device(direction)?,
         };
         ensure!(device.get_direction() == direction, "音频设备方向不匹配");
         let id = device.get_id()?;
         let mut client = device.get_iaudioclient()?;
+        // Voice input should not ask Windows to attenuate other apps. The
+        // output also carries stereo game audio, so keep normal media routing.
+        if direction == Direction::Capture
+            && let Err(e) = client.set_properties(AudioClientProperties::new().set_category(StreamCategory::GameChat))
+        {
+            // Keep the selected mic usable even on drivers without GameChat.
+            log::warn!("game-chat capture unavailable, using default audio category: {e}");
+        }
         let mix = client.get_mixformat()?;
         let format = stream_format(direction, &mix)?;
         let channels = u32::from(format.get_nchannels());
@@ -125,9 +133,7 @@ impl Endpoint {
         }
         if self.selection.is_none() && self.checked.elapsed() >= Duration::from_millis(500) {
             self.checked = Instant::now();
-            let current = self
-                .enumerator
-                .get_default_device_for_role(self.direction, Role::Communications)?;
+            let current = self.enumerator.get_default_device(self.direction)?;
             return Ok(current.get_id()? == self.id);
         }
         Ok(true)
@@ -201,6 +207,25 @@ pub(super) fn supervise(state: &Shared, direction: Direction, mut stream: impl F
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires Windows recording and playback devices"]
+    fn opens_audio_on_default_and_pinned_devices() -> Result<()> {
+        let _com = Apartment::enter()?;
+        for direction in [Direction::Capture, Direction::Render] {
+            let mut config = VoiceConfig::default();
+            let endpoint = Endpoint::open(direction, &config)?;
+            let id = endpoint.id.clone();
+            assert_eq!(id, DeviceEnumerator::new()?.get_default_device(direction)?.get_id()?);
+            drop(endpoint);
+            match direction {
+                Direction::Capture => config.input_device = Some(id.clone()),
+                Direction::Render => config.output_device = Some(id.clone()),
+            }
+            assert_eq!(Endpoint::open(direction, &config)?.id, id);
+        }
+        Ok(())
+    }
 
     #[test]
     fn microphone_format_preserves_noncontiguous_and_unspecified_channel_positions() {

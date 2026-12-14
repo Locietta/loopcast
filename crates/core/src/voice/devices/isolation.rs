@@ -59,15 +59,21 @@ fn measure(target: AudioTarget) -> Result<(AudioCapture, Levels)> {
     Ok((capture, levels))
 }
 
-fn check(role: &str, route: &str, levels: &Levels, included: &[usize]) {
+fn median_levels(levels: &Levels) -> [f32; 5] {
     let blocks = levels.lock().unwrap();
-    assert!(blocks.len() >= 80, "insufficient loopback data for {route}");
-    let median = MARKERS.map(|freq| {
-        let i = MARKERS.iter().position(|&f| f == freq).unwrap();
+    std::array::from_fn(|i| {
         let mut values: Vec<_> = blocks.iter().map(|v| v[i]).collect();
         values.sort_unstable_by(f32::total_cmp);
-        values[values.len() / 2]
-    });
+        values.get(values.len() / 2).copied().unwrap_or(0.)
+    })
+}
+
+fn check(role: &str, route: &str, levels: &Levels, included: &[usize]) {
+    assert!(
+        levels.lock().unwrap().len() >= 80,
+        "insufficient loopback data for {route}"
+    );
+    let median = median_levels(levels);
     let signal = included.iter().map(|&i| median[i]).fold(f32::INFINITY, f32::min);
     let leak = (0..5)
         .filter(|i| !included.contains(i))
@@ -82,6 +88,12 @@ fn check(role: &str, route: &str, levels: &Levels, included: &[usize]) {
 #[ignore = "plays quiet test tones and needs a working Windows output endpoint"]
 fn simultaneous_loopback() -> Result<()> {
     let Ok(role) = std::env::var(ROLE) else {
+        // Other applications can occupy the very frequencies used to detect
+        // leakage. Report a reference before any of the test processes play.
+        let (probe, background) = measure(AudioTarget::system())?;
+        thread::sleep(Duration::from_millis(1200));
+        drop(probe);
+        eprintln!("Background before markers: {:.2?}", median_levels(&background));
         let spawn = |role: &str, pid: u32| {
             Command::new(std::env::current_exe()?)
                 .args([
@@ -118,5 +130,45 @@ fn simultaneous_loopback() -> Result<()> {
     check(&role, "control", &control, &local);
     check(&role, "system", &sys, &other);
     check(&role, "application", &selected, &[4]);
+    Ok(())
+}
+
+/// Follow only a separate process' marker across the moment we start voice.
+/// Neither the microphone nor unrelated audio is recorded or transmitted.
+#[test]
+#[ignore = "plays a quiet tone and requires Windows input and output devices"]
+fn voice_preserves_other_app_volume() -> Result<()> {
+    if std::env::var(ROLE).as_deref() == Ok("game") {
+        return play(&[4], 4);
+    }
+    let rt = tokio::runtime::Runtime::new()?;
+    let mut game = Command::new(std::env::current_exe()?)
+        .args([
+            "--ignored",
+            "--exact",
+            "voice::devices::isolation::voice_preserves_other_app_volume",
+        ])
+        .env(ROLE, "game")
+        .spawn()?;
+    let (_probe, levels) = measure(AudioTarget::IncludeTree(game.id()))?;
+    let median = || -> Result<f32> {
+        let blocks = levels.lock().unwrap();
+        ensure!(blocks.len() >= 40, "missing reference audio");
+        let mut values: Vec<_> = blocks.iter().rev().take(40).map(|v| v[4]).collect();
+        values.sort_unstable_by(f32::total_cmp);
+        Ok(values[20])
+    };
+    thread::sleep(Duration::from_millis(850));
+    let before = median()?;
+    let engine = crate::voice::VoiceEngine::start(VoiceConfig::default(), rt.handle().clone())?;
+    engine.set_muted(true);
+    thread::sleep(Duration::from_millis(1500));
+    let during = median()?;
+    let active = engine.captured_blocks() > 75 && engine.rendered_blocks() > 75;
+    drop(engine);
+    ensure!(game.wait()?.success(), "marker process failed");
+    eprintln!("Game marker before voice: {before:.1}, during voice: {during:.1}");
+    ensure!(active && before > 8., "missing voice devices or game signal");
+    ensure!(during >= 0.90 * before, "game audio attenuated during voice chat");
     Ok(())
 }

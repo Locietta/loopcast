@@ -27,6 +27,8 @@ use tokio::time::Instant;
 use crate::p2p;
 use crate::settings::VolumeSettings;
 mod mesh;
+#[cfg(test)]
+mod playback_test;
 use crate::share::{ScreenShare, ShareEnd, ShareOptions, ShareStats};
 use crate::token;
 use crate::video::VideoInfo;

@@ -33,9 +33,9 @@ pub enum InputMode {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct VoiceConfig {
-    /// WASAPI endpoint id from [`input_devices`]; `None` = default communications device.
+    /// WASAPI endpoint id from [`input_devices`]; `None` = system default device.
     pub input_device: Option<String>,
-    /// WASAPI endpoint id from [`output_devices`]; `None` = default communications device.
+    /// WASAPI endpoint id from [`output_devices`]; `None` = system default device.
     pub output_device: Option<String>,
     pub echo_cancellation: bool,
     pub noise_suppression: bool,
@@ -294,6 +294,10 @@ impl VoiceEngine {
     }
     pub fn take_error(&self) -> Option<String> {
         self.0.state.errors.lock().pop_front()
+    }
+    #[cfg(test)]
+    pub(crate) fn mixer_peak(&self) -> u16 {
+        self.0.state.mixer.lock().peak
     }
     pub fn play_cue(&self, cue: Cue) {
         let samples = dsp::cue(cue);

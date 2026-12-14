@@ -33,6 +33,8 @@ impl Drop for Remote {
 pub(super) struct Mixer {
     remotes: HashMap<PlaybackKey, Remote>,
     pub gains: HashMap<PlaybackKey, f32>,
+    #[cfg(test)]
+    pub peak: u16,
     pub monitor: VecDeque<Mono>,
     pub cues: VecDeque<f32>,
 }
@@ -93,6 +95,10 @@ impl Mixer {
             for (out, remote) in dst.iter_mut().zip(src) {
                 *out = dsp::pcm(dsp::limit(remote + local));
             }
+        }
+        #[cfg(test)]
+        {
+            self.peak = self.peak.max(block.iter().map(|v| v.unsigned_abs()).max().unwrap_or(0));
         }
         block
     }

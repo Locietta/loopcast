@@ -260,6 +260,32 @@ fn selected(s: &Choice, cx: &App) -> usize {
     s.read(cx).selected_index(cx).map(|i| i.row).unwrap_or(0)
 }
 
+// Endpoint IDs survive reordering and distinguish identical USB headsets.
+fn device_choices(devices: &[AudioDevice], pinned: Option<&str>) -> (Vec<SharedString>, usize) {
+    let mut labels = vec![SharedString::from("系统默认")];
+    let mut selected = None;
+    for (i, device) in devices.iter().enumerate() {
+        let label = if devices.iter().any(|d| d.id != device.id && d.name == device.name) {
+            let n = devices[..=i].iter().filter(|d| d.name == device.name).count();
+            format!("{} · {n}", device.name)
+        } else {
+            device.name.clone()
+        };
+        if device.is_default {
+            labels[0] = format!("系统默认 · {label}").into();
+        }
+        if Some(device.id.as_str()) == pinned {
+            selected = Some(labels.len());
+        }
+        labels.push(label.into());
+    }
+    if pinned.is_some() && selected.is_none() {
+        selected = Some(labels.len());
+        labels.push("已选设备未连接".into());
+    }
+    (labels, selected.unwrap_or(0))
+}
+
 impl SettingsView {
     pub fn new(settings: Settings, client: RoomClient, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let v = &settings.voice;
@@ -315,6 +341,9 @@ impl SettingsView {
             window,
             |this, _, _: &SelectEvent<Vec<SharedString>>, _, cx| {
                 let ix = selected(&this.input_select, cx);
+                if ix > this.inputs.len() {
+                    return;
+                }
                 this.settings.voice.input_device =
                     ix.checked_sub(1).and_then(|i| this.inputs.get(i)).map(|d| d.id.clone());
                 this.changed(true, cx);
@@ -325,6 +354,9 @@ impl SettingsView {
             window,
             |this, _, _: &SelectEvent<Vec<SharedString>>, _, cx| {
                 let ix = selected(&this.output_select, cx);
+                if ix > this.outputs.len() {
+                    return;
+                }
                 this.settings.voice.output_device = ix
                     .checked_sub(1)
                     .and_then(|i| this.outputs.get(i))
@@ -491,59 +523,30 @@ impl SettingsView {
         cx.spawn_in(window, async move |this, cx| {
             let (inputs, outputs, encoders) = work.await;
             let _ = this.update_in(cx, |this, window, cx| {
-                let fill = |first: &'static str,
-                            list: &[String],
-                            current: Option<&str>,
-                            sel: &Choice,
-                            window: &mut Window,
-                            cx: &mut App| {
-                    let mut labels = vec![SharedString::from(first)];
-                    labels.extend(list.iter().map(|s| SharedString::from(s.clone())));
-                    let ix = current
-                        .and_then(|c| list.iter().position(|s| s == c))
-                        .map(|i| i + 1)
-                        .unwrap_or(0);
+                let mut fill = |sel: &Choice, (labels, ix): (Vec<SharedString>, usize)| {
                     sel.update(cx, |s, cx| {
                         s.set_items(labels, window, cx);
                         s.set_selected_index(Some(IndexPath::new(ix)), window, cx);
                     });
                 };
-                let names = |d: &[AudioDevice]| -> Vec<String> {
-                    d.iter()
-                        .map(|d| {
-                            if d.is_default {
-                                format!("{}（默认）", d.name)
-                            } else {
-                                d.name.clone()
-                            }
-                        })
-                        .collect()
-                };
-                let id_name = |d: &[AudioDevice], id: &Option<String>| -> Option<String> {
-                    let id = id.as_ref()?;
-                    let i = d.iter().position(|x| &x.id == id)?;
-                    names(d).get(i).cloned()
-                };
-                let cur_in = id_name(&inputs, &this.settings.voice.input_device);
-                let cur_out = id_name(&outputs, &this.settings.voice.output_device);
                 fill(
-                    "系统默认",
-                    &names(&inputs),
-                    cur_in.as_deref(),
                     &this.input_select,
-                    window,
-                    cx,
+                    device_choices(&inputs, this.settings.voice.input_device.as_deref()),
                 );
                 fill(
-                    "系统默认",
-                    &names(&outputs),
-                    cur_out.as_deref(),
                     &this.output_select,
-                    window,
-                    cx,
+                    device_choices(&outputs, this.settings.voice.output_device.as_deref()),
                 );
-                let cur_enc = this.settings.share.encoder.clone();
-                fill("自动", &encoders, cur_enc.as_deref(), &this.encoder_select, window, cx);
+                let mut labels = vec![SharedString::from("自动")];
+                labels.extend(encoders.iter().cloned().map(SharedString::from));
+                let encoder = this
+                    .settings
+                    .share
+                    .encoder
+                    .as_ref()
+                    .and_then(|name| encoders.iter().position(|item| item == name))
+                    .map_or(0, |i| i + 1);
+                fill(&this.encoder_select, (labels, encoder));
                 this.inputs = inputs;
                 this.outputs = outputs;
                 this.encoders = encoders;
@@ -576,6 +579,9 @@ impl SettingsView {
     }
 
     pub fn select_tab(&mut self, tab: SettingsTab, cx: &mut Context<Self>) {
+        if self.tab == SettingsTab::Voice && tab != SettingsTab::Voice {
+            self.client.send(Command::SetMicTest(false));
+        }
         self.tab = tab;
         self.capturing = None;
         self.focus_tab = true;
@@ -1147,6 +1153,21 @@ impl Render for SettingsView {
 mod tests {
     use super::accelerator;
     use gpui_kit::Keystroke;
+
+    #[test]
+    fn audio_selection_preserves_ids_and_disconnected_devices() {
+        let devices = ["a", "b"].map(|id| super::AudioDevice {
+            id: id.into(),
+            name: "USB".into(),
+            is_default: id == "a",
+        });
+        let (labels, ix) = super::device_choices(&devices, Some("b"));
+        assert_eq!(ix, 2);
+        assert_ne!(labels[1], labels[2]);
+        assert_eq!(labels[0].as_ref(), "系统默认 · USB · 1");
+        assert_eq!(super::device_choices(&devices, None).1, 0);
+        assert_eq!(super::device_choices(&devices, Some("missing")).1, 3);
+    }
 
     #[test]
     fn validates_p2p_upload_budget() {
