@@ -15,6 +15,9 @@ mod presets;
 #[path = "../src/shell.rs"]
 mod shell;
 #[allow(dead_code)]
+#[path = "../src/update.rs"]
+mod update;
+#[allow(dead_code)]
 #[path = "../src/video_adapter.rs"]
 mod video_adapter;
 #[path = "../src/video_view.rs"]
@@ -41,7 +44,7 @@ mod settings_view {
             display_name: "小林".into(),
             ..Settings::default()
         };
-        let view = cx.new(|cx| SettingsView::new(settings, client, window, cx));
+        let view = cx.new(|cx| SettingsView::new(settings, client, None, window, cx));
         view.update(cx, |v, cx| {
             let tab = match scene {
                 "share" | "bitrate" => SettingsTab::Share,

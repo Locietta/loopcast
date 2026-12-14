@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Version to rehearse (e.g. v0.2.0)
+        description: Version to rehearse (e.g. v0.3.0)
         required: true
         type: string
   push:
@@ -13,15 +13,41 @@ permissions:
   contents: read
 
 jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      rehearsal: ${{ steps.lookup.outputs.rehearsal }}
+    steps:
+      - name: Find a successful rehearsal of the tagged commit
+        id: lookup
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" != push ]]; then exit 0; fi
+          run=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow release.yml --event workflow_dispatch \
+            --branch main --commit "$GITHUB_SHA" --status success --limit 1 --json databaseId --jq '.[0].databaseId // empty')
+          if [[ -n "$run" ]]; then
+            name="loopcast-$GITHUB_REF_NAME-windows-x64"
+            if gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run/artifacts" | \
+              jq -e --arg name "$name" '.artifacts[] | select(.name == $name and .expired == false)' >/dev/null; then
+              echo "rehearsal=$run" >> "$GITHUB_OUTPUT"
+            fi
+          fi
+
   ci:
-    if: github.event_name == 'workflow_dispatch'
+    needs: prepare
+    if: needs.prepare.outputs.rehearsal == ''
     uses: ./.github/workflows/ci.yml
 
   package:
-    if: github.event_name == 'workflow_dispatch'
+    needs: prepare
+    if: needs.prepare.outputs.rehearsal == ''
     runs-on: windows-latest
     env:
-      TAG: ${{ inputs.tag }}
+      TAG: ${{ inputs.tag || github.ref_name }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -35,14 +61,21 @@ jobs:
         run: ./scripts/release.ps1 -Tag $env:TAG -Mode Package
       - uses: actions/upload-artifact@v7
         with:
-          name: loopcast-${{ inputs.tag }}-windows-x64
+          name: loopcast-${{ env.TAG }}-windows-x64
           path: target/dist/*.zip*
           if-no-files-found: error
           compression-level: 0
           retention-days: 14
 
   publish:
-    if: github.event_name == 'push'
+    needs: [prepare, ci, package]
+    if: >-
+      always() && !cancelled() && github.event_name == 'push' &&
+      needs.prepare.result == 'success' &&
+      (needs.prepare.outputs.rehearsal != '' ||
+       (needs.ci.result == 'success' && needs.package.result == 'success'))
+    outputs:
+      sha256: ${{ steps.verify.outputs.sha256 }}
     runs-on: windows-latest
     permissions:
       actions: read
@@ -55,19 +88,18 @@ jobs:
           persist-credentials: false
       - name: Check tag and notes
         run: ./scripts/release.ps1 -Tag $env:TAG
-      # The entire manual run must have passed, including its reusable Windows CI job.
       - name: Fetch the tested bundle for this commit
         env:
           GH_TOKEN: ${{ github.token }}
+          SOURCE_RUN: ${{ needs.prepare.outputs.rehearsal || github.run_id }}
         run: |
-          $sha = git rev-parse HEAD
-          if ($LASTEXITCODE -ne 0) { throw 'Cannot resolve tagged commit' }
-          $run = gh run list --repo $env:GITHUB_REPOSITORY --workflow release.yml --event workflow_dispatch --branch main --commit $sha --status success --limit 1 --json databaseId --jq '.[0].databaseId'
-          if ($LASTEXITCODE -ne 0 -or !$run) { throw "No successful dry run on main for $sha" }
-          Write-Host "Publishing from dry run $run at $sha"
-          gh run download $run --repo $env:GITHUB_REPOSITORY --name "loopcast-$env:TAG-windows-x64" --dir target/dist
+          gh run download $env:SOURCE_RUN --repo $env:GITHUB_REPOSITORY --name "loopcast-$env:TAG-windows-x64" --dir target/dist
       - name: Verify SHA-256
-        run: ./scripts/release.ps1 -Tag $env:TAG -Mode Verify
+        id: verify
+        run: |
+          ./scripts/release.ps1 -Tag $env:TAG -Mode Verify
+          $hash = (Get-FileHash "target/dist/loopcast-$env:TAG-windows-x64.zip").Hash.ToLowerInvariant()
+          "sha256=$hash" >> $env:GITHUB_OUTPUT
       - name: Publish the verified ZIP
         env:
           GH_TOKEN: ${{ github.token }}
@@ -78,3 +110,31 @@ jobs:
             $flags = @('--prerelease', '--latest=false')
           }
           gh release create $env:TAG $zip --repo $env:GITHUB_REPOSITORY --verify-tag --title "loopcast $env:TAG" --notes-file "release-notes/$env:TAG.md" @flags
+
+  sniffer:
+    needs: publish
+    if: always() && !cancelled() && needs.publish.result == 'success' && !contains(github.ref_name, '-')
+    runs-on: ubuntu-latest
+    concurrency: loopcast-sniffer
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Locietta/sniffer
+          ref: master
+          path: sniffer
+          ssh-key: ${{ secrets.SNIFFER_DEPLOY_KEY }}
+      - name: Update Scoop manifest for the published stable ZIP
+        env:
+          SHA256: ${{ needs.publish.outputs.sha256 }}
+        run: |
+          python3 scripts/update-sniffer.py sniffer/bucket/loopcast.json "$GITHUB_REF_NAME" "$SHA256"
+          cd sniffer
+          git add -- bucket/loopcast.json
+          if git diff --cached --quiet; then exit 0; fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m "loopcast: Update to ${GITHUB_REF_NAME#v}"
+          git push origin HEAD:master

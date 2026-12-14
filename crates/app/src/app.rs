@@ -110,6 +110,7 @@ pub struct LoopcastApp {
     invite_copied: Option<u64>,
     window_title: String,
 
+    updates: Option<crate::update::Updater>,
     tray: Option<Tray>,
     hotkeys: Option<Hotkeys>,
     hwnd: Option<isize>,
@@ -298,6 +299,7 @@ impl LoopcastApp {
             stage_size: Rc::default(),
             invite_copied: None,
             window_title: String::new(),
+            updates: None,
             tray,
             hotkeys,
             hwnd,
@@ -343,6 +345,32 @@ impl LoopcastApp {
                 }
             }
         })
+    }
+
+    pub fn attach_updates(
+        &mut self,
+        updates: crate::update::Updater,
+        failed: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if failed {
+            window.defer(cx, |window, cx| {
+                window.push_notification(
+                    Notification::error("更新失败，请关闭命令行版并检查安装目录的写入权限"),
+                    cx,
+                )
+            });
+        }
+        let mut status = updates.status.clone();
+        self.updates = Some(updates);
+        self._tasks.push(cx.spawn(async move |this, cx| {
+            while status.changed().await.is_ok() {
+                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                    break;
+                }
+            }
+        }));
     }
 
     pub fn attach_invites(
@@ -825,6 +853,7 @@ impl LoopcastApp {
             }
             return false;
         }
+        info!("main window close requested");
         self.quitting = true;
         self.client.send(Command::Leave);
         true
@@ -882,6 +911,7 @@ impl LoopcastApp {
     }
 
     fn quit(&mut self, cx: &mut Context<Self>) {
+        info!("quit requested");
         self.quitting = true;
         self.client.send(Command::Leave);
         cx.quit();
@@ -1189,7 +1219,15 @@ impl LoopcastApp {
     }
 
     fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let view = cx.new(|cx| SettingsView::new(self.settings.clone(), self.client.clone(), window, cx));
+        let view = cx.new(|cx| {
+            SettingsView::new(
+                self.settings.clone(),
+                self.client.clone(),
+                self.updates.clone(),
+                window,
+                cx,
+            )
+        });
         cx.subscribe_in(&view, window, |this, view, ev: &SettingsEvent, window, cx| {
             if let Some((kept, error)) = this.apply_settings(ev, window, cx) {
                 view.update(cx, |v, cx| v.hotkeys_rejected(kept, error, cx));
@@ -1250,6 +1288,11 @@ impl LoopcastApp {
             if a != b {
                 self.client.send(Command::SetVoiceConfig(b));
             }
+        }
+        if old.ui.auto_update != new.ui.auto_update
+            && let Some(updates) = &self.updates
+        {
+            updates.enable(new.ui.auto_update);
         }
         if old.ui.notification_sounds != new.ui.notification_sounds {
             self.client.send(Command::SetCues(new.ui.notification_sounds));
@@ -1423,6 +1466,7 @@ fn take_dialog_fields(to: &mut Settings, from: &Settings) {
     to.hotkeys.clone_from(&from.hotkeys);
     to.ui.close_to_tray = from.ui.close_to_tray;
     to.ui.notification_sounds = from.ui.notification_sounds;
+    to.ui.auto_update = from.ui.auto_update;
 }
 
 /// Closes a pop-out window (no-op if the user already closed it).

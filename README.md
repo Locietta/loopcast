@@ -9,13 +9,16 @@ Windows 语音和屏幕共享客户端。朋友在同一个 [EasyTier](https://w
 - **语音**支持语音激活和常开，可调阈值、输入增益、回声消除、降噪及自动增益。支持麦克风自测和设备热切换。
 - **共享**可选屏幕或窗口，支持 720p、1080p 的 30 / 60 帧预设及原始分辨率（最高 1440p60）。使用显卡硬件编码，所选窗口关闭时自动停止。
 - **观看**支持网格、聚焦、全屏和无边框独立窗口。只订阅主动观看的直播。独立窗口可拖动画面移动，缩放时保持比例，悬停显示置顶、统计和全屏等控件。
-- **房间**支持邀请链接、文字聊天、断线重试和托盘驻留。LiveKit 房间支持网页端。设置自动保存在 %APPDATA% 下的 loopcast 目录。
+- **房间**支持邀请链接、文字聊天、断线重试和托盘驻留。LiveKit 房间支持网页端。
 
 ## 使用
 
-**P2P 试用**　请大家使用同一版本。可从 [GitHub Releases](https://github.com/Locietta/loopcast/releases) 选择预发布版，解压到新目录后运行 `loopcast.exe`。稳定版 v0.2.0 只支持 LiveKit。
+### 安装与更新（2026-12-14）
 
-如需稳定版，从 [GitHub Releases](https://github.com/Locietta/loopcast/releases/latest) 下载 Windows x64 的 ZIP，解压后运行 `loopcast.exe`。程序未签名，可用 PowerShell 的 `Get-FileHash 文件名.zip -Algorithm SHA256` 与发布页上 ZIP 旁的 SHA-256 核对。
+- **便携版**　从 [GitHub Releases](https://github.com/Locietta/loopcast/releases/latest) 下载 Windows x64 ZIP，解压到单独、可写的文件夹，双击 `loopcast.exe`。旧版和 RC2 用户请先从托盘退出，再手动下载一次。程序未签名，可用 `Get-FileHash 文件名.zip -Algorithm SHA256` 核对发布页上的 SHA-256。
+- **自动更新**　便携版启动时及之后每六小时检查稳定版，下载后核对 GitHub 返回的 SHA-256，完全退出时安装。停留在托盘时不会安装。离开房间后也可点标题栏的「重启更新」。在「设置 → 常规」可关闭自动更新或手动检查。上一个程序保留为 `.loopcast-previous.exe`。
+- **Scoop**　首次使用执行 `scoop bucket add sniffer https://github.com/Locietta/sniffer`，再执行 `scoop install sniffer/loopcast`。此版本由 Scoop 管理，退出后用 `scoop update loopcast` 更新。
+- **迁移**　设置在程序目录的 `config/config.toml`，最近五次运行日志在 `logs/`。首次启动时，若本地没有配置，会从 `%APPDATA%\loopcast\config.toml` 复制有效的旧配置，保留原件。换目录时可一起复制 `config/`。Scoop 升级保留这两个目录。分享给朋友时请直接发发布页链接，避免带上个人配置和日志。
 
 ### 选择房间
 
@@ -122,11 +125,12 @@ powershell.exe -NoProfile -File scripts/dev-firewall.ps1 Install
 
 已在本机验证三个槽位的 UDP 与 TCP 连接测试、全忙时拒绝第四次启动、退出清理和 CLI 复用，验证前后开发规则均为 6 条。连接 EasyTier 并确认没有其他测试在运行后，可用 `pwsh -NoProfile -File scripts/test-dev-slots.ps1` 复测。
 
-### 发布流程（2026-12-12）
+### 发布流程（2026-12-14）
 
 1. 更新工作区版本、`Cargo.lock` 和 `release-notes/v版本号.md`，提交到 `main`。
-2. 在 GitHub Actions 的 **Windows release** 中选择 `main`，填入标签（如 `v0.2.0`）并手动运行。也可执行 `gh workflow run release.yml --ref main -f tag=v0.2.0`。这一步只试打包，运行格式检查、Clippy、全目标构建和测试，另行构建发布版、检查解压内容和命令行版本。
-3. 确认整次运行通过，下载产物并核对 ZIP 和 SHA-256。在 14 天保留期内，给这次运行的**确切提交**打标签并推送。发布任务核对版本和校验值后，将该提交最近一次成功试打包的原始 ZIP 上传到 GitHub Releases。校验文件仅供工作流内部使用。缺少匹配的成功试运行或产物时，发布会失败。带预发布后缀的版本（如 `v0.3.0-rc.1`）会标记为预发布，保留原稳定版下载入口。
+2. 可选试打包 `gh workflow run release.yml --ref main -f tag=v0.3.0`。工作流检查格式、Clippy、全目标构建和测试，并构建 Windows 发布版、解压核对文件和 CLI 版本。手动运行不会发布。
+3. 推送版本标签。若 `main` 上同一提交最近一次成功试打包的对应产物仍在保留期内（14 天），发布任务复用该 ZIP。否则在标签工作流内执行全套检查和打包。核对 SHA-256 后仅发布 ZIP。
+4. 正式版发布成功后，工作流用仅有 `Locietta/sniffer` 写入权限的部署密钥（Actions 机密 `SNIFFER_DEPLOY_KEY`）更新 `bucket/loopcast.json`。带预发布后缀的标签不会更新稳定版下载入口或 Scoop。
 
 ## 实现
 

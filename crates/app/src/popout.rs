@@ -165,6 +165,19 @@ impl Controls {
             cx.notify();
         })
         .detach();
+        cx.observe_window_activation(window, |this, window, cx| {
+            // Losing focus can leave the cursor hidden or a stale button hover
+            // when Windows never delivers a mouse-leave event.
+            if !window.is_window_active() {
+                this.over_buttons = false;
+                this.restore_cursor(window);
+                this.leave(window, cx);
+            } else {
+                this.moved(window, cx);
+            }
+            log::debug!("pop-out active={}", window.is_window_active());
+        })
+        .detach();
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         let screenshot = cfg!(debug_assertions) && std::env::var_os("LOOPCAST_DEV_POPOUT_CONTROLS").is_some();
@@ -248,6 +261,7 @@ impl Controls {
                     }
                     this.visible = false;
                     if window.is_fullscreen()
+                        && window.is_window_active()
                         && window.is_window_hovered()
                         && let Some(h) = win32::window_hwnd(window)
                     {
@@ -562,6 +576,28 @@ mod tests {
                             (super::win32::window_hwnd(window).unwrap(), window.scale_factor())
                         })?;
                         check_drag_regions(hwnd, scale)?;
+                        // Exercise native activation and deactivation during video playback.
+                        // Only this test window receives messages. Do not move the user's focus.
+                        use windows::Win32::Foundation::WPARAM;
+                        use windows::Win32::UI::WindowsAndMessaging::WM_ACTIVATE;
+                        for index in 0..64 {
+                            mailbox.push(VideoFrame {
+                                width: 640,
+                                height: 360,
+                                bgra: vec![index; 640 * 360 * 4],
+                                timestamp_us: i64::from(index) * 16667,
+                            });
+                            // SAFETY: this HWND is owned by this test on the current thread.
+                            unsafe {
+                                SendMessageW(HWND(hwnd as _), WM_ACTIVATE, Some(WPARAM((index % 2) as usize)), None);
+                            }
+                            cx.background_executor().timer(Duration::from_millis(17)).await;
+                        }
+                        check_drag_regions(hwnd, scale)?;
+                        anyhow::ensure!(
+                            video.read_with(cx, |v, _| v.info().has_frame),
+                            "video lost after activation"
+                        );
                         popout.view.update(cx, |p, cx| p.stream_ended(cx));
                         let deadline = Instant::now() + Duration::from_secs(3);
                         while video.read_with(cx, |v, _| v.info().has_frame) {

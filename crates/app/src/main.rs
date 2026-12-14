@@ -9,6 +9,7 @@ mod presets;
 mod settings_view;
 mod share_picker;
 mod shell;
+mod update;
 mod video_adapter;
 mod video_view;
 mod win32;
@@ -25,6 +26,8 @@ use crate::app::LoopcastApp;
 
 fn main() {
     shell::init_logging();
+    let failed_update = update::wait_for_previous();
+    info!("starting Loopcast {}", update::VERSION);
     // SAFETY: logging has not spawned threads that read the environment; no
     // other threads exist yet.
     unsafe { loopcast_core::clear_proxy_env() };
@@ -55,6 +58,8 @@ fn main() {
         .build()
         .expect("tokio runtime");
     let (client, events) = RoomClient::spawn(runtime.handle(), app::client_config(&settings));
+    let updates = update::Updater::start(runtime.handle(), settings.ui.auto_update);
+    let gui_updates = updates.clone();
     let app_client = client.clone();
     let invitations = shell::links::listen(runtime.handle());
 
@@ -79,6 +84,7 @@ fn main() {
             cx.new(|cx| {
                 let mut app = LoopcastApp::new(app_client, events, settings, app_writer, activations, window, cx);
                 app.attach_invites(invitations, window, cx);
+                app.attach_updates(gui_updates, failed_update, window, cx);
                 app
             })
         });
@@ -99,6 +105,7 @@ fn main() {
         })
         .detach();
     });
+    info!("GUI closed, shutting down media");
     // Leave properly (stop the share, then close the connection) so nobody
     // sees a ghost participant until the server times us out.
     let shutdown = client.shutdown();
@@ -112,6 +119,10 @@ fn main() {
     if !writer.flush(Duration::from_secs(2)) {
         warn!("saving settings timed out");
     }
+    if let Err(e) = updates.finish() {
+        warn!("update on exit failed: {e:#}");
+    }
+    info!("shutdown complete");
 }
 
 /// Initial window size; debug builds take `LOOPCAST_DEV_SIZE=<w>x<h>` (UI

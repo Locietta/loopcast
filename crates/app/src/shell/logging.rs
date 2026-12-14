@@ -6,10 +6,7 @@ use std::sync::Once;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub fn log_dir() -> PathBuf {
-    dirs::data_local_dir()
-        .or_else(|| std::env::var_os("LOCALAPPDATA").map(PathBuf::from))
-        .unwrap_or_else(std::env::temp_dir)
-        .join("loopcast/logs")
+    loopcast_core::settings::Settings::directory().join("logs")
 }
 
 fn new_log() -> io::Result<File> {
@@ -71,7 +68,11 @@ pub fn init_logging() {
         std::panic::set_hook(Box::new(move |panic| {
             // Bypass the log filter and logger locks during unwinding.
             if let Some(mut file) = file.as_ref() {
-                let _ = writeln!(file, "程序异常终止：{panic}");
+                let _ = writeln!(
+                    file,
+                    "程序异常终止：{panic}\n{}",
+                    std::backtrace::Backtrace::force_capture()
+                );
             }
             previous(panic);
         }));

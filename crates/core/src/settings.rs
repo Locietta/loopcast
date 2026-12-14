@@ -1,4 +1,4 @@
-//! Persistent user settings (`%APPDATA%\loopcast\config.toml`).
+//! Portable settings stored beside the executable.
 //!
 //! CONTRACT (see docs/DESIGN.md): the struct layout is shared by WP-room (UI)
 //! and WP-shell (persistence). Adding fields is fine (always `#[serde(default)]`);
@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 
 use crate::voice::{InputMode, VoiceConfig};
@@ -172,6 +172,7 @@ pub struct UiSettings {
     /// Closing the main window hides it to the tray while in a room.
     pub close_to_tray: bool,
     pub notification_sounds: bool,
+    pub auto_update: bool,
     /// The one-time "still connected in the tray" explanation was shown.
     pub tray_notice_shown: bool,
 }
@@ -183,6 +184,7 @@ impl Default for UiSettings {
             join_muted: false,
             close_to_tray: true,
             notification_sounds: true,
+            auto_update: true,
             tray_notice_shown: false,
         }
     }
@@ -201,22 +203,56 @@ pub fn dev_profile() -> Option<String> {
 }
 
 impl Settings {
-    /// `%APPDATA%\loopcast\config.toml` (debug builds with
-    /// `LOOPCAST_DEV_PROFILE=<p>`: `%APPDATA%\loopcast-dev-<p>\config.toml`).
+    /// Resolve against the executable, even when launched via a shortcut or a Scoop shim.
+    pub fn directory() -> PathBuf {
+        let exe = std::env::current_exe().expect("Windows executable path");
+        let root = exe.parent().expect("executable directory");
+        match dev_profile() {
+            Some(profile) => root.join("profiles").join(profile),
+            None => root.to_owned(),
+        }
+    }
+
     pub fn path() -> PathBuf {
-        let dir = match dev_profile() {
-            Some(p) => format!("loopcast-dev-{p}"),
-            None => "loopcast".to_owned(),
-        };
-        dirs::config_dir()
-            .or_else(|| std::env::var_os("APPDATA").map(PathBuf::from))
-            .unwrap_or_else(std::env::temp_dir)
-            .join(dir)
-            .join("config.toml")
+        Self::directory().join("config/config.toml")
     }
 
     pub fn load() -> Self {
-        Self::load_from(&Self::path())
+        let path = Self::path();
+        if !cfg!(debug_assertions)
+            && let Some(old) = dirs::config_dir()
+        {
+            Self::import_legacy(&path, &old.join("loopcast/config.toml"));
+        }
+        Self::load_from(&path)
+    }
+
+    fn import_legacy(path: &Path, old: &Path) {
+        if !matches!(path.try_exists(), Ok(false)) || !old.is_file() {
+            return;
+        }
+        let import = || -> Result<()> {
+            let bytes = fs::read(old)?;
+            // An invalid legacy profile must not be moved, logged or silently overwritten.
+            ensure!(
+                std::str::from_utf8(&bytes)
+                    .ok()
+                    .and_then(|s| Self::parse(s).ok())
+                    .is_some(),
+                "invalid legacy config"
+            );
+            let parent = path.parent().context("missing settings directory")?;
+            fs::create_dir_all(parent)?;
+            let mut file = tempfile::NamedTempFile::new_in(parent)?;
+            file.write_all(&bytes)?;
+            file.as_file().sync_all()?;
+            file.persist_noclobber(path)?;
+            Ok(())
+        };
+        match import() {
+            Ok(()) => log::info!("imported previous settings into portable profile"),
+            Err(e) => log::warn!("could not import previous settings: {e}"),
+        }
     }
 
     fn parse(text: &str) -> Result<Self> {
@@ -452,6 +488,25 @@ mod tests {
         let mut expected = Settings::default();
         expected.voice.input_gain = 1.5;
         assert_eq!(Settings::load_from(&path), expected);
+    }
+
+    #[test]
+    fn portable_profile_imports_once_and_preserves_user_preferences() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join("legacy.toml");
+        let path = dir.path().join("config/config.toml");
+        let legacy = "display_name = 'original'\n[ui]\njoin_muted = true\n";
+        fs::write(&old, legacy).unwrap();
+        Settings::import_legacy(&path, &old);
+        let mut loaded = Settings::load_from(&path);
+        assert_eq!(loaded.display_name, "original");
+        assert!(loaded.ui.auto_update && loaded.ui.join_muted);
+        loaded.ui.auto_update = false;
+        loaded.save_to(&path).unwrap();
+        Settings::import_legacy(&path, &old);
+        assert_eq!(Settings::load_from(&path), loaded);
+        assert_eq!(fs::read_to_string(old).unwrap(), legacy);
+        assert!(Settings::path().starts_with(std::env::current_exe().unwrap().parent().unwrap()));
     }
 
     #[test]

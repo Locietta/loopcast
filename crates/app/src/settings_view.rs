@@ -213,6 +213,7 @@ pub fn accelerator(k: &Keystroke) -> Option<String> {
 pub struct SettingsView {
     settings: Settings,
     client: RoomClient,
+    updates: Option<crate::update::Updater>,
     tab: SettingsTab,
     focus: FocusHandle,
     focus_tab: bool,
@@ -287,7 +288,13 @@ fn device_choices(devices: &[AudioDevice], pinned: Option<&str>) -> (Vec<SharedS
 }
 
 impl SettingsView {
-    pub fn new(settings: Settings, client: RoomClient, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        settings: Settings,
+        client: RoomClient,
+        updates: Option<crate::update::Updater>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let v = &settings.voice;
         let input_select = select(vec!["系统默认".into()], 0, window, cx);
         let output_select = select(vec!["系统默认".into()], 0, window, cx);
@@ -472,6 +479,7 @@ impl SettingsView {
         Self {
             settings,
             client,
+            updates,
             tab: SettingsTab::Voice,
             focus: cx.focus_handle(),
             focus_tab: true,
@@ -561,6 +569,13 @@ impl SettingsView {
             loop {
                 cx.background_executor().timer(Duration::from_millis(50)).await;
                 let ok = this.update(cx, |this, cx| {
+                    if this.tab == SettingsTab::General
+                        && let Some(updates) = &mut this.updates
+                        && updates.status.has_changed().unwrap_or(false)
+                    {
+                        updates.status.borrow_and_update();
+                        cx.notify();
+                    }
                     let level = this.client.input_level();
                     let mic_test = this.client.state().mic_test;
                     if (level - this.level).abs() > 0.005 || mic_test != this.mic_test {
@@ -1017,7 +1032,53 @@ impl SettingsView {
     }
 
     fn render_general(&mut self, cx: &mut Context<Self>) -> Div {
+        use crate::update::Status;
         let ui = self.settings.ui.clone();
+        let status = self
+            .updates
+            .as_ref()
+            .map(|u| u.status.borrow().clone())
+            .unwrap_or(Status::Development);
+        let update_controls = match status {
+            Status::Scoop => h_flex().child("由 Scoop 管理 · scoop update loopcast"),
+            Status::Development => h_flex().child("开发版"),
+            _ => {
+                let check = matches!(status, Status::Idle | Status::Current | Status::Failed);
+                h_flex()
+                    .gap_3()
+                    .items_center()
+                    .child(Self::switch(
+                        "auto-update",
+                        "自动更新",
+                        ui.auto_update,
+                        cx,
+                        |s, v| s.ui.auto_update = v,
+                    ))
+                    .when(check, |d| {
+                        d.child(
+                            Button::new("update-check")
+                                .small()
+                                .label(if matches!(status, Status::Current) {
+                                    "已是最新版"
+                                } else {
+                                    status.label()
+                                })
+                                .tooltip("检查稳定版，有更新时下载并在退出后安装")
+                                .on_click(cx.listener(|this, _, _, _| {
+                                    if let Some(updates) = &this.updates {
+                                        updates.check_now();
+                                    }
+                                })),
+                        )
+                    })
+                    .when(!check, |d| {
+                        d.child(div().text_sm().child(match &status {
+                            Status::Ready(version, _) => format!("退出后安装 {version}"),
+                            _ => status.label().to_owned(),
+                        }))
+                    })
+            }
+        };
         v_flex()
             .gap_3()
             .child(Self::section(
@@ -1085,6 +1146,11 @@ impl SettingsView {
                     cx,
                     |s, v| s.ui.notification_sounds = v,
                 ),
+                cx,
+            ))
+            .child(Self::row(
+                concat!("版本 ", env!("CARGO_PKG_VERSION")),
+                update_controls,
                 cx,
             ))
             .child(Self::row(

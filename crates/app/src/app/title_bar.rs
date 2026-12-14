@@ -8,6 +8,7 @@
 //! close-to-tray handler). The top ~8 px stay a resize border while restored.
 
 use gpui_kit::assets::IconName as Lucide;
+use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::{ActiveTheme, Icon, IconName, Sizable, h_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -89,6 +90,13 @@ impl LoopcastApp {
                 )
         });
         let sharing = !s.share.is_off();
+        let ready = self
+            .updates
+            .as_ref()
+            .and_then(|updates| match &*updates.status.borrow() {
+                crate::update::Status::Ready(version, _) if !self.is_joining() && !in_room => Some(version.to_string()),
+                _ => None,
+            });
 
         h_flex()
             .id("title-bar")
@@ -158,6 +166,24 @@ impl LoopcastApp {
                             })
                     }),
             )
+            .when_some(ready, |bar, version| {
+                bar.child(
+                    Button::new("restart-update")
+                        .small()
+                        .ghost()
+                        .label(format!("重启更新至 {version}"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if !this.is_joining()
+                                && this.client.state().connection == Connection::Idle
+                                && let Some(updates) = &this.updates
+                                && matches!(*updates.status.borrow(), crate::update::Status::Ready(..))
+                            {
+                                updates.restart_on_exit();
+                                this.quit(cx);
+                            }
+                        })),
+                )
+            })
             .child(caption_button(Caption::Min, maximized, cx))
             .child(caption_button(Caption::Max, maximized, cx))
             .child(caption_button(Caption::Close, maximized, cx))

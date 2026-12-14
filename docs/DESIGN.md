@@ -37,7 +37,7 @@ Windows 客户端默认使用 EasyTier P2P 房间。需要网页互通时可切�
 | 观看 | 别人开播后出现"直播"卡片，**点了才订阅**（同 Discord，省带宽） | `auto_subscribe = false`，语音轨自动订阅 |
 | 观看 | 网格 / 聚焦单路 / 全屏 / 弹出独立窗口 | |
 | 聊天 | 房间文字聊天，与 Meet 网页聊天互通 | 用 Meet 当前版本的话题 |
-| 外壳 | 设置持久化（`%APPDATA%\loopcast\config.toml`） | |
+| 外壳 | 设置持久化（程序目录下的 `config/config.toml`） | |
 | 外壳 | 托盘图标（麦克风静音/耳机静音/离开/退出），单实例，日志文件 | |
 | 发布 | GitHub Actions 构建 Windows 发布包（zip） | |
 
