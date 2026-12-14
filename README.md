@@ -13,7 +13,7 @@ Windows 语音和屏幕共享客户端。朋友在同一个 [EasyTier](https://w
 
 ## 使用
 
-**P2P 试用**　请所有成员下载 [v0.3.0-rc.1 预发布版](https://github.com/Locietta/loopcast/releases/tag/v0.3.0-rc.1)，解压到新目录后运行 `loopcast.exe`。稳定版 v0.2.0 只支持 LiveKit。
+**P2P 试用**　请大家使用同一版本。可从 [GitHub Releases](https://github.com/Locietta/loopcast/releases) 选择预发布版，解压到新目录后运行 `loopcast.exe`。稳定版 v0.2.0 只支持 LiveKit。
 
 如需稳定版，从 [GitHub Releases](https://github.com/Locietta/loopcast/releases/latest) 下载 Windows x64 的 ZIP，解压后运行 `loopcast.exe`。程序未签名，可用 PowerShell 的 `Get-FileHash 文件名.zip -Algorithm SHA256` 与发布页上 ZIP 旁的 SHA-256 核对。
 
@@ -24,7 +24,7 @@ Windows 语音和屏幕共享客户端。朋友在同一个 [EasyTier](https://w
 - **邀请人离开**　已互连的其他成员可继续通话、聊天和共享。原链接指向邀请人的客户端，离开后请让任一在线成员重新复制链接。所有人离开后房间结束。
 - **LiveKit**　选择 LiveKit，粘贴 Meet 邀请，或填写服务器地址和房间。已有的服务器与最近房间记录保留在此模式下。两种房间独立，不能互通。
 
-P2P 无需专用媒体服务器。EasyTier 打洞失败时仍可能走中继。成员旁的「直连」「中继」来自 `easytier-cli.exe -o json peer`。可把该程序放在 Loopcast 旁边、加入 PATH，或用 `LOOPCAST_EASYTIER_CLI` 指定绝对路径。查不到时显示「P2P」，不推测实际线路。若无法连接，请确认 EasyTier 互通，且 Windows 防火墙允许此程序在虚拟网卡上接收 TCP 信令和 UDP 媒体。
+P2P 无需专用媒体服务器。EasyTier 打洞失败时仍可能走中继。成员旁的「直连」「中继」来自 `easytier-cli.exe -o json peer`。可把该程序放在 Loopcast 旁边、加入 PATH，或用 `LOOPCAST_EASYTIER_CLI` 指定绝对路径。查不到时显示「P2P」，不推测实际线路。若无法连接，请确认 EasyTier 互通，且 Windows 防火墙允许此程序在虚拟网卡上接收 TCP 和 UDP。自 v0.3.0-rc.2 起，双方升级后，UDP 不通时还可尝试通过 TCP 传输语音和直播。语音连接就绪后才会显示新成员。
 
 只有点击观看的成员才会接收画面和设备声音。共享者能在画面上看到观众人数，在成员列表中看到谁在观看。没人观看时暂停视频编码，保留本地预览。语音独立传输，停止观看后仍可通话。
 
@@ -38,6 +38,12 @@ P2P 无需专用媒体服务器。EasyTier 打洞失败时仍可能走中继。�
 4. 点直播卡片直接观看。聚焦时成员列表自动缩为头像栏，可手动展开。双击画面或按 F11 切换全屏，Esc 逐级退出。移动鼠标可显示控件。从画面右上角或成员头像分别调整语音和直播音量（0–200%，按昵称记住）。
 
 **2026-12-12 升级说明**　已移除按键说话。原先使用该模式的配置自动迁移到语音激活并默认静音加入，其他模式保持原值。加入页的麦克风按钮可更改入房默认值。新配置默认收起聊天。
+
+### 多设备与回声排查（2026-12-14）
+
+从 v0.3.0-rc.2 起，「设置 → 语音」的系统默认跟随 Windows 常规输入和输出，麦克风使用游戏聊天音频类别，减少通话时其他应用被自动降音量的情况。已手选的设备保持不变。同名设备会加编号，设备离线时显示「已选设备未连接」。离开语音设置页会停止麦克风自测。
+
+如果共享者听到游戏声音重复，可保持共享，点耳机图标暂停收听和发言。若重复消失，逐一检查房间里的语音和正在观看的直播。若仍能听到，检查 Windows 录音设备的「侦听此设备」、声卡监听、虚拟混音器和浏览器中的其他通话。
 
 ### 共享时哪些声音会传出去
 
@@ -116,27 +122,46 @@ pwsh -NoProfile -File scripts/dev.ps1 verify
 | `crates/cli` | `loopcast-cli` |
 | `crates/app` | `loopcast`，[GPUI](https://www.gpui.rs) + [GPUI Kit](https://github.com/longbridge/gpui-kit) 界面 |
 
-## P2P 验证（2026-12-13）
+## P2P 验证（2026-12-14）
+
+在本机 EasyTier 网卡上分别验证了 UDP 和仅 TCP 的语音连接。模拟访客连续两次完成信令握手后断开，房主均未收到成员入房通知。另在 Windows 原生独立窗口中连续刷新测试画面，检查画面中央可拖动、工具栏按钮可点击、顶部边缘可缩放。
 
 已在一台 Windows 电脑的 EasyTier 网卡上运行多个独立客户端实例。四方建立语音连接，三名观众分别解码同一份合成 H.264 画面、麦克风音频和设备音频。创建者离开后画面和文字聊天继续，剩余成员邀请新成员成功。另测了画面协商失败时语音和聊天继续、断线重试、静音入房、耳机静音同步、退房清理、错误邀请和进程间链接转发。桌面测试只采集测试程序自身窗口，另一客户端成功解码画面，停止观看后编码暂停，再次观看时恢复。停止共享后可用对方的邀请重新入房。另用模拟画面验证网格、聚焦和全屏。未验证跨机器 NAT、中继性能及真实多人听感。
 
 以下测试需要 EasyTier 虚拟网卡。`four_peers` 另需带 libx264 的 FFmpeg，测试信号在内存中生成。`mesh_client_lifecycle` 使用本机音频设备并静音加入。`native_mesh` 还需要 Windows 桌面和硬件 H.264 编码器，使用独立测试配置。
 
 ```powershell
-cargo test --locked -p loopcast-core voice_pair -- --ignored
+cargo test --locked -p loopcast-core voice_pair -- --ignored --test-threads=1
+cargo test --locked -p loopcast-core signaling_alone -- --ignored
 cargo test --locked -p loopcast-core screen_failure_and_reconnect -- --ignored
 cargo test --locked -p loopcast-core four_peers -- --ignored
 cargo test --locked -p loopcast-core mesh_client_lifecycle -- --ignored
 $env:LOOPCAST_DEV_PROFILE = 'p2p-smoke'
 cargo test --locked -p loopcast --bin loopcast native_mesh -- --ignored
+cargo test --locked -p loopcast --bin loopcast native_window_follows_mailbox_resolution -- --ignored
 Remove-Item Env:LOOPCAST_DEV_PROFILE
 ```
 
-## 音频验证（2026-12-12）
+## 音频验证
+
+### 设备与发送端（2026-12-14）
+
+- 本机可使用系统默认设备和按 ID 指定的输入、输出设备。麦克风驱动不支持游戏聊天时会使用默认音频类别。另一个进程的测试音在开启语音前后测得的幅度均为 31.5。此项测量不包含声卡最终输出、耳机软件和真实听感。
+- `livekit_sender_stays_silent` 需要设置 `LOOPCAST_MEET_URL`。测试使用临时房间，发送合成的设备声音，观众使用静音的模拟麦克风。检查观众解码、发送端混音和进程环回，并在末尾播放一次提示音验证测量通路。不会发送真实的桌面或麦克风内容。本机观众解码了 236 个信号块，发送端混音和进程环回的峰值均为零，随后成功检测到提示音。
+
+```powershell
+cargo test --locked -p loopcast-core opens_audio_on_default_and_pinned_devices -- --ignored
+cargo test --locked -p loopcast-core voice_preserves_other_app_volume -- --ignored --nocapture
+cargo test --locked -p loopcast-core livekit_sender_stays_silent -- --ignored --nocapture
+```
+
+`simultaneous_loopback` 用系统声音判断哪些频率被排除。请暂停其他应用的音频后运行。2026-12-14 首次复测受同频背景声音干扰，暂停其他音频后五个频率的背景幅度均为零。两个测试客户端的系统声音隔离分别为 43.8 和 61.3 dB，应用声音隔离均为 54.7 dB，均通过 30 dB 的检查。
+
+### 合成信号与声学回声（2026-12-12）
 
 - 本机 Windows 进程环回测试中，两个进程同时播放代表语音和观看直播的不同测试音，并同时采集系统与第三个应用的声音。按 10 毫秒分块计算各频率的中位幅度，用最弱目标音与最强排除音的幅度比评估隔离。两路系统声音分别为 53.8 和 75.2 dB，应用声音均为 72.6 dB。该测试只分析指定频率，不保存音频。
 - 回声测试向实际 WebRTC 音频处理模块注入延迟 40 / 110 毫秒的模拟回声，单独开启回声消除。回声分别降低 38.3 / 38.0 dB。叠加近端合成信号后，输出总电平相对近端信号分别为 −0.2 / −0.4 dB。未覆盖真实房间声学、跨机通话和网络传输。
-- 常规测试包含合成回声。另行运行下面的设备测试时，默认通信输出设备会播放约 4 秒的轻声测试音。
+- 常规测试包含合成回声。另行运行下面的设备测试时，默认输出设备会播放约 4 秒的轻声测试音。
 
 ```powershell
 cargo test --locked --workspace echo_suppression -- --nocapture
