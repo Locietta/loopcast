@@ -371,7 +371,7 @@ async fn drive_congestion_feedback(state: Arc<RelayState>) {
                     queue_age,
                 )?;
                 let loss_rate = f64::from(budget.loss_ppm) / 1_000_000.0;
-                let congested = viewer.link.is_queueing_congested() || queue_age >= Duration::from_millis(50);
+                let congested = viewer.link.is_queueing_congested();
                 viewer.video.on_local_path_sample(loss_rate, congested, now);
                 // Deduct this viewer's downlink FEC overhead from the video source budget.
                 budget.bps = deduct_fec_budget(budget.bps, viewer.video.fec_overhead_ratio());

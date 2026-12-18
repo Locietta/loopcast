@@ -1197,7 +1197,7 @@ impl QuicSession {
                             pub_state.feedback.uplink_target_bps.store(0, Ordering::Relaxed);
                         } else if let Some(sample) = sample {
                             let loss_rate = f64::from(sample.loss_ppm) / 1_000_000.0;
-                            let congested = link.is_queueing_congested() || age >= Duration::from_millis(50);
+                            let congested = link.is_queueing_congested();
                             let fec_overhead = {
                                 let mut fec = pub_state.fec.lock();
                                 fec.on_local_path_sample(loss_rate, congested, now);
