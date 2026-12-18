@@ -138,16 +138,45 @@ impl FrameBoundaryValidator {
     }
 }
 
-/// Conservative minimum QUIC packet framing overhead per UDP datagram
-/// (short header + AEAD tag + STREAM header). Strictly below actual wire
-/// overhead so it never over-subtracts on high-bitrate links.
-const MIN_QUIC_PACKET_OVERHEAD_BYTES: u64 = 32;
+/// Per-step saturating leaky-bucket estimator of unsent video bytes buffered
+/// inside Quinn's stream send window. Clamping at zero each step prevents both
+/// cumulative framing drift on 60+ Mbps links and stored negative-credit masking
+/// on slow/stalled links.
+struct VideoBacklogTracker {
+    prev_udp_tx: u64,
+    prev_lost_bytes: u64,
+    prev_audio_bytes: u64,
+    estimated_buffered: u64,
+    total_net_video_tx: u64,
+}
 
-fn net_video_tx_bytes(udp_tx_delta: u64, lost_bytes_delta: u64, udp_dgrams_delta: u64, audio_bytes_delta: u64) -> u64 {
-    udp_tx_delta
-        .saturating_sub(lost_bytes_delta)
-        .saturating_sub(udp_dgrams_delta.saturating_mul(MIN_QUIC_PACKET_OVERHEAD_BYTES))
-        .saturating_sub(audio_bytes_delta)
+impl VideoBacklogTracker {
+    fn new(udp_tx: u64, lost_bytes: u64, audio_bytes: u64) -> Self {
+        Self {
+            prev_udp_tx: udp_tx,
+            prev_lost_bytes: lost_bytes,
+            prev_audio_bytes: audio_bytes,
+            estimated_buffered: 0,
+            total_net_video_tx: 0,
+        }
+    }
+
+    fn record_write(&mut self, bytes: u64) {
+        self.estimated_buffered = self.estimated_buffered.saturating_add(bytes);
+    }
+
+    fn sample(&mut self, udp_tx: u64, lost_bytes: u64, audio_bytes: u64) -> (u64, u64) {
+        let step_udp_tx = udp_tx.saturating_sub(self.prev_udp_tx);
+        let step_lost = lost_bytes.saturating_sub(self.prev_lost_bytes);
+        let step_audio = audio_bytes.saturating_sub(self.prev_audio_bytes);
+        self.prev_udp_tx = udp_tx;
+        self.prev_lost_bytes = lost_bytes;
+        self.prev_audio_bytes = audio_bytes;
+        let step_net_video_tx = step_udp_tx.saturating_sub(step_lost).saturating_sub(step_audio);
+        self.total_net_video_tx = self.total_net_video_tx.saturating_add(step_net_video_tx);
+        self.estimated_buffered = self.estimated_buffered.saturating_sub(step_net_video_tx);
+        (self.estimated_buffered, self.total_net_video_tx)
+    }
 }
 
 #[derive(Clone)]
@@ -1352,11 +1381,11 @@ async fn drive_viewer_gop_stream(
     let _ = send.set_priority(PRIORITY_VIDEO_ACTIVE);
     let gop_started = Instant::now();
     let start_stats = conn.stats();
-    let start_udp_tx = start_stats.udp_tx.bytes;
-    let start_lost_bytes = start_stats.path.lost_bytes;
-    let start_udp_dgrams = start_stats.udp_tx.datagrams;
-    let start_audio_bytes = audio_tx_bytes.load(Ordering::Relaxed);
-    let mut stream_bytes_written: u64 = 0;
+    let mut backlog = VideoBacklogTracker::new(
+        start_stats.udp_tx.bytes,
+        start_stats.path.lost_bytes,
+        audio_tx_bytes.load(Ordering::Relaxed),
+    );
     let mut backlog_exceeded_since: Option<Instant> = None;
     let mut batch: Vec<Bytes> = Vec::with_capacity(MAX_WRITE_BATCH + 1);
 
@@ -1407,7 +1436,7 @@ async fn drive_viewer_gop_stream(
                 }
             }
             tokio::time::timeout(WRITE_TIMEOUT, write_all_chunks(&mut send, &mut batch)).await??;
-            stream_bytes_written += batch_bytes;
+            backlog.record_write(batch_bytes);
             if disconnected {
                 send.finish()?;
                 return Ok(());
@@ -1422,14 +1451,13 @@ async fn drive_viewer_gop_stream(
                 let metrics = conn.congestion_state().metrics();
                 let age_limit = viewer_queue_age_limit(st.path.rtt);
                 let rx_age = now.saturating_duration_since(oldest_enqueued);
-                let udp_tx_delta = st.udp_tx.bytes.saturating_sub(start_udp_tx);
-                let lost_bytes_delta = st.path.lost_bytes.saturating_sub(start_lost_bytes);
-                let udp_dgrams_delta = st.udp_tx.datagrams.saturating_sub(start_udp_dgrams);
-                let audio_delta = audio_tx_bytes.load(Ordering::Relaxed).saturating_sub(start_audio_bytes);
-                let net_video_tx = net_video_tx_bytes(udp_tx_delta, lost_bytes_delta, udp_dgrams_delta, audio_delta);
+                let (quinn_buffered, total_net_video_tx) = backlog.sample(
+                    st.udp_tx.bytes,
+                    st.path.lost_bytes,
+                    audio_tx_bytes.load(Ordering::Relaxed),
+                );
                 let elapsed_secs = now.saturating_duration_since(gop_started).as_secs_f64().max(0.01);
-                let observed_tx_bps = net_video_tx as f64 * 8.0 / elapsed_secs;
-                let quinn_buffered = stream_bytes_written.saturating_sub(net_video_tx);
+                let observed_tx_bps = total_net_video_tx as f64 * 8.0 / elapsed_secs;
                 let quinn_threshold = metrics.congestion_window.max(MIN_QUINN_BACKLOG_BYTES);
                 let quinn_delay = if quinn_buffered > quinn_threshold {
                     estimate_quinn_backlog_delay(
@@ -1471,7 +1499,7 @@ async fn drive_viewer_gop_stream(
                     }
                 }
                 tokio::time::timeout(WRITE_TIMEOUT, write_all_chunks(&mut send, &mut batch)).await??;
-                stream_bytes_written += batch_bytes;
+                backlog.record_write(batch_bytes);
                 telemetry.set_age(quinn_delay);
             }
             send.finish()?;
@@ -2114,18 +2142,24 @@ mod tests {
         );
         assert_eq!(fast_observed, Duration::from_millis(20));
 
-        // 3 Mbps link with 5% retransmits + 32 KB/s audio + QUIC framing:
-        // raw `udp_tx_delta` (375 KB) would mask a 100 KB backlog if not stripped,
-        // whereas `net_video_tx_bytes` reveals the true unsent video backlog.
-        let stream_written = 370_000u64;
-        let udp_tx = 375_000u64;
-        let lost_bytes = 25_000u64;
-        let udp_dgrams = 400u64;
-        let audio_bytes = 32_000u64;
-        assert_eq!(stream_written.saturating_sub(udp_tx), 0);
-        let net_video = net_video_tx_bytes(udp_tx, lost_bytes, udp_dgrams, audio_bytes);
-        let buffered = stream_written.saturating_sub(net_video);
-        assert_eq!(buffered, 64_800);
+        // Per-step saturating leaky bucket:
+        // (a) Healthy 60 Mbps streaming with ~2% QUIC overhead clamps to 0 every step (zero phantom stalls).
+        let mut healthy = VideoBacklogTracker::new(0, 0, 0);
+        let (mut udp, mut audio) = (0u64, 0u64);
+        for _ in 0..240 {
+            healthy.record_write(125_000);
+            udp += 127_500 + 530; // ~2% QUIC framing + 32 KB/s audio per 16.7ms frame
+            audio += 530;
+            let (buffered, _) = healthy.sample(udp, 0, audio);
+            assert_eq!(buffered, 0);
+        }
+
+        // (b) Late-GOP stall on a 3 Mbps link with 5% retransmits + 32 KB/s audio:
+        // zero negative credit means the first stalled frames immediately register real backlog.
+        healthy.record_write(100_000);
+        udp += 40_000; // 32 KB wire + 8 KB retransmit/audio
+        let (buffered, _) = healthy.sample(udp, 5_000, audio + 3_000);
+        assert_eq!(buffered, 68_000);
         let delay = estimate_quinn_backlog_delay(
             buffered,
             25_000,
