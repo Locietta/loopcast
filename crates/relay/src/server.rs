@@ -13,8 +13,9 @@ use log::{debug, info};
 use loopcast_proto::link::{Budget, Counters, LinkSample};
 use loopcast_proto::{
     AudioDatagram, AudioKind, ClientMsg, GOP_HEADER_LEN, GOP_RESET_CODE, GopHeader, MAX_CONTROL_FRAME,
-    PRIORITY_CONTROL, PRIORITY_VIDEO_ACTIVE, PROTOCOL_VERSION, PeerSnapshot, ServerMsg, UNSUBSCRIBED_RESET_CODE,
-    VIDEO_FRAME_HEADER_LEN, VideoCodec, VideoFrameHeader, decode_control, encode_control, negotiate_video_codec,
+    PRIORITY_CONTROL, PRIORITY_VIDEO_ACTIVE, PRIORITY_VIDEO_DRAINING, PROTOCOL_VERSION, PeerSnapshot, ServerMsg,
+    UNSUBSCRIBED_RESET_CODE, VIDEO_FRAME_HEADER_LEN, VideoCodec, VideoFrameHeader, decode_control, encode_control,
+    negotiate_video_codec,
 };
 use parking_lot::{Mutex, RwLock};
 use quinn::{Connection, Endpoint, RecvStream, SendStream, VarInt};
@@ -34,11 +35,17 @@ const MAX_QUEUE_AGE: Duration = Duration::from_millis(280);
 const WRITE_TIMEOUT: Duration = Duration::from_millis(400);
 const MAX_WRITE_BATCH: usize = 16;
 /// Minimum unsent Quinn send-buffer backlog before hidden-bufferbloat detection
-/// triggers (absorbs healthy high-bitrate IDR bursts up to `max(cwnd, 256 KiB)`).
-const MIN_QUINN_BACKLOG_BYTES: u64 = 256 * 1024;
+/// triggers. Scaled by `cwnd.max(32 KiB)` so 1–3 Mbps slow/degraded links can
+/// never silently buffer >1s inside Quinn's send window while high-BDP links keep
+/// full `cwnd` IDR burst headroom.
+const MIN_QUINN_BACKLOG_BYTES: u64 = 32 * 1024;
 /// Require sustained hidden Quinn send-buffer excess before resetting a GOP so
 /// brief IDR bursts never trigger false resets on healthy links.
 const SUSTAINED_BACKLOG_RESET_HOLD: Duration = Duration::from_millis(80);
+/// Maximum outgoing GOP queue age eligible for graceful finish on scheduled GOP handover.
+const GRACEFUL_HANDOVER_MAX_AGE: Duration = Duration::from_millis(40);
+/// Bounded grace window for a superseded healthy GOP to flush its tail and send clean FIN.
+const DRAIN_GRACE: Duration = Duration::from_millis(40);
 
 struct QueuedChunk {
     enqueued: Instant,
@@ -196,10 +203,19 @@ impl PeerHandle {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ViewerCancel {
+    /// Immediately reset the QUIC stream with the given application error code.
+    Reset(u32),
+    /// Superseded by a newer scheduled GOP on a healthy viewer: demote priority
+    /// and flush any trailing bytes within `DRAIN_GRACE` before sending FIN.
+    Drain,
+}
+
 struct ViewerGopSlot {
     share_id: u64,
     gop_id: u64,
-    cancel: tokio::sync::oneshot::Sender<u32>,
+    cancel: mpsc::Sender<ViewerCancel>,
     telemetry: Arc<ViewerQueueTelemetry>,
 }
 
@@ -213,6 +229,8 @@ struct Room {
     feedback: HashMap<(u32, u32), (u32, u32, u32)>,
     /// `(streamer_id, viewer_id) -> active outbound GOP stream writer`
     viewer_gops: HashMap<(u32, u32), ViewerGopSlot>,
+    /// `(streamer_id, viewer_id) -> recently superseded healthy GOPs finishing their tail`
+    draining_gops: HashMap<(u32, u32), Vec<mpsc::Sender<ViewerCancel>>>,
     /// Last overflow-triggered PLI sent per streamer (prevents keyframe storms).
     last_overflow_pli: HashMap<u32, Instant>,
     slow_ticks: HashMap<(u32, u32), u8>,
@@ -299,9 +317,10 @@ impl Room {
         self.watchers.remove(&id);
         self.feedback.retain(|&(sid, _), _| sid != id);
         self.slow_ticks.retain(|&(sid, _), _| sid != id);
-        let targets: Vec<_> = self
+        let targets: HashSet<_> = self
             .viewer_gops
             .keys()
+            .chain(self.draining_gops.keys())
             .filter(|&&(sid, _)| sid == id)
             .copied()
             .collect();
@@ -371,7 +390,34 @@ impl Room {
 
     fn reset_viewer_gop(&mut self, streamer_id: u32, viewer_id: u32, code: u32) {
         if let Some(slot) = self.viewer_gops.remove(&(streamer_id, viewer_id)) {
-            let _ = slot.cancel.send(code);
+            let _ = slot.cancel.try_send(ViewerCancel::Reset(code));
+        }
+        if let Some(draining) = self.draining_gops.remove(&(streamer_id, viewer_id)) {
+            for cancel in draining {
+                let _ = cancel.try_send(ViewerCancel::Reset(code));
+            }
+        }
+    }
+
+    fn supersede_viewer_gop(&mut self, streamer_id: u32, viewer_id: u32) {
+        let Some(slot) = self.viewer_gops.remove(&(streamer_id, viewer_id)) else {
+            return;
+        };
+        let healthy = slot.telemetry.queued_bytes.load(Ordering::Relaxed) == 0
+            && slot.telemetry.age() < GRACEFUL_HANDOVER_MAX_AGE;
+        if healthy {
+            if slot.cancel.try_send(ViewerCancel::Drain).is_ok() {
+                let entry = self.draining_gops.entry((streamer_id, viewer_id)).or_default();
+                entry.retain(|tx| !tx.is_closed());
+                entry.push(slot.cancel);
+            }
+        } else {
+            let _ = slot.cancel.try_send(ViewerCancel::Reset(GOP_RESET_CODE));
+            if let Some(draining) = self.draining_gops.remove(&(streamer_id, viewer_id)) {
+                for cancel in draining {
+                    let _ = cancel.try_send(ViewerCancel::Reset(GOP_RESET_CODE));
+                }
+            }
         }
     }
 }
@@ -1152,9 +1198,9 @@ async fn forward_gop_stream(
             {
                 continue;
             }
-            room.reset_viewer_gop(streamer_id, vid, GOP_RESET_CODE);
+            room.supersede_viewer_gop(streamer_id, vid);
             let (tx, rx) = mpsc::channel::<QueuedChunk>(VIEWER_CHUNK_QUEUE);
-            let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<u32>();
+            let (cancel_tx, cancel_rx) = mpsc::channel::<ViewerCancel>(2);
             let telemetry = Arc::new(ViewerQueueTelemetry::default());
             let writer_telemetry = telemetry.clone();
             let target_telemetry = telemetry.clone();
@@ -1257,12 +1303,12 @@ async fn drive_viewer_gop_stream(
     conn: Connection,
     header: Bytes,
     mut rx: mpsc::Receiver<QueuedChunk>,
-    mut cancel_rx: tokio::sync::oneshot::Receiver<u32>,
+    mut cancel_rx: mpsc::Receiver<ViewerCancel>,
     telemetry: Arc<ViewerQueueTelemetry>,
 ) -> Result<()> {
     let mut send = tokio::select! {
         biased;
-        _ = &mut cancel_rx => return Ok(()),
+        _ = cancel_rx.recv() => return Ok(()),
         result = tokio::time::timeout(WRITE_TIMEOUT, conn.open_uni()) => result??,
     };
     let _ = send.set_priority(PRIORITY_VIDEO_ACTIVE);
@@ -1273,11 +1319,24 @@ async fn drive_viewer_gop_stream(
     let mut batch: Vec<Bytes> = Vec::with_capacity(MAX_WRITE_BATCH + 1);
 
     // Cancellation covers the entire write loop, including partial writes.
-    let result: Result<()> = tokio::select! {
+    enum LoopExit {
+        Done(Result<()>),
+        Drain,
+    }
+    let exit: LoopExit = tokio::select! {
         biased;
-        code = &mut cancel_rx => {
-            let _ = send.reset(code.unwrap_or(GOP_RESET_CODE).into());
-            return Ok(());
+        signal = cancel_rx.recv() => {
+            match signal {
+                Some(ViewerCancel::Drain) => LoopExit::Drain,
+                Some(ViewerCancel::Reset(code)) => {
+                    let _ = send.reset(code.into());
+                    return Ok(());
+                }
+                None => {
+                    let _ = send.reset(GOP_RESET_CODE.into());
+                    return Ok(());
+                }
+            }
         }
         result = async {
             // Coalesce GopHeader with any already-queued initial chunk(s), while
@@ -1371,13 +1430,64 @@ async fn drive_viewer_gop_stream(
             }
             send.finish()?;
             Ok(())
-        } => result,
+        } => LoopExit::Done(result),
     };
     telemetry.set_age(Duration::ZERO);
-    if result.is_err() {
-        let _ = send.reset(GOP_RESET_CODE.into());
+    match exit {
+        LoopExit::Done(result) => {
+            if result.is_err() {
+                let _ = send.reset(GOP_RESET_CODE.into());
+            }
+            result
+        }
+        LoopExit::Drain => {
+            // Healthy GOP superseded by a scheduled new GOP: demote priority
+            // and flush any trailing bytes within `DRAIN_GRACE` to finish cleanly,
+            // while still honoring an immediate hard reset on unwatch/clear_share.
+            let _ = send.set_priority(PRIORITY_VIDEO_DRAINING);
+            let drain_fut = async {
+                // Cancel-safety: if `Drain` interrupted an in-progress `write_all_chunks`,
+                // finish writing any non-empty remainder left in `batch` first.
+                batch.retain(|b| !b.is_empty());
+                if !batch.is_empty() {
+                    write_all_chunks(&mut send, &mut batch).await?;
+                }
+                while let Some(first) = rx.recv().await {
+                    telemetry.queued_bytes.fetch_sub(first.bytes.len(), Ordering::AcqRel);
+                    batch.clear();
+                    batch.push(first.bytes);
+                    while batch.len() < MAX_WRITE_BATCH {
+                        match rx.try_recv() {
+                            Ok(next) => {
+                                telemetry.queued_bytes.fetch_sub(next.bytes.len(), Ordering::AcqRel);
+                                batch.push(next.bytes);
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    write_all_chunks(&mut send, &mut batch).await?;
+                }
+                send.finish()?;
+                Ok::<(), anyhow::Error>(())
+            };
+            tokio::select! {
+                biased;
+                signal = cancel_rx.recv() => {
+                    let code = match signal {
+                        Some(ViewerCancel::Reset(c)) => c,
+                        _ => GOP_RESET_CODE,
+                    };
+                    let _ = send.reset(code.into());
+                }
+                res = tokio::time::timeout(DRAIN_GRACE, drain_fut) => {
+                    if !matches!(res, Ok(Ok(()))) {
+                        let _ = send.reset(GOP_RESET_CODE.into());
+                    }
+                }
+            }
+            Ok(())
+        }
     }
-    result
 }
 
 #[cfg(test)]
@@ -1857,7 +1967,7 @@ mod tests {
     #[test]
     fn stop_clears_only_that_streamers_feedback_pli_and_queue_state() {
         let mut room = Room::default();
-        let (cancel, mut cancelled) = tokio::sync::oneshot::channel();
+        let (cancel, mut cancelled) = mpsc::channel(2);
         room.viewer_gops.insert(
             (1, 2),
             ViewerGopSlot {
@@ -1873,10 +1983,55 @@ mod tests {
         room.slow_ticks.insert((1, 2), 4);
         room.last_overflow_pli.insert(1, Instant::now());
         room.clear_share(1);
-        assert_eq!(cancelled.try_recv().unwrap(), UNSUBSCRIBED_RESET_CODE);
-        assert!(room.watchers.is_empty() && room.viewer_gops.is_empty());
+        assert_eq!(
+            cancelled.try_recv().unwrap(),
+            ViewerCancel::Reset(UNSUBSCRIBED_RESET_CODE)
+        );
+        assert!(room.watchers.is_empty() && room.viewer_gops.is_empty() && room.draining_gops.is_empty());
         assert_eq!(room.feedback, HashMap::from([((2, 1), (800_000, 0, 1))]));
         assert!(room.last_overflow_pli.is_empty() && room.slow_ticks.is_empty());
+    }
+
+    #[test]
+    fn graceful_gop_handover_drains_only_healthy_slots_and_still_hard_resets_on_unwatch() {
+        let mut room = Room::default();
+        // Healthy slot (queued_bytes == 0, age < 40ms) receives Drain on supersede,
+        // and still receives Reset(UNSUBSCRIBED_RESET_CODE) if clear_share runs during drain.
+        let (healthy_tx, mut healthy_rx) = mpsc::channel(2);
+        room.viewer_gops.insert(
+            (1, 2),
+            ViewerGopSlot {
+                share_id: 9,
+                gop_id: 1,
+                cancel: healthy_tx,
+                telemetry: Arc::default(),
+            },
+        );
+        room.supersede_viewer_gop(1, 2);
+        assert_eq!(healthy_rx.try_recv().unwrap(), ViewerCancel::Drain);
+        room.clear_share(1);
+        assert_eq!(
+            healthy_rx.try_recv().unwrap(),
+            ViewerCancel::Reset(UNSUBSCRIBED_RESET_CODE)
+        );
+        assert!(room.draining_gops.is_empty());
+
+        // Backed-up slot (queued_bytes > 0 or age >= 40ms) immediately hard-resets on supersede.
+        let (slow_tx, mut slow_rx) = mpsc::channel(2);
+        let slow_tel = Arc::new(ViewerQueueTelemetry::default());
+        slow_tel.set_age(Duration::from_millis(50));
+        room.viewer_gops.insert(
+            (1, 3),
+            ViewerGopSlot {
+                share_id: 9,
+                gop_id: 2,
+                cancel: slow_tx,
+                telemetry: slow_tel,
+            },
+        );
+        room.supersede_viewer_gop(1, 3);
+        assert_eq!(slow_rx.try_recv().unwrap(), ViewerCancel::Reset(GOP_RESET_CODE));
+        assert!(room.draining_gops.is_empty());
     }
 
     #[test]

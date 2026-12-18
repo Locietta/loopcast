@@ -1490,8 +1490,10 @@ async fn write_all_chunks(send: &mut SendStream, mut chunks: &mut [Bytes]) -> Re
 }
 
 /// Minimum unsent Quinn send-buffer backlog before upload backlog delay is
-/// reported to `LinkSample` (avoids flagging normal in-flight IDR bursts as stalls).
-const MIN_UPLOAD_BACKLOG_BYTES: u64 = 256 * 1024;
+/// reported to `LinkSample`. Scaled by `cwnd.max(32 KiB)` so low-rate links
+/// cannot silently buffer seconds inside Quinn's send window while high-BDP
+/// links keep full `cwnd` burst headroom.
+const MIN_UPLOAD_BACKLOG_BYTES: u64 = 32 * 1024;
 
 fn estimate_upload_backlog_delay(
     buffered_bytes: u64,
@@ -2006,10 +2008,15 @@ mod tests {
         q.set_in_flight(None);
         assert_eq!(q.in_flight_since_us.load(Ordering::Acquire), 0);
 
-        // Normal in-flight traffic (<= max(cwnd, 256 KiB)) reports zero backlog delay.
+        // Normal in-flight traffic (<= max(cwnd, 32 KiB)) reports zero backlog delay.
         assert_eq!(
             estimate_upload_backlog_delay(200_000, 300_000, Some(50_000_000), 0.0, Duration::from_millis(30)),
             Duration::ZERO
+        );
+        // Low-rate link (1.5 Mbps, 80ms RTT -> cwnd=15 KB) immediately reports hidden Quinn backlog > 32 KiB.
+        assert_eq!(
+            estimate_upload_backlog_delay(75_000, 15_000, Some(1_500_000), 1_500_000.0, Duration::from_millis(80)),
+            Duration::from_millis(400)
         );
         // Oversized unsent backlog uses max(pacing, window, observed) so underestimated pacing doesn't trigger false stalls.
         assert_eq!(
