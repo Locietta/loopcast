@@ -35,13 +35,15 @@ const MAX_QUEUE_AGE: Duration = Duration::from_millis(280);
 const WRITE_TIMEOUT: Duration = Duration::from_millis(400);
 const MAX_WRITE_BATCH: usize = 16;
 /// Minimum unsent Quinn send-buffer backlog before hidden-bufferbloat detection
-/// triggers. Scaled by `cwnd.max(32 KiB)` so 1–3 Mbps slow/degraded links can
-/// never silently buffer >1s inside Quinn's send window while high-BDP links keep
-/// full `cwnd` IDR burst headroom.
-const MIN_QUINN_BACKLOG_BYTES: u64 = 32 * 1024;
+/// triggers (`cwnd.max(128 KiB)` absorbs healthy IDR/P-frame bursts while still
+/// catching slow/stalled 1–3 Mbps links well below multi-second bufferbloat).
+const MIN_QUINN_BACKLOG_BYTES: u64 = 128 * 1024;
+/// Initial grace window at the start of every GOP so normal 6.5x IDR frame
+/// serialization never feeds false stalls into `LinkSample` or kills a GOP mid-IDR.
+const IDR_BURST_GRACE: Duration = Duration::from_millis(400);
 /// Require sustained hidden Quinn send-buffer excess before resetting a GOP so
-/// brief IDR bursts never trigger false resets on healthy links.
-const SUSTAINED_BACKLOG_RESET_HOLD: Duration = Duration::from_millis(80);
+/// brief bursts never trigger false resets on healthy links.
+const SUSTAINED_BACKLOG_RESET_HOLD: Duration = Duration::from_millis(200);
 /// Maximum outgoing GOP queue age eligible for graceful finish on scheduled GOP handover.
 const GRACEFUL_HANDOVER_MAX_AGE: Duration = Duration::from_millis(40);
 /// Bounded grace window for a superseded healthy GOP to flush its tail and send clean FIN.
@@ -1456,10 +1458,11 @@ async fn drive_viewer_gop_stream(
                     st.path.lost_bytes,
                     audio_tx_bytes.load(Ordering::Relaxed),
                 );
-                let elapsed_secs = now.saturating_duration_since(gop_started).as_secs_f64().max(0.01);
+                let gop_elapsed = now.saturating_duration_since(gop_started);
+                let elapsed_secs = gop_elapsed.as_secs_f64().max(0.01);
                 let observed_tx_bps = total_net_video_tx as f64 * 8.0 / elapsed_secs;
                 let quinn_threshold = metrics.congestion_window.max(MIN_QUINN_BACKLOG_BYTES);
-                let quinn_delay = if quinn_buffered > quinn_threshold {
+                let quinn_delay = if gop_elapsed >= IDR_BURST_GRACE && quinn_buffered > quinn_threshold {
                     estimate_quinn_backlog_delay(
                         quinn_buffered,
                         metrics.congestion_window,
@@ -1476,8 +1479,7 @@ async fn drive_viewer_gop_stream(
                 if quinn_delay > age_limit {
                     let since = *backlog_exceeded_since.get_or_insert(now);
                     ensure!(
-                        now.saturating_duration_since(gop_started) < age_limit
-                            || now.saturating_duration_since(since) < SUSTAINED_BACKLOG_RESET_HOLD,
+                        now.saturating_duration_since(since) < SUSTAINED_BACKLOG_RESET_HOLD,
                         "viewer QUIC send buffer expired"
                     );
                 } else {

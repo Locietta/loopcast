@@ -1499,10 +1499,13 @@ async fn write_all_chunks(send: &mut SendStream, mut chunks: &mut [Bytes]) -> Re
 }
 
 /// Minimum unsent Quinn send-buffer backlog before upload backlog delay is
-/// reported to `LinkSample`. Scaled by `cwnd.max(32 KiB)` so low-rate links
-/// cannot silently buffer seconds inside Quinn's send window while high-BDP
-/// links keep full `cwnd` burst headroom.
-const MIN_UPLOAD_BACKLOG_BYTES: u64 = 32 * 1024;
+/// reported to `LinkSample` (`cwnd.max(128 KiB)` absorbs healthy IDR/P-frame
+/// bursts while still reporting standing backlog on constrained links).
+const MIN_UPLOAD_BACKLOG_BYTES: u64 = 128 * 1024;
+
+/// Initial grace window at the start of every GOP so normal 6.5x IDR frame
+/// serialization never reports a false upload stall to `LinkSample`.
+const UPLOAD_IDR_BURST_GRACE: Duration = Duration::from_millis(400);
 
 fn estimate_upload_backlog_delay(
     buffered_bytes: u64,
@@ -1629,7 +1632,8 @@ async fn drive_gop_upload(
         }
 
         // Report any unsent Quinn send-buffer backlog to the uplink LinkSample
-        // loop so large send windows never hide congestion buildup.
+        // loop so large send windows never hide congestion buildup, while
+        // keeping the leaky bucket synchronized through the initial IDR grace.
         {
             let st = conn.stats();
             let metrics = conn.congestion_state().metrics();
@@ -1638,15 +1642,21 @@ async fn drive_gop_upload(
                 st.path.lost_bytes,
                 audio_tx_bytes.load(Ordering::Relaxed),
             );
-            let elapsed_secs = gop_started.elapsed().as_secs_f64().max(0.01);
-            let observed_tx_bps = total_net_video_tx as f64 * 8.0 / elapsed_secs;
-            queue.set_quinn_backlog(estimate_upload_backlog_delay(
-                quinn_buffered,
-                metrics.congestion_window,
-                metrics.pacing_rate,
-                observed_tx_bps,
-                st.path.rtt,
-            ));
+            let gop_elapsed = gop_started.elapsed();
+            let quinn_delay = if gop_elapsed >= UPLOAD_IDR_BURST_GRACE {
+                let elapsed_secs = gop_elapsed.as_secs_f64().max(0.01);
+                let observed_tx_bps = total_net_video_tx as f64 * 8.0 / elapsed_secs;
+                estimate_upload_backlog_delay(
+                    quinn_buffered,
+                    metrics.congestion_window,
+                    metrics.pacing_rate,
+                    observed_tx_bps,
+                    st.path.rtt,
+                )
+            } else {
+                Duration::ZERO
+            };
+            queue.set_quinn_backlog(quinn_delay);
         }
 
         // Pack only the tiny header bytes into the slab and pass `frame.data`
@@ -2070,15 +2080,15 @@ mod tests {
         q.set_in_flight(None);
         assert_eq!(q.in_flight_since_us.load(Ordering::Acquire), 0);
 
-        // Normal in-flight traffic (<= max(cwnd, 32 KiB)) reports zero backlog delay.
+        // Normal in-flight traffic (<= max(cwnd, 128 KiB)) reports zero backlog delay.
         assert_eq!(
             estimate_upload_backlog_delay(200_000, 300_000, Some(50_000_000), 0.0, Duration::from_millis(30)),
             Duration::ZERO
         );
-        // Low-rate link (1.5 Mbps, 80ms RTT -> cwnd=15 KB) immediately reports hidden Quinn backlog > 32 KiB.
+        // Low-rate link (1.5 Mbps, 80ms RTT -> cwnd=15 KB) immediately reports hidden Quinn backlog > 128 KiB.
         assert_eq!(
-            estimate_upload_backlog_delay(75_000, 15_000, Some(1_500_000), 1_500_000.0, Duration::from_millis(80)),
-            Duration::from_millis(400)
+            estimate_upload_backlog_delay(150_000, 15_000, Some(1_500_000), 1_500_000.0, Duration::from_millis(80)),
+            Duration::from_millis(800)
         );
         // Oversized unsent backlog uses max(pacing, window, observed) so underestimated pacing doesn't trigger false stalls.
         assert_eq!(
