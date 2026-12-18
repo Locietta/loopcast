@@ -29,8 +29,8 @@ use loopcast_proto::scheduler::{
     video_quinn_buffer_cap,
 };
 use loopcast_proto::video_dgram::{
-    FramePacketizeMeta, LINK_FB_DATAGRAM_MAGIC, LinkFeedbackDatagram, NACK_DATAGRAM_MAGIC, NackDatagram,
-    VIDEO_DATAGRAM_MAGIC, VideoSymbolDatagram, interleave_frame_packets, packetize_frame_for_burst,
+    FramePacketizeMeta, LINK_FB_DATAGRAM_MAGIC, LinkFeedbackDatagram, MAX_VIDEO_DATAGRAM, NACK_DATAGRAM_MAGIC,
+    NackDatagram, VIDEO_DATAGRAM_MAGIC, VideoSymbolDatagram, interleave_frame_packets, packetize_frame_for_burst,
 };
 use loopcast_proto::{
     AUDIO_DATAGRAM_MAGIC, AudioCodec, AudioDatagram, AudioDatagramHeader, AudioKind, ClientMsg, MAX_CONTROL_FRAME,
@@ -1668,7 +1668,7 @@ async fn drive_video_upload(
         let mut waiting_for_space = false;
         if sched.is_empty() {
             // nothing to send
-        } else if avail_bytes < 1156 {
+        } else if avail_bytes < MAX_VIDEO_DATAGRAM {
             waiting_for_space = true;
         } else {
             sched.pop_batch(now, avail_bytes, 96, &mut batch);

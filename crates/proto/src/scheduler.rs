@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 
 use crate::fec::{AdaptiveFecInput, compute_adaptive_parity};
-use crate::video_dgram::{LinkFeedbackDatagram, NackDatagram, VideoSymbolDatagram};
+use crate::video_dgram::{LinkFeedbackDatagram, MAX_VIDEO_DATAGRAM, NackDatagram, VideoSymbolDatagram};
 
 /// Configured Quinn datagram send buffer size (`1 MiB`) on both client and relay.
 pub const QUINN_DATAGRAM_SEND_BUF: usize = 1024 * 1024;
@@ -19,8 +19,8 @@ pub const QUINN_DATAGRAM_SEND_BUF: usize = 1024 * 1024;
 /// wakes from starving 80–100 Mbps pipes.
 #[inline]
 pub fn video_quinn_buffer_cap(cwnd: u64, pacing_bps: Option<u64>) -> usize {
-    const MIN_CAP: u64 = 8 * 1156;
-    const MAX_CAP: u64 = 96 * 1156;
+    const MIN_CAP: u64 = 8 * MAX_VIDEO_DATAGRAM as u64;
+    const MAX_CAP: u64 = 96 * MAX_VIDEO_DATAGRAM as u64;
     let cwnd_cap = (cwnd * 3 / 4).max(MIN_CAP);
     let time_cap = pacing_bps
         .filter(|&p| p > 0)
@@ -513,8 +513,11 @@ mod tests {
     #[test]
     fn quinn_buffer_cap_keeps_low_audio_fifo_and_high_throughput_headroom() {
         let cap_10m = video_quinn_buffer_cap(40_000, Some(10_000_000));
-        assert!((8 * 1156..=12 * 1156).contains(&cap_10m), "cap_10m={cap_10m}");
+        assert!(
+            (8 * MAX_VIDEO_DATAGRAM..=12 * MAX_VIDEO_DATAGRAM).contains(&cap_10m),
+            "cap_10m={cap_10m}"
+        );
         let cap_80m = video_quinn_buffer_cap(300_000, Some(80_000_000));
-        assert!((90_000..=111_000).contains(&cap_80m), "cap_80m={cap_80m}");
+        assert!((90_000..=112_000).contains(&cap_80m), "cap_80m={cap_80m}");
     }
 }

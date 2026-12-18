@@ -20,8 +20,8 @@ use loopcast_proto::scheduler::{
     video_quinn_buffer_cap,
 };
 use loopcast_proto::video_dgram::{
-    FramePacketizeMeta, LINK_FB_DATAGRAM_MAGIC, LinkFeedbackDatagram, NACK_DATAGRAM_MAGIC, NackDatagram,
-    VIDEO_DATAGRAM_MAGIC, VideoSymbolDatagram, interleave_frame_packets, packetize_frame_for_burst,
+    FramePacketizeMeta, LINK_FB_DATAGRAM_MAGIC, LinkFeedbackDatagram, MAX_VIDEO_DATAGRAM, NACK_DATAGRAM_MAGIC,
+    NackDatagram, VIDEO_DATAGRAM_MAGIC, VideoSymbolDatagram, interleave_frame_packets, packetize_frame_for_burst,
 };
 use loopcast_proto::{
     AUDIO_DATAGRAM_MAGIC, AudioCodec, AudioDatagram, AudioDatagramHeader, AudioKind, COLOR_BT709, ClientMsg,
@@ -704,7 +704,7 @@ impl BenchStreamer {
                         if sched.is_empty() {
                             break;
                         }
-                        if queued_in_quinn + 1156 > cap {
+                        if queued_in_quinn + MAX_VIDEO_DATAGRAM > cap {
                             waiting_for_space = true;
                             break;
                         }

@@ -14,8 +14,8 @@ use loopcast_proto::scheduler::{
     HopFecState, QUINN_DATAGRAM_SEND_BUF, ScheduledDatagram, VideoSendScheduler, video_quinn_buffer_cap,
 };
 use loopcast_proto::video_dgram::{
-    HopLossEstimator, LinkFeedbackDatagram, NackDatagram, VIDEO_SYMBOL_HEADER_LEN, VideoSymbolDatagram,
-    VideoSymbolHeader, block_symbol_len,
+    HopLossEstimator, LinkFeedbackDatagram, MAX_VIDEO_DATAGRAM, NackDatagram, VIDEO_SYMBOL_HEADER_LEN,
+    VideoSymbolDatagram, VideoSymbolHeader, block_symbol_len,
 };
 use parking_lot::Mutex;
 use quinn::Connection;
@@ -173,7 +173,7 @@ impl ViewerVideoHandle {
                 if sched.is_empty() {
                     self.queue_age_ms.store(0, Ordering::Relaxed);
                     false
-                } else if avail_bytes < 1156 {
+                } else if avail_bytes < MAX_VIDEO_DATAGRAM {
                     let age = sched.queue_age(now);
                     self.queue_age_ms
                         .store(age.as_millis().min(u32::MAX as u128) as u32, Ordering::Relaxed);
