@@ -1491,16 +1491,23 @@ async fn write_all_chunks(send: &mut SendStream, mut chunks: &mut [Bytes]) -> Re
 
 /// Minimum unsent Quinn send-buffer backlog before upload backlog delay is
 /// reported to `LinkSample` (avoids flagging normal in-flight IDR bursts as stalls).
-const MIN_UPLOAD_BACKLOG_BYTES: u64 = 128 * 1024;
+const MIN_UPLOAD_BACKLOG_BYTES: u64 = 256 * 1024;
 
-fn estimate_upload_backlog_delay(buffered_bytes: u64, cwnd: u64, pacing_bps: Option<u64>, rtt: Duration) -> Duration {
+fn estimate_upload_backlog_delay(
+    buffered_bytes: u64,
+    cwnd: u64,
+    pacing_bps: Option<u64>,
+    observed_tx_bps: f64,
+    rtt: Duration,
+) -> Duration {
     if buffered_bytes <= cwnd.max(MIN_UPLOAD_BACKLOG_BYTES) {
         return Duration::ZERO;
     }
     let window_bps = cwnd as f64 * 8.0 / rtt.as_secs_f64().max(0.005);
     let rate_bps = pacing_bps
         .filter(|&p| p > 0)
-        .map_or(window_bps, |p| p as f64)
+        .map_or(window_bps, |p| (p as f64).max(window_bps))
+        .max(observed_tx_bps)
         .max(100_000.0);
     Duration::from_secs_f64((buffered_bytes as f64 * 8.0) / rate_bps)
 }
@@ -1514,6 +1521,7 @@ async fn drive_gop_upload(
 ) {
     let mut current: Option<SendStream> = None;
     let mut hdr_slab = BytesMut::with_capacity(4096);
+    let mut gop_started = Instant::now();
     let mut start_udp_tx = conn.stats().udp_tx.bytes;
     let mut stream_bytes_written: u64 = 0;
 
@@ -1553,6 +1561,7 @@ async fn drive_gop_upload(
                 continue;
             };
             let _ = stream.set_priority(PRIORITY_VIDEO_ACTIVE);
+            gop_started = Instant::now();
             start_udp_tx = conn.stats().udp_tx.bytes;
             stream_bytes_written = 0;
             current = Some(stream);
@@ -1564,11 +1573,14 @@ async fn drive_gop_upload(
             let st = conn.stats();
             let metrics = conn.congestion_state().metrics();
             let udp_tx_delta = st.udp_tx.bytes.saturating_sub(start_udp_tx);
+            let elapsed_secs = gop_started.elapsed().as_secs_f64().max(0.01);
+            let observed_tx_bps = udp_tx_delta as f64 * 8.0 / elapsed_secs;
             let quinn_buffered = stream_bytes_written.saturating_sub(udp_tx_delta);
             queue.set_quinn_backlog(estimate_upload_backlog_delay(
                 quinn_buffered,
                 metrics.congestion_window,
                 metrics.pacing_rate,
+                observed_tx_bps,
                 st.path.rtt,
             ));
         }
@@ -1994,15 +2006,25 @@ mod tests {
         q.set_in_flight(None);
         assert_eq!(q.in_flight_since_us.load(Ordering::Acquire), 0);
 
-        // Normal in-flight traffic (<= max(cwnd, 128 KiB)) reports zero backlog delay.
+        // Normal in-flight traffic (<= max(cwnd, 256 KiB)) reports zero backlog delay.
         assert_eq!(
-            estimate_upload_backlog_delay(200_000, 300_000, Some(50_000_000), Duration::from_millis(30)),
+            estimate_upload_backlog_delay(200_000, 300_000, Some(50_000_000), 0.0, Duration::from_millis(30)),
             Duration::ZERO
         );
-        // Oversized unsent backlog reports accurate drain time.
+        // Oversized unsent backlog uses max(pacing, window, observed) so underestimated pacing doesn't trigger false stalls.
         assert_eq!(
-            estimate_upload_backlog_delay(200_000, 100_000, Some(8_000_000), Duration::from_millis(40)),
-            Duration::from_millis(200)
+            estimate_upload_backlog_delay(300_000, 40_000, Some(8_000_000), 8_000_000.0, Duration::from_millis(40)),
+            Duration::from_millis(300)
+        );
+        assert_eq!(
+            estimate_upload_backlog_delay(
+                300_000,
+                40_000,
+                Some(4_000_000),
+                60_000_000.0,
+                Duration::from_millis(40)
+            ),
+            Duration::from_millis(40)
         );
     }
 

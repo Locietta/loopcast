@@ -915,8 +915,10 @@ pub struct EncodedVideoPacket {
     pub data: Vec<u8>,
 }
 
-const MAX_QUEUE: usize = 6;
-const MAX_AGE: Duration = Duration::from_millis(80);
+/// Bounded local hardware-decoder packet queue (~200 ms burst absorption at
+/// 60 fps so 1–2 RTT QUIC retransmit bursts decode smoothly without false PLIs).
+const MAX_QUEUE: usize = 12;
+const MAX_AGE: Duration = Duration::from_millis(140);
 const OUTPUT_POLL: Duration = Duration::from_millis(5);
 
 /// Map the sender's audio tail to local device time. The u32 millisecond

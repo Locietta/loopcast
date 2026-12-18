@@ -4,18 +4,17 @@ use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use log::{debug, info};
 use loopcast_proto::link::{Budget, Counters, LinkSample};
 use loopcast_proto::{
     AudioDatagram, AudioKind, ClientMsg, GOP_HEADER_LEN, GOP_RESET_CODE, GopHeader, MAX_CONTROL_FRAME,
     PRIORITY_CONTROL, PRIORITY_VIDEO_ACTIVE, PROTOCOL_VERSION, PeerSnapshot, ServerMsg, UNSUBSCRIBED_RESET_CODE,
     VIDEO_FRAME_HEADER_LEN, VideoCodec, VideoFrameHeader, decode_control, encode_control, negotiate_video_codec,
-    split_next_frame_packet,
 };
 use parking_lot::{Mutex, RwLock};
 use quinn::{Connection, Endpoint, RecvStream, SendStream, VarInt};
@@ -24,21 +23,24 @@ use tokio::sync::mpsc;
 use crate::health::HealthServer;
 use crate::tls::{bind_server_endpoint, build_server_config, load_or_generate_identity};
 
-/// Per-viewer outbound GOP queue depth (~266 ms at 60 fps, aligned with
-/// `MAX_QUEUE_AGE` so healthy WAN links absorb 1-RTT retransmits without bloat).
-const VIEWER_GOP_QUEUE: usize = 16;
-const MIN_QUEUE_AGE: Duration = Duration::from_millis(120);
-const MAX_QUEUE_AGE: Duration = Duration::from_millis(260);
+/// Bounded per-viewer cut-through chunk queue depth.
+const VIEWER_CHUNK_QUEUE: usize = 256;
+/// Maximum raw chunk size read per cut-through forward iteration.
+const CUT_THROUGH_CHUNK_SIZE: usize = 64 * 1024;
+/// Hard per-viewer in-queue byte bound (shared ref-counted `Bytes` across viewers).
+const MAX_VIEWER_QUEUED_BYTES: usize = 2 * 1024 * 1024;
+const MIN_QUEUE_AGE: Duration = Duration::from_millis(160);
+const MAX_QUEUE_AGE: Duration = Duration::from_millis(280);
 const WRITE_TIMEOUT: Duration = Duration::from_millis(400);
-const MAX_WRITE_BATCH: usize = 8;
-/// Cap incremental read-buffer reservation to avoid allocating multi-MiB buffers
-/// from an unverified header before payload bytes actually arrive.
-const READ_RESERVE_CAP: usize = 256 * 1024;
-/// Minimum unsent Quinn send-buffer backlog before hidden-bufferbloat resets can
-/// trigger (allows healthy high-bitrate IDR bursts up to cwnd).
-const MIN_QUINN_BACKLOG_BYTES: u64 = 128 * 1024;
+const MAX_WRITE_BATCH: usize = 16;
+/// Minimum unsent Quinn send-buffer backlog before hidden-bufferbloat detection
+/// triggers (absorbs healthy high-bitrate IDR bursts up to `max(cwnd, 256 KiB)`).
+const MIN_QUINN_BACKLOG_BYTES: u64 = 256 * 1024;
+/// Require sustained hidden Quinn send-buffer excess before resetting a GOP so
+/// brief IDR bursts never trigger false resets on healthy links.
+const SUSTAINED_BACKLOG_RESET_HOLD: Duration = Duration::from_millis(80);
 
-struct QueuedFrame {
+struct QueuedChunk {
     enqueued: Instant,
     bytes: Bytes,
 }
@@ -47,6 +49,8 @@ struct QueuedFrame {
 struct ViewerQueueTelemetry {
     /// Latest combined `rx` + unsent Quinn send-buffer queueing delay in ms.
     queue_age_ms: AtomicU32,
+    /// Bytes currently buffered in this viewer's cut-through `mpsc` queue.
+    queued_bytes: AtomicUsize,
 }
 
 impl ViewerQueueTelemetry {
@@ -61,19 +65,70 @@ impl ViewerQueueTelemetry {
 }
 
 fn viewer_queue_age_limit(rtt: Duration) -> Duration {
-    (rtt.saturating_mul(4) + Duration::from_millis(40)).clamp(MIN_QUEUE_AGE, MAX_QUEUE_AGE)
+    (rtt.saturating_mul(4) + Duration::from_millis(80)).clamp(MIN_QUEUE_AGE, MAX_QUEUE_AGE)
 }
 
-fn estimate_quinn_backlog_delay(buffered_bytes: u64, cwnd: u64, pacing_bps: Option<u64>, rtt: Duration) -> Duration {
+fn estimate_quinn_backlog_delay(
+    buffered_bytes: u64,
+    cwnd: u64,
+    pacing_bps: Option<u64>,
+    observed_tx_bps: f64,
+    rtt: Duration,
+) -> Duration {
     if buffered_bytes == 0 {
         return Duration::ZERO;
     }
     let window_bps = cwnd as f64 * 8.0 / rtt.as_secs_f64().max(0.005);
     let rate_bps = pacing_bps
         .filter(|&p| p > 0)
-        .map_or(window_bps, |p| p as f64)
+        .map_or(window_bps, |p| (p as f64).max(window_bps))
+        .max(observed_tx_bps)
         .max(100_000.0);
     Duration::from_secs_f64((buffered_bytes as f64 * 8.0) / rate_bps)
+}
+
+/// Zero-buffer streaming validator that verifies `VideoFrameHeader` boundaries
+/// and `MAX_VIDEO_FRAME` limits across arbitrary cut-through QUIC chunks without
+/// copying or delaying payload bytes.
+#[derive(Default)]
+struct FrameBoundaryValidator {
+    hdr_buf: [u8; VIDEO_FRAME_HEADER_LEN],
+    hdr_len: usize,
+    remaining_payload: usize,
+}
+
+impl FrameBoundaryValidator {
+    fn feed(&mut self, mut data: &[u8]) -> Result<()> {
+        while !data.is_empty() {
+            if self.remaining_payload > 0 {
+                let take = data.len().min(self.remaining_payload);
+                self.remaining_payload -= take;
+                data = &data[take..];
+                continue;
+            }
+            let need = VIDEO_FRAME_HEADER_LEN - self.hdr_len;
+            let take = data.len().min(need);
+            self.hdr_buf[self.hdr_len..self.hdr_len + take].copy_from_slice(&data[..take]);
+            self.hdr_len += take;
+            data = &data[take..];
+            if self.hdr_len == VIDEO_FRAME_HEADER_LEN {
+                let hdr = VideoFrameHeader::decode(&self.hdr_buf)?;
+                self.hdr_len = 0;
+                self.remaining_payload = hdr.payload_len as usize;
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(&self) -> Result<()> {
+        ensure!(
+            self.hdr_len == 0 && self.remaining_payload == 0,
+            "truncated video frame at stream EOF (hdr={}, remaining={})",
+            self.hdr_len,
+            self.remaining_payload
+        );
+        Ok(())
+    }
 }
 
 #[derive(Default)]
@@ -83,9 +138,11 @@ struct AudioRouteSnapshot {
     screen_audio: HashMap<u32, (u64, Arc<[Connection]>)>,
 }
 
-/// Minimum interval between relay-initiated PLI keyframe requests after a slow
-/// viewer drops a stale GOP.
-const OVERFLOW_PLI_COOLDOWN: Duration = Duration::from_millis(750);
+/// Minimum interval between PLI keyframe requests on a single-viewer stream.
+const OVERFLOW_PLI_COOLDOWN_SINGLE: Duration = Duration::from_millis(750);
+/// Longer shared per-streamer PLI cooldown with 2+ viewers so independent
+/// transient viewer losses never multiply into a room-wide IDR storm.
+const OVERFLOW_PLI_COOLDOWN_MULTI: Duration = Duration::from_millis(1500);
 
 /// Interval at which the relay samples real `relay -> viewer` QUIC path stats
 /// and pushes aggregated downlink bitrate feedback to active streamers.
@@ -286,11 +343,21 @@ impl Room {
         }
     }
 
+    fn pli_cooldown(&self, streamer_id: u32) -> Duration {
+        let watchers = self.watchers.get(&streamer_id).map_or(0, HashSet::len);
+        if watchers >= 2 {
+            OVERFLOW_PLI_COOLDOWN_MULTI
+        } else {
+            OVERFLOW_PLI_COOLDOWN_SINGLE
+        }
+    }
+
     fn request_overflow_keyframe(&mut self, streamer_id: u32, now: Instant) {
+        let cooldown = self.pli_cooldown(streamer_id);
         if self
             .last_overflow_pli
             .get(&streamer_id)
-            .is_some_and(|prev| now.saturating_duration_since(*prev) < OVERFLOW_PLI_COOLDOWN)
+            .is_some_and(|prev| now.saturating_duration_since(*prev) < cooldown)
         {
             return;
         }
@@ -970,13 +1037,11 @@ fn handle_client_msg(peer_id: u32, room_name: &str, msg: ClientMsg, state: &Arc<
                     .watchers
                     .get(&streamer_id)
                     .is_some_and(|set| set.contains(&peer_id));
-            if subscribed
-                && !room.is_isolated_slow_viewer(streamer_id, peer_id)
-                && let Some(streamer) = room.peers.get(&streamer_id)
-            {
-                streamer.control(ServerMsg::RequestKeyframe {
-                    share_id: streamer.snapshot.share_id,
-                });
+            if subscribed && !room.is_isolated_slow_viewer(streamer_id, peer_id) {
+                // Share the per-streamer PLI cooldown across all viewers so
+                // multi-viewer rooms never multiply independent client PLIs into
+                // room-wide IDR storms.
+                room.request_overflow_keyframe(streamer_id, Instant::now());
             }
         }
         ClientMsg::ReceiverFeedback {
@@ -1032,54 +1097,6 @@ fn cleanup_peer(peer_id: u32, room_name: &str, state: &Arc<RelayState>) {
     state.sync_metrics(&rooms);
 }
 
-/// Reads the next length-prefixed video frame (`VideoFrameHeader` + payload) from
-/// `recv` without zero-filling, returning a zero-copy `Bytes` slice when a single
-/// QUIC chunk already contains the complete frame.
-async fn read_next_frame_packet(
-    recv: &mut RecvStream,
-    buf: &mut BytesMut,
-) -> Result<Option<(VideoFrameHeader, Bytes)>> {
-    if let Some(frame) = split_next_frame_packet(buf)? {
-        return Ok(Some(frame));
-    }
-    loop {
-        let Some(chunk) = recv.read_chunk(usize::MAX, true).await? else {
-            if buf.is_empty() {
-                return Ok(None);
-            }
-            bail!("truncated video frame at stream EOF ({} trailing bytes)", buf.len());
-        };
-        if chunk.bytes.is_empty() {
-            continue;
-        }
-        if buf.is_empty() && chunk.bytes.len() >= VIDEO_FRAME_HEADER_LEN {
-            let header = VideoFrameHeader::decode(&chunk.bytes[..VIDEO_FRAME_HEADER_LEN])?;
-            let total = VIDEO_FRAME_HEADER_LEN + header.payload_len as usize;
-            if chunk.bytes.len() == total {
-                return Ok(Some((header, chunk.bytes)));
-            }
-            if chunk.bytes.len() > total {
-                let frame = chunk.bytes.slice(..total);
-                buf.extend_from_slice(&chunk.bytes[total..]);
-                return Ok(Some((header, frame)));
-            }
-            buf.reserve(total.min(READ_RESERVE_CAP));
-            buf.extend_from_slice(&chunk.bytes);
-            continue;
-        }
-        buf.extend_from_slice(&chunk.bytes);
-        if buf.len() >= VIDEO_FRAME_HEADER_LEN {
-            let header = VideoFrameHeader::decode(&buf[..VIDEO_FRAME_HEADER_LEN])?;
-            let total = VIDEO_FRAME_HEADER_LEN + header.payload_len as usize;
-            if buf.len() >= total {
-                return Ok(Some((header, buf.split_to(total).freeze())));
-            }
-            let remaining = total - buf.len();
-            buf.reserve(remaining.min(READ_RESERVE_CAP));
-        }
-    }
-}
-
 async fn write_all_chunks(send: &mut SendStream, mut chunks: &mut [Bytes]) -> Result<()> {
     while !chunks.is_empty() {
         let written = send.write_chunks(chunks).await?;
@@ -1088,8 +1105,9 @@ async fn write_all_chunks(send: &mut SendStream, mut chunks: &mut [Bytes]) -> Re
     Ok(())
 }
 
-/// Reads one incoming video GOP stream from `streamer_id` and fans every frame
-/// out to all currently subscribed viewers on independent per-viewer GOP streams.
+/// Reads one incoming video GOP stream from `streamer_id` and forwards raw
+/// QUIC chunks cut-through (zero-copy, zero frame reassembly buffering) to all
+/// currently subscribed viewers while validating `VideoFrameHeader` limits.
 async fn forward_gop_stream(
     streamer_id: u32,
     room_name: String,
@@ -1104,7 +1122,7 @@ async fn forward_gop_stream(
 
     // Open a dedicated outbound GOP writer per subscribed viewer, resetting any
     // older in-flight GOP stream so slow viewers never accumulate stale latency.
-    let mut targets: Vec<(u32, mpsc::Sender<QueuedFrame>)> = Vec::new();
+    let mut targets: Vec<(u32, mpsc::Sender<QueuedChunk>, Arc<ViewerQueueTelemetry>)> = Vec::new();
     {
         let mut rooms = state.rooms.lock();
         let Some(room) = rooms.get_mut(&room_name) else {
@@ -1135,10 +1153,11 @@ async fn forward_gop_stream(
                 continue;
             }
             room.reset_viewer_gop(streamer_id, vid, GOP_RESET_CODE);
-            let (tx, rx) = mpsc::channel::<QueuedFrame>(VIEWER_GOP_QUEUE);
+            let (tx, rx) = mpsc::channel::<QueuedChunk>(VIEWER_CHUNK_QUEUE);
             let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<u32>();
             let telemetry = Arc::new(ViewerQueueTelemetry::default());
             let writer_telemetry = telemetry.clone();
+            let target_telemetry = telemetry.clone();
             let hdr = encoded_hdr.clone();
             let state = state.clone();
             let name = room_name.clone();
@@ -1165,7 +1184,7 @@ async fn forward_gop_stream(
                     telemetry,
                 },
             );
-            targets.push((vid, tx));
+            targets.push((vid, tx, target_telemetry));
         }
     }
 
@@ -1174,18 +1193,32 @@ async fn forward_gop_stream(
         return Ok(());
     }
 
-    // Stream frames one-by-one into viewer queues (true zero-copy Bytes fan-out).
-    let mut read_buf = BytesMut::with_capacity(64 * 1024);
-    while let Some((_frame_hdr, frozen)) = read_next_frame_packet(&mut recv, &mut read_buf).await? {
+    // Cut-through zero-copy chunk fan-out: validate frame headers on the fly
+    // without buffering full frames, pipelining streamer -> relay -> viewer.
+    let mut validator = FrameBoundaryValidator::default();
+    while let Some(chunk) = recv.read_chunk(CUT_THROUGH_CHUNK_SIZE, true).await? {
+        if chunk.bytes.is_empty() {
+            continue;
+        }
+        validator.feed(&chunk.bytes)?;
+        let chunk_len = chunk.bytes.len();
+
         let mut dropped_viewers = Vec::new();
         let enqueued = Instant::now();
-        targets.retain(|(vid, tx)| {
-            match tx.try_send(QueuedFrame {
+        targets.retain(|(vid, tx, telemetry)| {
+            let prev = telemetry.queued_bytes.fetch_add(chunk_len, Ordering::AcqRel);
+            if prev.saturating_add(chunk_len) > MAX_VIEWER_QUEUED_BYTES {
+                telemetry.queued_bytes.fetch_sub(chunk_len, Ordering::AcqRel);
+                dropped_viewers.push(*vid);
+                return false;
+            }
+            match tx.try_send(QueuedChunk {
                 enqueued,
-                bytes: frozen.clone(),
+                bytes: chunk.bytes.clone(),
             }) {
                 Ok(()) => true,
                 Err(_) => {
+                    telemetry.queued_bytes.fetch_sub(chunk_len, Ordering::AcqRel);
                     dropped_viewers.push(*vid);
                     false
                 }
@@ -1212,6 +1245,9 @@ async fn forward_gop_stream(
             break;
         }
     }
+    if !targets.is_empty() {
+        validator.finish()?;
+    }
 
     // Dropping `targets` closes each viewer's `rx`, finishing their GOP streams cleanly.
     Ok(())
@@ -1220,7 +1256,7 @@ async fn forward_gop_stream(
 async fn drive_viewer_gop_stream(
     conn: Connection,
     header: Bytes,
-    mut rx: mpsc::Receiver<QueuedFrame>,
+    mut rx: mpsc::Receiver<QueuedChunk>,
     mut cancel_rx: tokio::sync::oneshot::Receiver<u32>,
     telemetry: Arc<ViewerQueueTelemetry>,
 ) -> Result<()> {
@@ -1233,6 +1269,7 @@ async fn drive_viewer_gop_stream(
     let gop_started = Instant::now();
     let start_udp_tx = conn.stats().udp_tx.bytes;
     let mut stream_bytes_written: u64 = 0;
+    let mut backlog_exceeded_since: Option<Instant> = None;
     let mut batch: Vec<Bytes> = Vec::with_capacity(MAX_WRITE_BATCH + 1);
 
     // Cancellation covers the entire write loop, including partial writes.
@@ -1243,7 +1280,7 @@ async fn drive_viewer_gop_stream(
             return Ok(());
         }
         result = async {
-            // Coalesce GopHeader with any already-queued initial frame(s), while
+            // Coalesce GopHeader with any already-queued initial chunk(s), while
             // still flushing the header immediately for header-only streams.
             batch.clear();
             batch.push(header);
@@ -1251,13 +1288,15 @@ async fn drive_viewer_gop_stream(
             let mut batch_bytes = batch[0].len() as u64;
             while batch.len() < MAX_WRITE_BATCH + 1 {
                 match rx.try_recv() {
-                    Ok(frame) => {
+                    Ok(chunk) => {
+                        let len = chunk.bytes.len();
+                        telemetry.queued_bytes.fetch_sub(len, Ordering::AcqRel);
                         let age_limit = viewer_queue_age_limit(conn.stats().path.rtt);
-                        let rx_age = frame.enqueued.elapsed();
+                        let rx_age = chunk.enqueued.elapsed();
                         telemetry.set_age(rx_age);
                         ensure!(rx_age <= age_limit, "viewer GOP queue expired");
-                        batch_bytes += frame.bytes.len() as u64;
-                        batch.push(frame.bytes);
+                        batch_bytes += len as u64;
+                        batch.push(chunk.bytes);
                     }
                     Err(mpsc::error::TryRecvError::Empty) => break,
                     Err(mpsc::error::TryRecvError::Disconnected) => {
@@ -1274,12 +1313,17 @@ async fn drive_viewer_gop_stream(
             }
 
             while let Some(first) = rx.recv().await {
+                let first_len = first.bytes.len();
+                telemetry.queued_bytes.fetch_sub(first_len, Ordering::AcqRel);
                 let oldest_enqueued = first.enqueued;
+                let now = Instant::now();
                 let st = conn.stats();
                 let metrics = conn.congestion_state().metrics();
                 let age_limit = viewer_queue_age_limit(st.path.rtt);
-                let rx_age = oldest_enqueued.elapsed();
+                let rx_age = now.saturating_duration_since(oldest_enqueued);
                 let udp_tx_delta = st.udp_tx.bytes.saturating_sub(start_udp_tx);
+                let elapsed_secs = now.saturating_duration_since(gop_started).as_secs_f64().max(0.01);
+                let observed_tx_bps = udp_tx_delta as f64 * 8.0 / elapsed_secs;
                 let quinn_buffered = stream_bytes_written.saturating_sub(udp_tx_delta);
                 let quinn_threshold = metrics.congestion_window.max(MIN_QUINN_BACKLOG_BYTES);
                 let quinn_delay = if quinn_buffered > quinn_threshold {
@@ -1287,6 +1331,7 @@ async fn drive_viewer_gop_stream(
                         quinn_buffered,
                         metrics.congestion_window,
                         metrics.pacing_rate,
+                        observed_tx_bps,
                         st.path.rtt,
                     )
                 } else {
@@ -1295,18 +1340,26 @@ async fn drive_viewer_gop_stream(
                 let effective_age = rx_age.max(quinn_delay);
                 telemetry.set_age(effective_age);
                 ensure!(rx_age <= age_limit, "viewer GOP queue expired");
-                ensure!(
-                    gop_started.elapsed() < age_limit || quinn_delay <= age_limit,
-                    "viewer QUIC send buffer expired"
-                );
+                if quinn_delay > age_limit {
+                    let since = *backlog_exceeded_since.get_or_insert(now);
+                    ensure!(
+                        now.saturating_duration_since(gop_started) < age_limit
+                            || now.saturating_duration_since(since) < SUSTAINED_BACKLOG_RESET_HOLD,
+                        "viewer QUIC send buffer expired"
+                    );
+                } else {
+                    backlog_exceeded_since = None;
+                }
 
                 batch.clear();
-                batch_bytes = first.bytes.len() as u64;
+                batch_bytes = first_len as u64;
                 batch.push(first.bytes);
                 while batch.len() < MAX_WRITE_BATCH {
                     match rx.try_recv() {
                         Ok(next) => {
-                            batch_bytes += next.bytes.len() as u64;
+                            let len = next.bytes.len();
+                            telemetry.queued_bytes.fetch_sub(len, Ordering::AcqRel);
+                            batch_bytes += len as u64;
                             batch.push(next.bytes);
                         }
                         Err(_) => break,
@@ -1831,24 +1884,77 @@ mod tests {
         assert_eq!(viewer_queue_age_limit(Duration::from_millis(1)), MIN_QUEUE_AGE);
         assert_eq!(
             viewer_queue_age_limit(Duration::from_millis(25)),
-            Duration::from_millis(140)
+            Duration::from_millis(180)
         );
         assert_eq!(
             viewer_queue_age_limit(Duration::from_millis(40)),
-            Duration::from_millis(200)
+            Duration::from_millis(240)
         );
         assert_eq!(viewer_queue_age_limit(Duration::from_millis(100)), MAX_QUEUE_AGE);
 
         assert_eq!(
-            estimate_quinn_backlog_delay(0, 100_000, Some(3_000_000), Duration::from_millis(40)),
+            estimate_quinn_backlog_delay(0, 100_000, Some(3_000_000), 0.0, Duration::from_millis(40)),
             Duration::ZERO
         );
-        // 150 KB unsent at 3 Mbps pacing = 400 ms hidden send-buffer backlog.
-        let slow_delay = estimate_quinn_backlog_delay(150_000, 40_000, Some(3_000_000), Duration::from_millis(80));
+        // 150 KB unsent at 3 Mbps pacing/window/observed = 400 ms hidden send-buffer backlog.
+        let slow_delay =
+            estimate_quinn_backlog_delay(150_000, 30_000, Some(3_000_000), 3_000_000.0, Duration::from_millis(80));
         assert_eq!(slow_delay, Duration::from_millis(400));
-        // 150 KB unsent at 60 Mbps pacing = 20 ms (healthy IDR burst).
-        let fast_delay = estimate_quinn_backlog_delay(150_000, 400_000, Some(60_000_000), Duration::from_millis(25));
-        assert_eq!(fast_delay, Duration::from_millis(20));
+        // Underestimated pacing_rate does NOT fool backlog delay when window_bps or observed_tx_bps is high.
+        let fast_window =
+            estimate_quinn_backlog_delay(150_000, 400_000, Some(5_000_000), 0.0, Duration::from_millis(25));
+        assert!(fast_window <= Duration::from_millis(10));
+        let fast_observed = estimate_quinn_backlog_delay(
+            150_000,
+            50_000,
+            Some(5_000_000),
+            60_000_000.0,
+            Duration::from_millis(25),
+        );
+        assert_eq!(fast_observed, Duration::from_millis(20));
+    }
+
+    #[test]
+    fn cut_through_frame_boundary_validator_checks_splits_oversize_and_truncation() {
+        let mut wire = Vec::new();
+        for (ts, payload) in [(100, b"hello".as_slice()), (200, b"world!".as_slice())] {
+            let hdr = VideoFrameHeader {
+                timestamp_us: ts,
+                flags: 0,
+                payload_len: payload.len() as u32,
+            };
+            wire.extend_from_slice(&hdr.encode());
+            wire.extend_from_slice(payload);
+        }
+        // Arbitrary odd chunk splits across headers and payloads succeed.
+        let mut v = FrameBoundaryValidator::default();
+        for chunk in wire.chunks(3) {
+            v.feed(chunk).unwrap();
+        }
+        v.finish().unwrap();
+
+        // Truncated stream fails finish().
+        let mut trunc = FrameBoundaryValidator::default();
+        trunc.feed(&wire[..wire.len() - 1]).unwrap();
+        assert!(trunc.finish().is_err());
+
+        // Oversized payload_len is rejected immediately on the header chunk.
+        let bad = VideoFrameHeader {
+            timestamp_us: 0,
+            flags: 0,
+            payload_len: (loopcast_proto::MAX_VIDEO_FRAME + 1) as u32,
+        };
+        let mut bad_v = FrameBoundaryValidator::default();
+        assert!(bad_v.feed(&bad.encode()).is_err());
+    }
+
+    #[test]
+    fn multi_viewer_pli_cooldown_scales_above_single_viewer() {
+        let mut room = Room::default();
+        room.watchers.insert(1, HashSet::from([10]));
+        assert_eq!(room.pli_cooldown(1), OVERFLOW_PLI_COOLDOWN_SINGLE);
+        room.watchers.get_mut(&1).unwrap().insert(11);
+        assert_eq!(room.pli_cooldown(1), OVERFLOW_PLI_COOLDOWN_MULTI);
     }
 
     #[test]
