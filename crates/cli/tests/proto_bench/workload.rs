@@ -31,9 +31,9 @@ const GOP_INTERVAL: Duration = Duration::from_secs(4);
 const STREAMER_PLI_COOLDOWN: Duration = Duration::from_millis(750);
 const OUTBOUND_VIDEO_QUEUE_CAP: usize = 12;
 const UPLOAD_WRITE_DEADLINE: Duration = Duration::from_millis(500);
-const MIN_UPLOAD_BACKLOG_BYTES: u64 = 128 * 1024;
-const DECODER_MAX_QUEUE: usize = 6;
-const DECODER_MAX_AGE: Duration = Duration::from_millis(80);
+const MIN_UPLOAD_BACKLOG_BYTES: u64 = 256 * 1024;
+const DECODER_MAX_QUEUE: usize = 12;
+const DECODER_MAX_AGE: Duration = Duration::from_millis(140);
 const DECODER_OVERFLOW_PLI_COOLDOWN: Duration = Duration::from_millis(750);
 const DECODER_FRAME_TIME: Duration = Duration::from_millis(2);
 const TIMELY_E2E_LIMIT_US: u64 = 500_000;
@@ -244,14 +244,21 @@ fn connect_endpoint(cert_sha256: &str) -> Result<Endpoint> {
     tls::bind_client_endpoint("127.0.0.1:0".parse()?, client_cfg)
 }
 
-fn estimate_upload_backlog_delay(buffered_bytes: u64, cwnd: u64, pacing_bps: Option<u64>, rtt: Duration) -> Duration {
+fn estimate_upload_backlog_delay(
+    buffered_bytes: u64,
+    cwnd: u64,
+    pacing_bps: Option<u64>,
+    observed_tx_bps: f64,
+    rtt: Duration,
+) -> Duration {
     if buffered_bytes <= cwnd.max(MIN_UPLOAD_BACKLOG_BYTES) {
         return Duration::ZERO;
     }
     let window_bps = cwnd as f64 * 8.0 / rtt.as_secs_f64().max(0.005);
     let rate_bps = pacing_bps
         .filter(|&p| p > 0)
-        .map_or(window_bps, |p| p as f64)
+        .map_or(window_bps, |p| (p as f64).max(window_bps))
+        .max(observed_tx_bps)
         .max(100_000.0);
     Duration::from_secs_f64((buffered_bytes as f64 * 8.0) / rate_bps)
 }
@@ -560,6 +567,7 @@ impl BenchStreamer {
             let upload_write_resets = upload_write_resets.clone();
             tokio::spawn(async move {
                 let mut current: Option<SendStream> = None;
+                let mut gop_started = Instant::now();
                 let mut start_udp_tx = conn.stats().udp_tx.bytes;
                 let mut stream_bytes_written: u64 = 0;
                 while let Some(frame) = queue.pop().await {
@@ -597,6 +605,7 @@ impl BenchStreamer {
                             continue;
                         };
                         let _ = stream.set_priority(PRIORITY_VIDEO_ACTIVE);
+                        gop_started = Instant::now();
                         start_udp_tx = conn.stats().udp_tx.bytes;
                         stream_bytes_written = 0;
                         current = Some(stream);
@@ -606,11 +615,14 @@ impl BenchStreamer {
                         let st = conn.stats();
                         let metrics = conn.congestion_state().metrics();
                         let udp_tx_delta = st.udp_tx.bytes.saturating_sub(start_udp_tx);
+                        let elapsed_secs = gop_started.elapsed().as_secs_f64().max(0.01);
+                        let observed_tx_bps = udp_tx_delta as f64 * 8.0 / elapsed_secs;
                         let quinn_buffered = stream_bytes_written.saturating_sub(udp_tx_delta);
                         queue.set_quinn_backlog(estimate_upload_backlog_delay(
                             quinn_buffered,
                             metrics.congestion_window,
                             metrics.pacing_rate,
+                            observed_tx_bps,
                             st.path.rtt,
                         ));
                     }
@@ -1274,14 +1286,17 @@ impl BenchViewer {
                                 Ok(Some(f)) => f,
                                 Ok(None) => break,
                                 Err(_) => {
-                                    let now = Instant::now();
-                                    let mut m = metrics.lock().unwrap();
-                                    if window.contains(now) {
-                                        m.gop_resets += 1;
+                                    // Match core/quic/mod.rs:1696: do not send a viewer PLI on
+                                    // stream Reset (relay already initiates PLI on overflow, and
+                                    // normal 4s GOP handovers reset the outgoing stream).
+                                    if latest_gop.load(Ordering::Acquire) == gop.gop_id {
+                                        let now = Instant::now();
+                                        let mut m = metrics.lock().unwrap();
+                                        if window.contains(now) {
+                                            m.gop_resets += 1;
+                                        }
+                                        m.note_gap(now, window);
                                     }
-                                    m.note_gap(now, window);
-                                    drop(m);
-                                    request_pli();
                                     break;
                                 }
                             };
