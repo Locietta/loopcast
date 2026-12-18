@@ -276,6 +276,25 @@ fn device_choices(devices: &[AudioDevice], pinned: Option<&str>) -> (Vec<SharedS
     (labels, selected.unwrap_or(0))
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum GpuControl<'a> {
+    Hidden,
+    Automatic(&'a str),
+    Select,
+}
+
+fn gpu_control<'a>(adapters: &'a [GpuAdapter], pinned: Option<&str>) -> GpuControl<'a> {
+    // Always let users reset a saved GPU, even if disconnected.
+    if pinned.is_some_and(|s| !s.trim().is_empty()) {
+        return GpuControl::Select;
+    }
+    match adapters {
+        [] => GpuControl::Hidden,
+        [gpu] => GpuControl::Automatic(&gpu.name),
+        _ => GpuControl::Select,
+    }
+}
+
 fn gpu_choices(adapters: &[GpuAdapter], pinned: Option<&str>) -> (Vec<SharedString>, usize) {
     let mut labels = vec![SharedString::from("自动（推荐）")];
     let mut selected = None;
@@ -344,7 +363,7 @@ impl SettingsView {
         );
         let bitrate = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("按画质自动")
+                .placeholder("根据画质自动调整")
                 .default_value(settings.share.bitrate_mbps.map(|b| b.to_string()).unwrap_or_default())
         });
         let server = cx.new(|cx| {
@@ -404,10 +423,17 @@ impl SettingsView {
         subs.push(cx.subscribe_in(
             &gpu_select,
             window,
-            |this, _, _: &SelectEvent<Vec<SharedString>>, _, cx| {
+            |this, _, _: &SelectEvent<Vec<SharedString>>, window, cx| {
                 let ix = selected(&this.gpu_select, cx);
                 if ix > this.gpus.len() {
                     return;
+                }
+                // Retire the disconnected entry once the user replaces it.
+                if let Some(saved) = this.settings.share.gpu.as_deref()
+                    && gpu::resolve_adapter(&this.gpus, saved).is_none()
+                {
+                    let (labels, _) = gpu_choices(&this.gpus, None);
+                    this.gpu_select.update(cx, |s, cx| s.set_items(labels, window, cx));
                 }
                 this.settings.share.gpu = ix.checked_sub(1).map(|i| gpu::adapter_key(&this.gpus, i));
                 this.changed(true, cx);
@@ -876,13 +902,9 @@ impl SettingsView {
                 h_flex()
                     .flex_wrap()
                     .gap_4()
-                    .child(Self::switch(
-                        "aec",
-                        "消除扬声器回声",
-                        v.echo_cancellation,
-                        cx,
-                        |s, v| s.audio.echo_cancellation = v,
-                    ))
+                    .child(Self::switch("aec", "回声消除", v.echo_cancellation, cx, |s, v| {
+                        s.audio.echo_cancellation = v
+                    }))
                     .child(Self::switch("ns", "降噪", v.noise_suppression, cx, |s, v| {
                         s.audio.noise_suppression = v
                     }))
@@ -897,7 +919,7 @@ impl SettingsView {
         let cursor = self.settings.share.cursor;
         v_flex()
             .gap_3()
-            .child(Self::section("直播画面", "下次直播或观看生效", cx))
+            .child(Self::section("直播画面", "下次直播或观看时生效", cx))
             .child(Self::row("默认画质", Select::new(&self.preset_select), cx))
             .child(Self::row(
                 "",
@@ -924,7 +946,19 @@ impl SettingsView {
                     }),
                 cx,
             ))
-            .child(Self::row("图形处理器", Select::new(&self.gpu_select), cx))
+            .children(match gpu_control(&self.gpus, self.settings.share.gpu.as_deref()) {
+                _ if self.refreshing => None,
+                GpuControl::Hidden => None,
+                GpuControl::Automatic(name) => Some(Self::row(
+                    "GPU",
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(format!("自动 · {name}")),
+                    cx,
+                )),
+                GpuControl::Select => Some(Self::row("GPU", Select::new(&self.gpu_select), cx)),
+            })
             .child(Self::row("默认共享声音", Select::new(&self.share_audio), cx))
             .child(Self::row(
                 "鼠标指针",
@@ -950,7 +984,7 @@ impl SettingsView {
             )
             .when(self.advanced_video, |d| {
                 d.child(Self::row(
-                    "码率上限 Mbps",
+                    "码率上限",
                     h_flex()
                         .gap_2()
                         .child(div().w(px(160.)).child(Input::new(&self.bitrate)))
@@ -958,7 +992,7 @@ impl SettingsView {
                             div()
                                 .text_xs()
                                 .text_color(cx.theme().muted_foreground)
-                                .child("自动或 0.5–50 Mbps"),
+                                .child("0.5–50 Mbps，留空自动调整"),
                         ),
                     cx,
                 ))
@@ -1236,6 +1270,32 @@ mod tests {
         assert_eq!(labels[0].as_ref(), "系统默认 · USB · 1");
         assert_eq!(super::device_choices(&devices, None).1, 0);
         assert_eq!(super::device_choices(&devices, Some("missing")).1, 3);
+    }
+
+    #[test]
+    fn gpu_control_keeps_saved_preferences_resettable() {
+        use super::{GpuAdapter, GpuControl, gpu_control as control};
+        let gpu = GpuAdapter {
+            luid: 1,
+            vendor_id: 0x10de,
+            name: "RTX 4070".into(),
+        };
+        let single = [gpu.clone()];
+        let dual = [
+            gpu,
+            GpuAdapter {
+                luid: 2,
+                vendor_id: 0x8086,
+                name: "Intel Arc".into(),
+            },
+        ];
+        assert_eq!(control(&[], None), GpuControl::Hidden);
+        assert_eq!(control(&single, None), GpuControl::Automatic("RTX 4070"));
+        assert_eq!(control(&single, Some("  ")), GpuControl::Automatic("RTX 4070"));
+        assert_eq!(control(&dual, None), GpuControl::Select);
+        assert_eq!(control(&single, Some("RTX 4070")), GpuControl::Select);
+        assert_eq!(control(&single, Some("RTX 4070 #2")), GpuControl::Select);
+        assert_eq!(control(&[], Some("RTX 4070")), GpuControl::Select);
     }
 
     #[test]

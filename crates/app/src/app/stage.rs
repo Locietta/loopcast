@@ -239,7 +239,7 @@ impl LoopcastApp {
                 if let ShareState::Live { info, stats: st } = &self.state.share {
                     let (w, h) = live_resolution(info.width, info.height, st.width, st.height);
                     stats = Some(format!(
-                        "{w}×{h} · {:.0} 帧/秒 · {:.1} Mbps",
+                        "{w}×{h} · {:.0} FPS · {:.1} Mbps",
                         st.fps,
                         st.video_kbps / 1000.0
                     ));
@@ -247,7 +247,7 @@ impl LoopcastApp {
             } else if let Some(w) = self.watched.get(&p.identity) {
                 let s = w.video.stats();
                 if s.width > 0 {
-                    stats = Some(format!("{}×{} · {:.0} 帧/秒", s.width, s.height, s.fps));
+                    stats = Some(format!("{}×{} · {:.0} FPS", s.width, s.height, s.fps));
                 }
             }
         }
@@ -369,7 +369,7 @@ impl LoopcastApp {
             el = match (&self.preview, popped) {
                 (Some(_), true) => el.child(popped_card(cx)),
                 (Some(pv), false) => el.child(pv.view.clone()),
-                (None, _) => el.child(status_card("正在开始直播…")),
+                (None, _) => el.child(status_card("正在准备直播…")),
             };
         } else if let Some(w) = self.watched.get(&identity) {
             el = if popped {

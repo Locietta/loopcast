@@ -1,6 +1,10 @@
 //! Direct3D 11 device shared by capture, colour conversion and the encoder.
 
 use anyhow::{Context, Result};
+use windows::Wdk::Graphics::Direct3D::{
+    D3DKMT_ADAPTERTYPE, D3DKMT_CLOSEADAPTER, D3DKMT_OPENADAPTERFROMLUID, D3DKMT_QUERYADAPTERINFO, D3DKMTCloseAdapter,
+    D3DKMTOpenAdapterFromLuid, D3DKMTQueryAdapterInfo, KMTQAITYPE_ADAPTERTYPE,
+};
 use windows::Win32::Foundation::{HMODULE, LUID};
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1};
 use windows::Win32::Graphics::Direct3D11::{
@@ -142,11 +146,45 @@ pub fn order_adapter_luids(adapters: &[AdapterSummary], preferred_luid: Option<u
     out
 }
 
-/// Enumerates non-software DXGI hardware adapters on this system in stable DXGI order.
+// An indirect display driver can report the physical GPU's name and vendor via DXGI.
+fn is_render_gpu(adapter_type: u32) -> bool {
+    // D3DKMT_ADAPTERTYPE in d3dkmthk.h.
+    const RENDER_SUPPORTED: u32 = 1 << 0;
+    const SOFTWARE_DEVICE: u32 = 1 << 2;
+    const INDIRECT_DISPLAY_DEVICE: u32 = 1 << 6;
+    adapter_type & RENDER_SUPPORTED != 0 && adapter_type & (SOFTWARE_DEVICE | INDIRECT_DISPLAY_DEVICE) == 0
+}
+
+fn adapter_type(luid: LUID) -> Option<u32> {
+    let mut open = D3DKMT_OPENADAPTERFROMLUID {
+        AdapterLuid: luid,
+        hAdapter: 0,
+    };
+    let mut flags = D3DKMT_ADAPTERTYPE::default();
+    // SAFETY: The output buffer matches the query type and lives through the synchronous call.
+    // Close the opened handle even when the query fails.
+    unsafe {
+        if D3DKMTOpenAdapterFromLuid(&mut open).is_err() {
+            return None;
+        }
+        let status = D3DKMTQueryAdapterInfo(&mut D3DKMT_QUERYADAPTERINFO {
+            hAdapter: open.hAdapter,
+            Type: KMTQAITYPE_ADAPTERTYPE,
+            pPrivateDriverData: (&raw mut flags).cast(),
+            PrivateDriverDataSize: size_of::<D3DKMT_ADAPTERTYPE>() as u32,
+        });
+        let _ = D3DKMTCloseAdapter(&D3DKMT_CLOSEADAPTER {
+            hAdapter: open.hAdapter,
+        });
+        status.is_ok().then_some(flags.Anonymous.Value)
+    }
+}
+
+/// Enumerates hardware render adapters in DXGI order, trusting DXGI if the KMT query fails.
 pub fn hardware_adapters() -> Result<Vec<GpuAdapter>> {
     unsafe {
         let factory: IDXGIFactory4 = CreateDXGIFactory1()?;
-        let mut out = Vec::new();
+        let mut out = Vec::<GpuAdapter>::new();
         let mut idx = 0u32;
         loop {
             let adapter = match factory.EnumAdapters1(idx) {
@@ -156,7 +194,11 @@ pub fn hardware_adapters() -> Result<Vec<GpuAdapter>> {
             };
             idx += 1;
             let desc = adapter.GetDesc1()?;
-            if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0 {
+            let luid = luid_to_u64(desc.AdapterLuid);
+            if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0
+                || out.iter().any(|a| a.luid == luid)
+                || adapter_type(desc.AdapterLuid).is_some_and(|flags| !is_render_gpu(flags))
+            {
                 continue;
             }
             let name = String::from_utf16_lossy(&desc.Description)
@@ -164,7 +206,7 @@ pub fn hardware_adapters() -> Result<Vec<GpuAdapter>> {
                 .trim()
                 .to_string();
             out.push(GpuAdapter {
-                luid: luid_to_u64(desc.AdapterLuid),
+                luid,
                 vendor_id: desc.VendorId,
                 name,
             });
@@ -241,6 +283,16 @@ impl Gpu {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn render_gpu_requires_hardware_rendering_without_indirect_display() {
+        assert!(is_render_gpu(0x231b)); // Discrete GPU
+        assert!(!is_render_gpu(0x342)); // Indirect display mirror
+        assert!(!is_render_gpu(0x105)); // Software renderer
+        assert!(!is_render_gpu(0x2)); // Display only
+        assert!(!is_render_gpu(0x41)); // Indirect display with render support
+        assert!(is_render_gpu(0x1)); // Render only
+    }
 
     #[test]
     fn vendor_matching_prioritizes_dgpu_on_hybrid_laptops_when_luid_is_none() {

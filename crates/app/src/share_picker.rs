@@ -378,7 +378,7 @@ impl Render for SharePicker {
             (false, ShareAudio::App) if source.is_some_and(|entry| entry.picked.pid.unwrap_or(0) == 0) => {
                 "应用声音不可用，仅共享画面"
             }
-            (false, ShareAudio::App) => "仅共享此应用声音",
+            (false, ShareAudio::App) => "只共享此应用的声音",
             _ => "自动排除 loopcast 的语音和直播声音",
         };
         let mut summary = bitrate_summary(self.preset(cx), self.settings.bitrate_mbps);
@@ -472,7 +472,7 @@ impl Render for SharePicker {
                                     .segmented()
                                     .selected_index(self.frame_rate)
                                     .children(FRAME_RATES.into_iter().map(|fps| {
-                                        let label = format!("{fps} 帧");
+                                        let label = format!("{fps} FPS");
                                         Tab::new().aria_label(label.clone()).child(label)
                                     }))
                                     .on_click(cx.listener(|this, ix: &usize, _, cx| {

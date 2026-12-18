@@ -10,7 +10,7 @@
 //!
 //! view.update(cx, |v, cx| {
 //!     v.set_label(Some("小明的屏幕".into()), cx);   // bottom-left name tag
-//!     v.set_show_stats(true, cx);                   // bottom-right "1920×1080 · 60 帧/秒"
+//!     v.set_show_stats(true, cx);                   // bottom-right "1920×1080 · 60 FPS"
 //!     v.set_placeholder("等待画面…".into(), cx);     // shown until the first frame
 //!     // Or draw your own overlay on top of the video (replaces label/stats):
 //!     v.set_overlay(Some(Box::new(|info: &VideoInfo, _window, _cx| {
@@ -778,7 +778,7 @@ impl Render for VideoView {
                 d.when_some(self.label.clone(), |d, l| d.child(tag(l).left_2().bottom_2()))
                     .when(self.show_stats && info.has_frame, |d| {
                         d.child(
-                            tag(format!("{}×{} · {:.0} 帧/秒", info.width, info.height, info.fps))
+                            tag(format!("{}×{} · {:.0} FPS", info.width, info.height, info.fps))
                                 .right_2()
                                 .bottom_2(),
                         )

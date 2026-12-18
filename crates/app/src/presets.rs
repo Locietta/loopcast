@@ -20,7 +20,7 @@ pub struct Preset {
 pub const PRESETS: [Preset; 8] = [
     Preset {
         key: "720p30",
-        title: "720p 30 帧",
+        title: "720p 30 FPS",
         max_width: 1280,
         max_height: 720,
         fps: 30,
@@ -28,7 +28,7 @@ pub const PRESETS: [Preset; 8] = [
     },
     Preset {
         key: "720p60",
-        title: "720p 60 帧",
+        title: "720p 60 FPS",
         max_width: 1280,
         max_height: 720,
         fps: 60,
@@ -36,7 +36,7 @@ pub const PRESETS: [Preset; 8] = [
     },
     Preset {
         key: "1080p30",
-        title: "1080p 30 帧",
+        title: "1080p 30 FPS",
         max_width: 1920,
         max_height: 1080,
         fps: 30,
@@ -44,7 +44,7 @@ pub const PRESETS: [Preset; 8] = [
     },
     Preset {
         key: "1080p60",
-        title: "1080p 60 帧",
+        title: "1080p 60 FPS",
         max_width: 1920,
         max_height: 1080,
         fps: 60,
@@ -52,7 +52,7 @@ pub const PRESETS: [Preset; 8] = [
     },
     Preset {
         key: "1440p30",
-        title: "1440p 30 帧",
+        title: "1440p 30 FPS",
         max_width: 2560,
         max_height: 1440,
         fps: 30,
@@ -60,7 +60,7 @@ pub const PRESETS: [Preset; 8] = [
     },
     Preset {
         key: "1440p60",
-        title: "1440p 60 帧",
+        title: "1440p 60 FPS",
         max_width: 2560,
         max_height: 1440,
         fps: 60,
@@ -68,7 +68,7 @@ pub const PRESETS: [Preset; 8] = [
     },
     Preset {
         key: "source30",
-        title: "原始分辨率 30 帧",
+        title: "原始分辨率 30 FPS",
         max_width: 4096,
         max_height: 4096,
         fps: 30,
@@ -76,7 +76,7 @@ pub const PRESETS: [Preset; 8] = [
     },
     Preset {
         key: "source60",
-        title: "原始分辨率 60 帧",
+        title: "原始分辨率 60 FPS",
         max_width: 4096,
         max_height: 4096,
         fps: 60,

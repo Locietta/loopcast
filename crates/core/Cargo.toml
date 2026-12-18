@@ -21,7 +21,7 @@ rusty-opus.workspace = true
 sonora.workspace = true
 sonora-common-audio.workspace = true
 wasapi.workspace = true
-windows.workspace = true
+windows = { workspace = true, features = ["Wdk_Graphics_Direct3D"] }
 parking_lot.workspace = true
 rtrb = "0.3"
 dirs = "6"

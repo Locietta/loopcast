@@ -95,7 +95,7 @@ impl LoopcastApp {
                     Some("扬声器不可用：你听不到其他人。")
                 } else if !has_mic && !s.mic_publishing {
                     // Not while it is being republished (after a reconnect).
-                    Some("麦克风未能发布：其他人听不到你。")
+                    Some("语音发送失败，其他人听不到你。")
                 } else {
                     None
                 };
@@ -248,12 +248,12 @@ impl LoopcastApp {
                     })
                     .child(row(
                         "初始画质",
-                        format!("{}×{} · {} 帧/秒", info.width, info.height, info.fps),
+                        format!("{}×{} · {} FPS", info.width, info.height, info.fps),
                     ))
-                    .child(row("当前目标", format!("{w}×{h} · {target} 帧/秒")))
+                    .child(row("当前目标", format!("{w}×{h} · {target} FPS")))
                     .child(row(
                         "实际发送",
-                        format!("{:.1} 帧/秒 · {:.1} Mbps", stats.fps, stats.video_kbps / 1000.),
+                        format!("{:.1} FPS · {:.1} Mbps", stats.fps, stats.video_kbps / 1000.),
                     ))
                     .child(row("设备声音", audio.to_owned()))
                     .child(
@@ -281,7 +281,7 @@ impl LoopcastApp {
                                 |codec| format!("{} · 硬件编码", codec.name()),
                             ),
                         ))
-                        .child(row("显卡", info.gpu.clone()))
+                        .child(row("GPU", info.gpu.clone()))
                         .child(row("编码器", info.encoder.clone()))
                     })
                     .child(
@@ -369,7 +369,7 @@ impl LoopcastApp {
                 .disabled(!connected)
                 .on_click(cx.listener(|this, _, window, cx| this.open_share_picker(window, cx))),
             ShareState::Starting => Button::new("share")
-                .when(!compact, |b| b.label("正在开始…"))
+                .when(!compact, |b| b.label("正在准备…"))
                 .loading(true)
                 .disabled(true),
             ShareState::Live { .. } => Button::new("share")
