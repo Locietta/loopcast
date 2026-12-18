@@ -44,6 +44,15 @@ pub const GOP_RESET_CODE: u32 = 0x01;
 /// QUIC application error code used when a viewer unsubscribes mid-GOP.
 pub const UNSUBSCRIBED_RESET_CODE: u32 = 0x02;
 
+/// QUIC stream priority for the reliable room control channel (preempts video).
+pub const PRIORITY_CONTROL: i32 = 100;
+
+/// QUIC stream priority for the currently active video GOP stream.
+pub const PRIORITY_VIDEO_ACTIVE: i32 = 10;
+
+/// QUIC stream priority for a superseded video GOP stream finishing its tail.
+pub const PRIORITY_VIDEO_DRAINING: i32 = 0;
+
 /// Magic leading byte of a video GOP unidirectional stream.
 pub const VIDEO_STREAM_MAGIC: u8 = b'V';
 
@@ -306,19 +315,17 @@ pub struct GopHeader {
 
 impl GopHeader {
     pub fn encode(&self) -> [u8; GOP_HEADER_LEN] {
-        let mut buf = BytesMut::with_capacity(GOP_HEADER_LEN);
-        buf.put_u8(VIDEO_STREAM_MAGIC);
-        buf.put_u32(self.streamer_id);
-        buf.put_u64(self.gop_id);
-        buf.put_u64(self.share_id);
-        buf.put_u8(self.color_flags);
-        buf.put_u8(self.codec as u8);
-        buf.put_u16(self.width);
-        buf.put_u16(self.height);
-        buf.put_u16(self.fps);
-        buf.put_u16(self.flags);
         let mut out = [0u8; GOP_HEADER_LEN];
-        out.copy_from_slice(&buf);
+        out[0] = VIDEO_STREAM_MAGIC;
+        out[1..5].copy_from_slice(&self.streamer_id.to_be_bytes());
+        out[5..13].copy_from_slice(&self.gop_id.to_be_bytes());
+        out[13..21].copy_from_slice(&self.share_id.to_be_bytes());
+        out[21] = self.color_flags;
+        out[22] = self.codec as u8;
+        out[23..25].copy_from_slice(&self.width.to_be_bytes());
+        out[25..27].copy_from_slice(&self.height.to_be_bytes());
+        out[27..29].copy_from_slice(&self.fps.to_be_bytes());
+        out[29..31].copy_from_slice(&self.flags.to_be_bytes());
         out
     }
 
@@ -364,12 +371,10 @@ impl VideoFrameHeader {
     }
 
     pub fn encode(&self) -> [u8; VIDEO_FRAME_HEADER_LEN] {
-        let mut buf = BytesMut::with_capacity(VIDEO_FRAME_HEADER_LEN);
-        buf.put_i64(self.timestamp_us);
-        buf.put_u8(self.flags);
-        buf.put_u32(self.payload_len);
         let mut out = [0u8; VIDEO_FRAME_HEADER_LEN];
-        out.copy_from_slice(&buf);
+        out[0..8].copy_from_slice(&self.timestamp_us.to_be_bytes());
+        out[8] = self.flags;
+        out[9..13].copy_from_slice(&self.payload_len.to_be_bytes());
         out
     }
 
@@ -435,11 +440,12 @@ impl AudioDatagram {
         Ok(buf.freeze())
     }
 
-    pub fn decode(bytes: Bytes) -> Result<Self> {
-        if bytes.len() < AUDIO_DATAGRAM_HEADER_LEN || bytes.len() > MAX_AUDIO_DATAGRAM {
-            bail!("invalid audio datagram length {}", bytes.len());
+    /// Parses and validates the fixed 22-byte header without cloning the backing buffer.
+    pub fn parse_header(raw: &[u8]) -> Result<AudioDatagramHeader> {
+        if raw.len() < AUDIO_DATAGRAM_HEADER_LEN || raw.len() > MAX_AUDIO_DATAGRAM {
+            bail!("invalid audio datagram length {}", raw.len());
         }
-        let mut hdr = &bytes[..AUDIO_DATAGRAM_HEADER_LEN];
+        let mut hdr = &raw[..AUDIO_DATAGRAM_HEADER_LEN];
         let magic = hdr.get_u8();
         ensure!(magic == AUDIO_DATAGRAM_MAGIC, "invalid audio datagram magic {magic:#x}");
         let kind_raw = hdr.get_u8();
@@ -453,21 +459,26 @@ impl AudioDatagram {
         ensure!((kind == AudioKind::Voice) == (share_id == 0), "invalid audio share ID");
         let seq = hdr.get_u16();
         let timestamp_ms = hdr.get_u32();
+        Ok(AudioDatagramHeader {
+            kind,
+            codec,
+            channels,
+            sender_id,
+            share_id,
+            seq,
+            timestamp_ms,
+        })
+    }
+
+    pub fn decode(bytes: Bytes) -> Result<Self> {
+        let header = Self::parse_header(&bytes)?;
         Ok(Self {
-            header: AudioDatagramHeader {
-                kind,
-                codec,
-                channels,
-                sender_id,
-                share_id,
-                seq,
-                timestamp_ms,
-            },
+            header,
             payload: bytes.slice(AUDIO_DATAGRAM_HEADER_LEN..),
         })
     }
 
-    /// Rewrites `sender_id` in-place on a validated datagram buffer without reallocating.
+    /// Rewrites `sender_id` in a newly allocated buffer for borrowed slices.
     pub fn stamp_sender(raw: &[u8], sender_id: u32) -> Result<Bytes> {
         ensure!(
             raw.len() >= AUDIO_DATAGRAM_HEADER_LEN && raw.len() <= MAX_AUDIO_DATAGRAM,
@@ -479,6 +490,37 @@ impl AudioDatagram {
         out[4..8].copy_from_slice(&sender_id.to_be_bytes());
         Ok(out.freeze())
     }
+
+    /// Rewrites `sender_id` in-place when `raw` is uniquely owned, avoiding an allocation.
+    pub fn stamp_sender_bytes(raw: Bytes, sender_id: u32) -> Result<Bytes> {
+        ensure!(
+            raw.len() >= AUDIO_DATAGRAM_HEADER_LEN && raw.len() <= MAX_AUDIO_DATAGRAM,
+            "invalid audio datagram length {}",
+            raw.len()
+        );
+        ensure!(raw[0] == AUDIO_DATAGRAM_MAGIC, "invalid audio datagram magic");
+        let mut out = match raw.try_into_mut() {
+            Ok(buf) => buf,
+            Err(shared) => BytesMut::from(&shared[..]),
+        };
+        out[4..8].copy_from_slice(&sender_id.to_be_bytes());
+        Ok(out.freeze())
+    }
+}
+
+/// Parses the next length-prefixed video frame from `buf`, returning its
+/// decoded header and complete wire bytes (`VideoFrameHeader` + payload) as a
+/// zero-copy `Bytes` slice when fully buffered.
+pub fn split_next_frame_packet(buf: &mut BytesMut) -> Result<Option<(VideoFrameHeader, Bytes)>> {
+    if buf.len() < VIDEO_FRAME_HEADER_LEN {
+        return Ok(None);
+    }
+    let header = VideoFrameHeader::decode(&buf[..VIDEO_FRAME_HEADER_LEN])?;
+    let total = VIDEO_FRAME_HEADER_LEN + header.payload_len as usize;
+    if buf.len() < total {
+        return Ok(None);
+    }
+    Ok(Some((header, buf.split_to(total).freeze())))
 }
 
 #[cfg(test)]
@@ -577,5 +619,61 @@ mod tests {
         assert_eq!(decoded.header.seq, 77);
         assert_eq!(decoded.header.timestamp_ms, 12_345);
         assert_eq!(decoded.payload.as_ref(), &[1, 2, 3, 4, 5]);
+
+        // Uniquely owned Bytes is stamped in-place without reallocating.
+        let owned = pkt.encode().unwrap();
+        let ptr_before = owned.as_ptr();
+        let hdr = AudioDatagram::parse_header(&owned).unwrap();
+        assert_eq!(hdr.kind, AudioKind::ScreenAudio);
+        let in_place = AudioDatagram::stamp_sender_bytes(owned, 123).unwrap();
+        assert_eq!(in_place.as_ptr(), ptr_before);
+        assert_eq!(AudioDatagram::decode(in_place).unwrap().header.sender_id, 123);
+
+        // Shared Bytes gracefully falls back to cloning.
+        let shared = pkt.encode().unwrap();
+        let keep_ref = shared.clone();
+        let stamped_shared = AudioDatagram::stamp_sender_bytes(shared, 456).unwrap();
+        assert_ne!(stamped_shared.as_ptr(), keep_ref.as_ptr());
+        assert_eq!(AudioDatagram::decode(stamped_shared).unwrap().header.sender_id, 456);
+    }
+
+    #[test]
+    fn split_next_frame_packet_handles_partial_coalesced_and_oversized_frames() {
+        let f1 = VideoFrameHeader {
+            timestamp_us: 100,
+            flags: FRAME_FLAG_KEYFRAME,
+            payload_len: 4,
+        };
+        let f2 = VideoFrameHeader {
+            timestamp_us: 200,
+            flags: 0,
+            payload_len: 3,
+        };
+        let mut buf = BytesMut::new();
+        buf.extend_from_slice(&f1.encode()[..5]);
+        assert!(split_next_frame_packet(&mut buf).unwrap().is_none());
+        buf.extend_from_slice(&f1.encode()[5..]);
+        buf.extend_from_slice(b"ab");
+        assert!(split_next_frame_packet(&mut buf).unwrap().is_none());
+        buf.extend_from_slice(b"cd");
+        buf.extend_from_slice(&f2.encode());
+        buf.extend_from_slice(b"xyz");
+
+        let (h1, p1) = split_next_frame_packet(&mut buf).unwrap().unwrap();
+        assert_eq!(h1, f1);
+        assert_eq!(&p1[VIDEO_FRAME_HEADER_LEN..], b"abcd");
+        let (h2, p2) = split_next_frame_packet(&mut buf).unwrap().unwrap();
+        assert_eq!(h2, f2);
+        assert_eq!(&p2[VIDEO_FRAME_HEADER_LEN..], b"xyz");
+        assert!(buf.is_empty());
+
+        // Oversized payload_len is rejected before reading the body.
+        let bad = VideoFrameHeader {
+            timestamp_us: 0,
+            flags: 0,
+            payload_len: (MAX_VIDEO_FRAME + 1) as u32,
+        };
+        buf.extend_from_slice(&bad.encode());
+        assert!(split_next_frame_packet(&mut buf).is_err());
     }
 }

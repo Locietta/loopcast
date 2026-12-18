@@ -163,6 +163,11 @@ pub trait VideoSink: Send + 'static {
     fn frame_codec(&mut self, frame: &EncodedFrame, timestamp_us: i64, width: u32, height: u32, _codec: VideoCodec) {
         self.frame(frame, timestamp_us, width, height);
     }
+    /// Owned codec-tagged frame delivery so zero-copy transports can take ownership
+    /// of `frame.data` without cloning. Defaults to [`Self::frame_codec`].
+    fn frame_owned(&mut self, frame: EncodedFrame, timestamp_us: i64, width: u32, height: u32, codec: VideoCodec) {
+        self.frame_codec(&frame, timestamp_us, width, height, codec);
+    }
     /// Polled every loop iteration; return true to force an IDR.
     fn keyframe_requested(&mut self) -> bool {
         false
@@ -615,13 +620,14 @@ fn run<S: VideoSink>(
         for f in out.drain(..) {
             stats.frames.fetch_add(1, Ordering::Relaxed);
             stats.bytes.fetch_add(f.data.len() as u64, Ordering::Relaxed);
+            let time_100ns = f.time_100ns;
             if f.keyframe {
                 stats.last_keyframe_bytes.store(f.data.len() as u64, Ordering::Relaxed);
-                keyframes.acknowledge(f.time_100ns);
+                keyframes.acknowledge(time_100ns);
                 last_keyframe_at = Instant::now();
                 stats.keyframes.fetch_add(1, Ordering::Relaxed);
             }
-            sink.frame_codec(&f, start_us + f.time_100ns / 10, width, height, active_codec);
+            sink.frame_owned(f, start_us + time_100ns / 10, width, height, active_codec);
         }
         let now = Instant::now();
         if let Some(next_codec) = sink.desired_codec()
