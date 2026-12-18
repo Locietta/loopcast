@@ -1,18 +1,65 @@
 //! Self-signed TLS certificate persistence and Quinn server configuration.
 
 use std::fs;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use log::info;
 use loopcast_proto::ALPN;
 use quinn::crypto::rustls::QuicServerConfig;
-use quinn::{ServerConfig, TransportConfig, VarInt};
+use quinn::{Endpoint, EndpointConfig, ServerConfig, TransportConfig, VarInt};
 use rcgen::{CertificateParams, KeyPair, SanType};
 use ring::digest::{SHA256, digest};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+use socket2::{Domain, Protocol, Socket, Type};
+
+/// Preferred OS UDP socket buffer fallback ladder for the multiplexed relay socket.
+const SERVER_UDP_BUF_LADDER: &[usize] = &[
+    8 * 1024 * 1024,
+    4 * 1024 * 1024,
+    2 * 1024 * 1024,
+    1024 * 1024,
+    512 * 1024,
+];
+
+/// Binds a QUIC relay server endpoint with tuned OS UDP send/receive buffers.
+/// Logs the actual OS-granted buffer sizes (Linux silently clamps to `rmem_max`/`wmem_max`).
+pub fn bind_server_endpoint(server_config: ServerConfig, listen: SocketAddr) -> Result<Endpoint> {
+    let socket = Socket::new(Domain::for_address(listen), Type::DGRAM, Some(Protocol::UDP))
+        .with_context(|| format!("create relay UDP socket for {listen}"))?;
+    socket
+        .set_nonblocking(true)
+        .context("set relay UDP socket nonblocking")?;
+    for &size in SERVER_UDP_BUF_LADDER {
+        if socket.set_send_buffer_size(size).is_ok() {
+            break;
+        }
+    }
+    for &size in SERVER_UDP_BUF_LADDER {
+        if socket.set_recv_buffer_size(size).is_ok() {
+            break;
+        }
+    }
+    socket
+        .bind(&listen.into())
+        .with_context(|| format!("bind relay UDP socket {listen}"))?;
+    let actual_snd = socket.send_buffer_size().unwrap_or(0);
+    let actual_rcv = socket.recv_buffer_size().unwrap_or(0);
+    let std_socket: std::net::UdpSocket = socket.into();
+    let local = std_socket.local_addr().unwrap_or(listen);
+    info!(
+        "loopcast-relay UDP socket on {} (SO_SNDBUF={} KiB, SO_RCVBUF={} KiB)",
+        local,
+        actual_snd / 1024,
+        actual_rcv / 1024
+    );
+    let runtime = quinn::default_runtime().context("no async runtime found for QUIC relay endpoint")?;
+    Endpoint::new(EndpointConfig::default(), Some(server_config), std_socket, runtime)
+        .with_context(|| format!("create QUIC server endpoint on {listen}"))
+}
 
 pub struct ServerIdentity {
     pub cert_chain: Vec<CertificateDer<'static>>,
@@ -121,6 +168,24 @@ pub fn build_server_config(identity: ServerIdentity) -> Result<ServerConfig> {
 
     let mut transport = TransportConfig::default();
     transport.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
+    // EasyTier intranet RTT is typically 15–40 ms; 30 ms avoids Quinn's 333 ms
+    // default stalling early pacing and loss recovery by ~10x.
+    transport.initial_rtt(Duration::from_millis(30));
+    // Size flow-control windows for 100 Mbps @ 40 ms RTT (~0.5 MiB BDP) with
+    // 3x headroom for IDR bursts + recovery, while bounding memory and avoiding
+    // multi-second hidden send-buffer bloat for slow viewers.
+    transport.stream_receive_window(VarInt::from_u32(1_536 * 1024));
+    transport.receive_window(VarInt::from_u32(6 * 1024 * 1024));
+    transport.send_window(3 * 1024 * 1024);
+    // Keep ACK cadence safe for Quinn's BBR estimator while cutting tail ACK
+    // delay from 25 ms to 5 ms and tolerating minor EasyTier reordering.
+    let mut ack_freq = quinn::AckFrequencyConfig::default();
+    ack_freq
+        .ack_eliciting_threshold(VarInt::from_u32(1))
+        .max_ack_delay(Some(Duration::from_millis(5)))
+        .reordering_threshold(VarInt::from_u32(3));
+    transport.ack_frequency_config(Some(ack_freq));
+    transport.enable_segmentation_offload(true);
     transport.max_idle_timeout(Some(Duration::from_secs(15).try_into()?));
     transport.keep_alive_interval(Some(Duration::from_secs(5)));
     // EasyTier virtual interface MTU is 1360; start at 1200 and allow probing up to 1320.
@@ -150,5 +215,15 @@ mod tests {
             assert!(err.to_string().contains("--cert and --key"));
         }
         assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn bind_server_endpoint_succeeds_on_loopback() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = load_or_generate_identity(dir.path(), None, None, [127, 0, 0, 1].into()).unwrap();
+        let cfg = build_server_config(id).unwrap();
+        let ep = bind_server_endpoint(cfg, "127.0.0.1:0".parse().unwrap()).unwrap();
+        assert!(ep.local_addr().unwrap().is_ipv4());
+        ep.close(VarInt::from_u32(0), b"test");
     }
 }

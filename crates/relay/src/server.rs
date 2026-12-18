@@ -21,7 +21,7 @@ use quinn::{Connection, Endpoint, RecvStream, SendStream, VarInt};
 use tokio::sync::mpsc;
 
 use crate::health::HealthServer;
-use crate::tls::{build_server_config, load_or_generate_identity};
+use crate::tls::{bind_server_endpoint, build_server_config, load_or_generate_identity};
 
 const VIEWER_GOP_QUEUE: usize = 8;
 const MAX_QUEUE_AGE: Duration = Duration::from_millis(80);
@@ -321,7 +321,7 @@ impl RelayServer {
         )?;
         let cert_sha256 = identity.sha256_hex.clone();
         let server_config = build_server_config(identity)?;
-        let endpoint = Endpoint::server(server_config, config.listen)
+        let endpoint = bind_server_endpoint(server_config, config.listen)
             .with_context(|| format!("bind QUIC server {}", config.listen))?;
         let local_addr = endpoint.local_addr()?;
 

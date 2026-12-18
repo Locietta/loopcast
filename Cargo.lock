@@ -3939,6 +3939,7 @@ dependencies = [
  "rustls-native-certs",
  "rusty-opus",
  "serde",
+ "socket2",
  "sonora",
  "sonora-common-audio",
  "tempfile",
@@ -3976,6 +3977,7 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
+ "socket2",
  "tempfile",
  "tokio",
 ]

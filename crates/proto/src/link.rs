@@ -1,6 +1,25 @@
 //! Shared uplink and relay downlink sampling. Counters are per QUIC connection.
 use std::time::{Duration, Instant};
 
+/// Upper bound on reported link capacity budget (250 Mbps).
+const MAX_BUDGET_BPS: f64 = 250_000_000.0;
+
+/// Send-queue age thresholds indicating local or relay backpressure.
+const STALL_QUEUE_AGE: Duration = Duration::from_millis(80);
+const SEVERE_QUEUE_AGE: Duration = Duration::from_millis(160);
+
+/// Each min-RTT bucket spans 5 s, giving a 5–10 s sliding baseline so EasyTier
+/// route shifts expire cleanly instead of sticking for the connection lifetime.
+const MIN_RTT_BUCKET_SPAN: Duration = Duration::from_secs(5);
+const MIN_RTT_FLOOR: Duration = Duration::from_millis(2);
+
+/// Queueing-delay thresholds (both absolute and relative to baseline min-RTT)
+/// to separate real buffer buildup from LAN/WAN jitter.
+const QUEUE_DELAY_MODERATE: Duration = Duration::from_millis(15);
+const RTT_RATIO_MODERATE: f64 = 1.35;
+const QUEUE_DELAY_SEVERE: Duration = Duration::from_millis(40);
+const RTT_RATIO_SEVERE: f64 = 1.75;
+
 #[derive(Clone, Copy)]
 pub struct Counters {
     pub at: Instant,
@@ -10,7 +29,14 @@ pub struct Counters {
 }
 
 #[derive(Default)]
-pub struct LinkSample(Option<Counters>);
+pub struct LinkSample {
+    prev: Option<Counters>,
+    rtt_bucket_start: Option<Instant>,
+    rtt_curr_min: Option<Duration>,
+    rtt_prev_min: Option<Duration>,
+    loss_ewma: f64,
+    smooth_bps: Option<f64>,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Budget {
@@ -20,6 +46,45 @@ pub struct Budget {
 }
 
 impl LinkSample {
+    fn update_min_rtt(&mut self, now: Instant, rtt: Duration) -> Duration {
+        if rtt.is_zero() {
+            return self
+                .rtt_prev_min
+                .into_iter()
+                .chain(self.rtt_curr_min)
+                .min()
+                .unwrap_or(MIN_RTT_FLOOR)
+                .max(MIN_RTT_FLOOR);
+        }
+        match self.rtt_bucket_start {
+            None => {
+                self.rtt_bucket_start = Some(now);
+                self.rtt_curr_min = Some(rtt);
+                self.rtt_prev_min = None;
+            }
+            Some(start) => {
+                let elapsed = now.saturating_duration_since(start);
+                if elapsed >= MIN_RTT_BUCKET_SPAN * 2 {
+                    self.rtt_bucket_start = Some(now);
+                    self.rtt_prev_min = None;
+                    self.rtt_curr_min = Some(rtt);
+                } else if elapsed >= MIN_RTT_BUCKET_SPAN {
+                    self.rtt_bucket_start = Some(now);
+                    self.rtt_prev_min = self.rtt_curr_min;
+                    self.rtt_curr_min = Some(rtt);
+                } else {
+                    self.rtt_curr_min = Some(self.rtt_curr_min.map_or(rtt, |m| m.min(rtt)));
+                }
+            }
+        }
+        let baseline = match (self.rtt_prev_min, self.rtt_curr_min) {
+            (Some(a), Some(b)) => a.min(b),
+            (Some(a), None) | (None, Some(a)) => a,
+            (None, None) => rtt,
+        };
+        baseline.max(MIN_RTT_FLOOR)
+    }
+
     pub fn update(
         &mut self,
         now: Counters,
@@ -28,9 +93,9 @@ impl LinkSample {
         rtt: Duration,
         queue_age: Duration,
     ) -> Option<Budget> {
-        let prev = self.0.replace(now)?;
+        let prev = self.prev.replace(now)?;
         let sent = now.sent.saturating_sub(prev.sent);
-        let stalled = queue_age >= Duration::from_millis(80);
+        let stalled = queue_age >= STALL_QUEUE_AGE;
         if sent == 0 {
             // A static screen may be completely idle. Only a backed-up
             // producer distinguishes a blocked upload from normal VFR.
@@ -40,32 +105,82 @@ impl LinkSample {
                 rtt_ms: rtt.as_millis() as u32,
             });
         }
-        let loss = now
-            .lost
-            .saturating_sub(prev.lost)
-            .saturating_mul(1_000_000)
-            .checked_div(sent)?;
+
+        let lost = now.lost.saturating_sub(prev.lost);
+        let loss_ppm = lost.saturating_mul(1_000_000).checked_div(sent)?.min(1_000_000) as u32;
+        let inst_loss = (lost as f64 / sent as f64).clamp(0.0, 1.0);
+        // Weight EWMA alpha by sample packet count so tiny VFR intervals do not
+        // turn 1 lost packet into a false congestion collapse.
+        let loss_alpha = (sent as f64 / (sent as f64 + 64.0)).clamp(0.05, 0.50);
+        self.loss_ewma = self.loss_ewma * (1.0 - loss_alpha) + inst_loss * loss_alpha;
+
         let dt = now.at.saturating_duration_since(prev.at).as_secs_f64().max(0.001);
         let throughput = now.bytes.saturating_sub(prev.bytes) as f64 * 8.0 / dt;
-        let loss_ppm = loss.min(1_000_000) as u32;
+        // Discount retransmissions when estimating delivered goodput.
+        let goodput = throughput * (1.0 - inst_loss).max(0.1);
         let window_bps = cwnd as f64 * 8.0 / rtt.as_secs_f64().max(0.005);
-        // A lightly loaded encoder may be far below capacity. Use the BBR pacing
-        // rate for headroom, but trust delivered traffic more under pressure.
-        let pacing = pacing_bps.filter(|&p| p > 0).map_or(window_bps, |p| p as f64);
-        let capacity = window_bps.min(pacing).max(throughput);
-        let estimate = if stalled {
-            throughput * 0.75
-        } else if loss_ppm > 50_000 {
-            capacity.min(throughput * 1.1) * 0.55
-        } else if loss_ppm > 20_000 {
-            capacity.min(throughput * 1.2) * 0.75
-        } else if loss_ppm > 5_000 {
-            capacity * 0.90
+        let pacing = pacing_bps.filter(|&p| p > 0).map(|p| p as f64);
+
+        let baseline_rtt = self.update_min_rtt(now.at, rtt);
+        let queue_delay = rtt.saturating_sub(baseline_rtt);
+        let rtt_ratio = rtt.as_secs_f64() / baseline_rtt.as_secs_f64();
+        let severe_rtt = queue_delay >= QUEUE_DELAY_SEVERE && rtt_ratio >= RTT_RATIO_SEVERE;
+        let moderate_rtt = queue_delay >= QUEUE_DELAY_MODERATE && rtt_ratio >= RTT_RATIO_MODERATE;
+        let severe_stall = queue_age >= SEVERE_QUEUE_AGE;
+
+        // Separate true queueing congestion (send-queue stall, RTT inflation,
+        // or heavy sustained tail-drop loss) from isolated random UDP loss.
+        let estimate = if severe_stall || severe_rtt || self.loss_ewma > 0.12 {
+            let target = (goodput * 0.70).max(1.0);
+            self.smooth_bps.map_or(target, |prev_bps| prev_bps.min(target))
+        } else if stalled {
+            let target = (goodput * 0.75).max(1.0);
+            self.smooth_bps.map_or(target, |prev_bps| prev_bps.min(target))
+        } else if moderate_rtt {
+            let target = (goodput * 0.85).max(1.0);
+            self.smooth_bps.map_or(target, |prev_bps| prev_bps.min(target))
+        } else if self.loss_ewma > 0.08 {
+            // Sustained high loss without RTT inflation (e.g. shallow-buffer policer):
+            // back off smoothly without a multiplicative death spiral to zero.
+            let factor = (1.0 - self.loss_ewma).clamp(0.60, 0.90);
+            let target = (goodput * factor).max(1.0);
+            self.smooth_bps.map_or(target, |prev_bps| prev_bps.min(target))
         } else {
-            capacity
+            // Uncongested path or isolated random UDP loss: taper upward probing
+            // above 4% smoothed loss so shallow-buffer bottlenecks stabilize
+            // instead of building standing loss, while 0.5-5% random loss does
+            // not ratchet bitrate downward.
+            let probe = if self.loss_ewma <= 0.04 {
+                1.15
+            } else {
+                1.0 + 0.15 * ((0.08 - self.loss_ewma) / 0.04).clamp(0.0, 1.0)
+            };
+            let discount = (1.0 - self.loss_ewma * 1.2).max(0.5);
+            let raw_cap = if self.loss_ewma > 0.055 {
+                // Elevated-loss hold band: avoid jumping to stale pacing/cwnd headroom.
+                (goodput * probe).min(window_bps)
+            } else {
+                // Allow app-limited VFR streams to probe past stale BBR pacing_bps
+                // up to cwnd-derived window_bps when the path is uncongested.
+                match pacing {
+                    Some(p) => p.max(goodput * probe).min(window_bps),
+                    None => window_bps.max(goodput),
+                }
+            };
+            let target = (raw_cap * discount).max(1.0);
+            match self.smooth_bps {
+                None => target,
+                Some(prev_bps) if target > prev_bps => {
+                    (prev_bps * 0.65 + target * 0.35).min(prev_bps * 1.35 + 250_000.0)
+                }
+                Some(prev_bps) => prev_bps * 0.70 + target * 0.30,
+            }
         };
+
+        let clamped = estimate.clamp(1.0, MAX_BUDGET_BPS);
+        self.smooth_bps = Some(clamped);
         Some(Budget {
-            bps: estimate.clamp(1.0, 60_000_000.0) as u32,
+            bps: clamped as u32,
             loss_ppm,
             rtt_ms: rtt.as_millis() as u32,
         })
@@ -106,5 +221,148 @@ mod tests {
         let congested = tick(c, Duration::ZERO).unwrap();
         assert_eq!(congested.loss_ppm, 80_000);
         assert!(congested.bps < 3_200_000);
+    }
+
+    #[test]
+    fn random_three_percent_loss_without_queueing_does_not_death_spiral() {
+        let mut link = LinkSample::default();
+        let mut c = Counters {
+            at: Instant::now(),
+            sent: 0,
+            lost: 0,
+            bytes: 0,
+        };
+        assert_eq!(
+            link.update(c, 400_000, Some(60_000_000), Duration::from_millis(35), Duration::ZERO),
+            None
+        );
+
+        let mut last = 0;
+        for _ in 0..32 {
+            c.at += Duration::from_millis(250);
+            c.sent += 600;
+            c.lost += 18; // 3% random non-congestive UDP loss
+            c.bytes += 750_000; // 24 Mbps delivered
+            let b = link
+                .update(c, 400_000, Some(60_000_000), Duration::from_millis(35), Duration::ZERO)
+                .unwrap();
+            last = b.bps;
+        }
+        // Must stay near link headroom instead of ratcheting 0.9^32 -> <1 Mbps.
+        assert!(last > 50_000_000, "unexpected collapse under 3% random loss: {last}");
+    }
+
+    #[test]
+    fn rtt_inflation_triggers_fast_backoff_and_route_shift_recovers() {
+        let mut link = LinkSample::default();
+        let mut c = Counters {
+            at: Instant::now(),
+            sent: 0,
+            lost: 0,
+            bytes: 0,
+        };
+        link.update(c, 500_000, Some(80_000_000), Duration::from_millis(25), Duration::ZERO);
+
+        // Establish 25 ms baseline at ~40 Mbps.
+        for _ in 0..4 {
+            c.at += Duration::from_millis(250);
+            c.sent += 1_000;
+            c.bytes += 1_250_000;
+            link.update(c, 500_000, Some(80_000_000), Duration::from_millis(25), Duration::ZERO);
+        }
+
+        // Queueing delay pushes RTT from 25 ms -> 70 ms (+45 ms, 2.8x): must back off immediately.
+        c.at += Duration::from_millis(250);
+        c.sent += 1_000;
+        c.bytes += 1_250_000; // 40 Mbps
+        let backed_off = link
+            .update(c, 500_000, Some(80_000_000), Duration::from_millis(70), Duration::ZERO)
+            .unwrap();
+        assert!(
+            backed_off.bps <= 29_000_000,
+            "expected fast queueing backoff below 29 Mbps, got {}",
+            backed_off.bps
+        );
+
+        // Simulate permanent EasyTier route shift to 50 ms RTT over >10 s:
+        // rotating 5s+5s min-RTT buckets adopt 50 ms as the new baseline and recover.
+        let mut recovered = 0;
+        for _ in 0..56 {
+            c.at += Duration::from_millis(250);
+            c.sent += 1_000;
+            c.bytes += 1_250_000;
+            let b = link
+                .update(c, 600_000, Some(80_000_000), Duration::from_millis(50), Duration::ZERO)
+                .unwrap();
+            recovered = b.bps;
+        }
+        assert!(
+            recovered > 70_000_000,
+            "expected recovery after 10s min-RTT window shift, got {recovered}"
+        );
+    }
+
+    #[test]
+    fn app_limited_pacing_unlocks_and_exceeds_legacy_60m_ceiling() {
+        let mut link = LinkSample::default();
+        let mut c = Counters {
+            at: Instant::now(),
+            sent: 0,
+            lost: 0,
+            bytes: 0,
+        };
+        link.update(c, 600_000, Some(10_000_000), Duration::from_millis(25), Duration::ZERO);
+
+        // BBR pacing_bps is stuck app-limited at 10 Mbps while cwnd supports 192 Mbps
+        // and the encoder smoothly ramps delivered goodput up to 100 Mbps.
+        let mut rate_bps = 12_000_000.0_f64;
+        for _ in 0..40 {
+            c.at += Duration::from_millis(250);
+            let delta_bytes = (rate_bps * 0.25 / 8.0) as u64;
+            c.sent += (delta_bytes / 1200).max(1);
+            c.bytes += delta_bytes;
+            let b = link
+                .update(c, 600_000, Some(10_000_000), Duration::from_millis(25), Duration::ZERO)
+                .unwrap();
+            rate_bps = (b.bps as f64).min(120_000_000.0);
+        }
+        assert!(
+            rate_bps > 100_000_000.0,
+            "expected ramp past legacy 60 Mbps cap to >100 Mbps, got {rate_bps}"
+        );
+    }
+
+    #[test]
+    fn shallow_buffer_bottleneck_stabilizes_without_loss_explosion() {
+        let mut link = LinkSample::default();
+        let mut c = Counters {
+            at: Instant::now(),
+            sent: 0,
+            lost: 0,
+            bytes: 0,
+        };
+        let pipe_bps = 3_000_000.0_f64;
+        let mut send_bps = 6_000_000.0_f64;
+        link.update(c, 40_000, Some(6_000_000), Duration::from_millis(30), Duration::ZERO);
+
+        // Shallow tail-drop router: zero RTT inflation, all excess above 3 Mbps is dropped.
+        for _ in 0..32 {
+            c.at += Duration::from_millis(250);
+            let sent_bytes = (send_bps * 0.25 / 8.0) as u64;
+            let sent_pkts = (sent_bytes / 1200).max(1);
+            let drop_ratio = ((send_bps - pipe_bps) / send_bps).clamp(0.0, 0.9);
+            let lost_pkts = (sent_pkts as f64 * drop_ratio).round() as u64;
+            c.sent += sent_pkts;
+            c.lost += lost_pkts;
+            c.bytes += sent_bytes;
+            let b = link
+                .update(c, 40_000, Some(6_000_000), Duration::from_millis(30), Duration::ZERO)
+                .unwrap();
+            send_bps = (b.bps as f64).max(300_000.0);
+        }
+        assert!(
+            (1_500_000.0..=3_500_000.0).contains(&send_bps),
+            "expected shallow-buffer 3 Mbps bottleneck to stabilize near 3 Mbps, got {send_bps}"
+        );
     }
 }

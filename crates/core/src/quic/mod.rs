@@ -805,8 +805,7 @@ impl QuicSession {
             IpAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
             IpAddr::V6(_) => SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), 0),
         };
-        let mut endpoint = Endpoint::client(bind_addr).context("bind QUIC client UDP socket")?;
-        endpoint.set_default_client_config(client_cfg);
+        let endpoint = tls::bind_client_endpoint(bind_addr, client_cfg).context("bind QUIC client UDP socket")?;
 
         let conn = tokio::time::timeout(Duration::from_secs(10), endpoint.connect(addr, parsed.sni())?)
             .await

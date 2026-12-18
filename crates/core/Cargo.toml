@@ -14,6 +14,7 @@ log.workspace = true
 serde.workspace = true
 tokio = { workspace = true, features = ["net", "io-util"] }
 quinn.workspace = true
+socket2.workspace = true
 rustls.workspace = true
 rustls-native-certs.workspace = true
 rusty-opus.workspace = true

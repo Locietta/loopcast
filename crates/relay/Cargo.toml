@@ -19,6 +19,7 @@ env_logger.workspace = true
 log.workspace = true
 parking_lot.workspace = true
 quinn.workspace = true
+socket2.workspace = true
 rcgen.workspace = true
 ring.workspace = true
 rustls.workspace = true

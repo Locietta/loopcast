@@ -3,14 +3,16 @@
 
 #[cfg(test)]
 use std::net::IpAddr;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use log::debug;
 use loopcast_proto::ALPN;
 use parking_lot::Mutex;
 use quinn::crypto::rustls::QuicClientConfig;
-use quinn::{ClientConfig, TransportConfig, VarInt};
+use quinn::{ClientConfig, Endpoint, EndpointConfig, TransportConfig, VarInt};
 #[cfg(test)]
 use quinn::{ServerConfig, crypto::rustls::QuicServerConfig};
 #[cfg(test)]
@@ -21,6 +23,62 @@ use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, Server
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 #[cfg(test)]
 use rustls::pki_types::{PrivateKeyDer, pem::PemObject};
+use socket2::{Domain, Protocol, Socket, Type};
+
+/// Preferred OS UDP socket buffer fallback ladder for client endpoints.
+/// Windows defaults to 64 KiB, which overflows on high-bitrate IDR bursts.
+const CLIENT_UDP_BUF_LADDER: &[usize] = &[4 * 1024 * 1024, 2 * 1024 * 1024, 1024 * 1024, 512 * 1024];
+
+/// Configures generous OS UDP send/receive buffers with graceful fallback if
+/// the OS rejects larger sizes, returning the actual OS-granted `(snd, rcv)`.
+pub fn bind_tuned_udp_socket(
+    bind_addr: SocketAddr,
+    dual_stack_v6: bool,
+    ladder: &[usize],
+) -> Result<std::net::UdpSocket> {
+    let socket = Socket::new(Domain::for_address(bind_addr), Type::DGRAM, Some(Protocol::UDP))
+        .with_context(|| format!("create UDP socket for {bind_addr}"))?;
+    if dual_stack_v6
+        && bind_addr.is_ipv6()
+        && let Err(e) = socket.set_only_v6(false)
+    {
+        debug!("unable to enable dual-stack IPv6 on {bind_addr}: {e}");
+    }
+    socket.set_nonblocking(true).context("set UDP socket nonblocking")?;
+    for &size in ladder {
+        if socket.set_send_buffer_size(size).is_ok() {
+            break;
+        }
+    }
+    for &size in ladder {
+        if socket.set_recv_buffer_size(size).is_ok() {
+            break;
+        }
+    }
+    socket
+        .bind(&bind_addr.into())
+        .with_context(|| format!("bind UDP socket on {bind_addr}"))?;
+    let actual_snd = socket.send_buffer_size().unwrap_or(0);
+    let actual_rcv = socket.recv_buffer_size().unwrap_or(0);
+    debug!(
+        "UDP client socket bound on {} (SO_SNDBUF={} KiB, SO_RCVBUF={} KiB)",
+        bind_addr,
+        actual_snd / 1024,
+        actual_rcv / 1024
+    );
+    Ok(socket.into())
+}
+
+/// Binds a QUIC client endpoint with tuned OS UDP socket buffers and sets the
+/// supplied `ClientConfig` as its default client configuration.
+pub fn bind_client_endpoint(bind_addr: SocketAddr, client_cfg: ClientConfig) -> Result<Endpoint> {
+    let std_socket = bind_tuned_udp_socket(bind_addr, true, CLIENT_UDP_BUF_LADDER)?;
+    let runtime = quinn::default_runtime().context("no async runtime found for QUIC client endpoint")?;
+    let mut endpoint = Endpoint::new(EndpointConfig::default(), None, std_socket, runtime)
+        .with_context(|| format!("create QUIC client endpoint on {bind_addr}"))?;
+    endpoint.set_default_client_config(client_cfg);
+    Ok(endpoint)
+}
 
 pub fn cert_sha256_hex(cert: &CertificateDer<'_>) -> String {
     let hash = digest(&SHA256, cert.as_ref());
@@ -109,6 +167,24 @@ impl ServerCertVerifier for IntranetCertVerifier {
 pub fn transport_config() -> Result<Arc<TransportConfig>> {
     let mut transport = TransportConfig::default();
     transport.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
+    // EasyTier intranet RTT is typically 15–40 ms; 30 ms avoids Quinn's 333 ms
+    // default stalling early pacing and loss recovery by ~10x.
+    transport.initial_rtt(Duration::from_millis(30));
+    // Size flow-control windows for 100 Mbps @ 40 ms RTT (~0.5 MiB BDP) with
+    // 3x headroom for IDR bursts + recovery, while bounding memory and avoiding
+    // multi-second hidden send-buffer bloat for slow links.
+    transport.stream_receive_window(VarInt::from_u32(1_536 * 1024));
+    transport.receive_window(VarInt::from_u32(6 * 1024 * 1024));
+    transport.send_window(3 * 1024 * 1024);
+    // Keep ACK cadence safe for Quinn's BBR estimator while cutting tail ACK
+    // delay from 25 ms to 5 ms and tolerating minor EasyTier reordering.
+    let mut ack_freq = quinn::AckFrequencyConfig::default();
+    ack_freq
+        .ack_eliciting_threshold(VarInt::from_u32(1))
+        .max_ack_delay(Some(Duration::from_millis(5)))
+        .reordering_threshold(VarInt::from_u32(3));
+    transport.ack_frequency_config(Some(ack_freq));
+    transport.enable_segmentation_offload(true);
     transport.max_idle_timeout(Some(Duration::from_secs(15).try_into()?));
     transport.keep_alive_interval(Some(Duration::from_secs(5)));
     transport.initial_mtu(1200);
@@ -196,4 +272,25 @@ pub fn generate_ephemeral_server_config(listen_ip: IpAddr) -> Result<(ServerConf
     let mut cfg = ServerConfig::with_crypto(Arc::new(quic_tls));
     cfg.transport_config(transport_config()?);
     Ok((cfg, sha256))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn bind_client_endpoint_tunes_udp_buffers_for_ipv4() {
+        let (cfg, _) = build_client_config(Some("00")).unwrap();
+        let ep = bind_client_endpoint("127.0.0.1:0".parse().unwrap(), cfg).unwrap();
+        assert!(ep.local_addr().unwrap().is_ipv4());
+        ep.close(VarInt::from_u32(0), b"test");
+    }
+
+    #[test]
+    fn bind_tuned_udp_socket_grants_generous_buffers() {
+        let std_sock = bind_tuned_udp_socket("127.0.0.1:0".parse().unwrap(), true, CLIENT_UDP_BUF_LADDER).unwrap();
+        let sock = socket2::SockRef::from(&std_sock);
+        assert!(sock.send_buffer_size().unwrap() >= 512 * 1024);
+        assert!(sock.recv_buffer_size().unwrap() >= 512 * 1024);
+    }
 }
