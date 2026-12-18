@@ -18,17 +18,20 @@ if (!(Get-Content -LiteralPath "release-notes/$Tag.md" -Raw).Trim()) {
 }
 if ($Mode -eq 'Check') { return }
 
-$name = "loopcast-$Tag-windows-x64.zip"
+$name = "loopcast-$Tag-windows-x64.7z"
 $archive = Join-Path $Directory $name
 if ($Mode -eq 'Package') {
-    # v0.3.0 portable updaters accept only these six non-empty root entries,
-    # so keep this exact layout (including scripts/LICENSE.md) until v0.3.0
-    # clients have updated. Later updaters accept any flat layout that
-    # contains loopcast.exe, so files can then be added or removed freely.
+    if (!(Get-Command 7z -ErrorAction SilentlyContinue)) {
+        throw '7z is required to package release archives'
+    }
     $files = 'target/release/loopcast.exe', 'target/release/loopcast-cli.exe',
-        'README.md', 'LICENSE-MIT', 'LICENSE-APACHE', 'scripts/LICENSE.md'
+        'README.md', 'LICENSE-MIT', 'LICENSE-APACHE'
+    # Resolve to absolute paths so 7z strips directory prefixes and creates a flat archive.
+    $resolved = $files | ForEach-Object { (Resolve-Path -LiteralPath $_).Path }
     New-Item -ItemType Directory -Force -Path $Directory | Out-Null
-    Compress-Archive -LiteralPath $files -DestinationPath $archive -Force
+    Remove-Item -LiteralPath $archive -Force -ErrorAction SilentlyContinue
+    & 7z a -t7z -m0=lzma2 -mx=9 -mfb=64 -md=32m -ms=on -- $archive @resolved
+    if ($LASTEXITCODE -ne 0) { throw "7z failed to create $archive" }
     $hash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
     "$hash  $name" | Set-Content -LiteralPath "$archive.sha256" -Encoding ascii
 }
@@ -41,7 +44,12 @@ Write-Host "$actual  $name"
 if ($Mode -eq 'Package') {
     $unpacked = [System.IO.Directory]::CreateTempSubdirectory('loopcast-').FullName
     try {
-        Expand-Archive -LiteralPath $archive -DestinationPath $unpacked
+        & 7z x -y "-o$unpacked" -- $archive
+        if ($LASTEXITCODE -ne 0) { throw "7z failed to extract $archive" }
+        $entries = @(Get-ChildItem -LiteralPath $unpacked -Force)
+        if ($entries.Count -ne $files.Count -or ($entries | Where-Object { $_.PSIsContainer })) {
+            throw 'Archive layout is not flat or entry count differs'
+        }
         foreach ($file in $files) {
             $copy = Join-Path $unpacked (Split-Path $file -Leaf)
             if ((Get-FileHash -LiteralPath $copy).Hash -ne (Get-FileHash -LiteralPath $file).Hash) {

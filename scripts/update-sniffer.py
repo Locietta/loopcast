@@ -21,7 +21,7 @@ def update(path, tag, sha256):
         print("Skipping older release")
         return
     asset = manifest["architecture"]["64bit"]
-    url = f"https://github.com/Locietta/loopcast/releases/download/{tag}/loopcast-{tag}-windows-x64.zip"
+    url = f"https://github.com/Locietta/loopcast/releases/download/{tag}/loopcast-{tag}-windows-x64.7z"
     if current == new:
         if asset["hash"] != sha256 or asset["url"] != url:
             raise ValueError("published manifest differs for this version")

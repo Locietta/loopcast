@@ -62,7 +62,7 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: loopcast-${{ env.TAG }}-windows-x64
-          path: target/dist/*.zip*
+          path: target/dist/*.7z*
           if-no-files-found: error
           compression-level: 0
           retention-days: 14
@@ -98,18 +98,18 @@ jobs:
         id: verify
         run: |
           ./scripts/release.ps1 -Tag $env:TAG -Mode Verify
-          $hash = (Get-FileHash "target/dist/loopcast-$env:TAG-windows-x64.zip").Hash.ToLowerInvariant()
+          $hash = (Get-FileHash "target/dist/loopcast-$env:TAG-windows-x64.7z").Hash.ToLowerInvariant()
           "sha256=$hash" >> $env:GITHUB_OUTPUT
-      - name: Publish the verified ZIP
+      - name: Publish the verified 7z archive
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $zip = "target/dist/loopcast-$env:TAG-windows-x64.zip"
+          $archive = "target/dist/loopcast-$env:TAG-windows-x64.7z"
           $flags = @()
           if ($env:TAG -match '^v\d+\.\d+\.\d+-') {
             $flags = @('--prerelease', '--latest=false')
           }
-          gh release create $env:TAG $zip --repo $env:GITHUB_REPOSITORY --verify-tag --title "loopcast $env:TAG" --notes-file "release-notes/$env:TAG.md" @flags
+          gh release create $env:TAG $archive --repo $env:GITHUB_REPOSITORY --verify-tag --title "loopcast $env:TAG" --notes-file "release-notes/$env:TAG.md" @flags
 
   sniffer:
     needs: publish
@@ -126,7 +126,7 @@ jobs:
           ref: master
           path: sniffer
           ssh-key: ${{ secrets.SNIFFER_DEPLOY_KEY }}
-      - name: Update Scoop manifest for the published stable ZIP
+      - name: Update Scoop manifest for the published stable 7z archive
         env:
           SHA256: ${{ needs.publish.outputs.sha256 }}
         run: |

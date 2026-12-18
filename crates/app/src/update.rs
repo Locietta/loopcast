@@ -19,7 +19,7 @@ mod install;
 
 const API: &str = "https://api.github.com/repos/Locietta/loopcast/releases/latest";
 const DOWNLOAD: &str = "https://github.com/Locietta/loopcast/releases/download";
-const MAX_ZIP: usize = 160 * 1024 * 1024;
+const MAX_ARCHIVE: usize = 160 * 1024 * 1024;
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Deserialize)]
@@ -54,7 +54,7 @@ impl Release {
         if !version.pre.is_empty() || !version.build.is_empty() || version.cmp_precedence(current).is_le() {
             return Ok(None);
         }
-        let name = format!("loopcast-{tag}-windows-x64.zip");
+        let name = format!("loopcast-{tag}-windows-x64.7z");
         // Download from the pinned repository rather than an API-supplied URL;
         // the API's digest still authenticates the bytes.
         let url = format!("{DOWNLOAD}/{tag}/{name}");
@@ -62,8 +62,8 @@ impl Release {
             .assets
             .into_iter()
             .find(|a| a.name == name)
-            .context("missing Windows ZIP")?;
-        ensure!((1..=MAX_ZIP).contains(&asset.size), "unexpected release asset size");
+            .context("missing Windows 7z archive")?;
+        ensure!((1..=MAX_ARCHIVE).contains(&asset.size), "unexpected release asset size");
         let hash = asset
             .digest
             .as_deref()
