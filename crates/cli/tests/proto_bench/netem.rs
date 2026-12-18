@@ -149,6 +149,11 @@ impl LinkConfig {
         self.burst_avg_len = avg_burst_len;
         self
     }
+
+    pub fn with_max_queue_delay(mut self, max_queue_delay: Duration) -> Self {
+        self.max_queue_delay = max_queue_delay;
+        self
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

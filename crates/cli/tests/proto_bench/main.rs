@@ -148,6 +148,19 @@ fn scenarios() -> Vec<ScenarioSpec> {
             ],
             seed: 5005,
         },
+        ScenarioSpec {
+            id: "S6",
+            label: "Shallow-Buffer 10M Bottleneck",
+            path_desc: "Per-leg 25ms RTT ±2ms, 0% rand loss, 10 Mbps cap, 25ms tail-drop queue",
+            link_cap_mbps: Some(10),
+            streamer_link: Some(LinkConfig::wan(25, 2, 0.0, 10).with_max_queue_delay(Duration::from_millis(25))),
+            viewers: vec![ViewerSpec {
+                name: "v1",
+                is_slow: false,
+                link: Some(LinkConfig::wan(25, 2, 0.0, 10).with_max_queue_delay(Duration::from_millis(25))),
+            }],
+            seed: 6006,
+        },
     ]
 }
 
