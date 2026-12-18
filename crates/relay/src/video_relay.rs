@@ -21,8 +21,8 @@ use parking_lot::Mutex;
 use quinn::Connection;
 use tokio::sync::Notify;
 
-/// Hard per-viewer queued video bytes cap inside the application scheduler (~1.5 MiB).
-const MAX_VIEWER_SCHED_BYTES: usize = 1_536 * 1024;
+/// Hard per-viewer queued video bytes cap inside the application scheduler (~3 MiB).
+const MAX_VIEWER_SCHED_BYTES: usize = 3 * 1024 * 1024;
 
 /// Bounded per-share block cache for hop-by-hop uplink RS repair and viewer NACK serving.
 const MAX_RELAY_CACHED_FRAMES: usize = 24;
@@ -155,6 +155,7 @@ impl ViewerVideoHandle {
 
     async fn drive_sender(self: Arc<Self>, conn: Connection) {
         let mut wait_spins = 0u8;
+        let mut batch: Vec<ScheduledDatagram> = Vec::with_capacity(96);
         loop {
             if self.closed.load(Ordering::Acquire) || conn.close_reason().is_some() {
                 break;
@@ -163,48 +164,42 @@ impl ViewerVideoHandle {
             let now = Instant::now();
             let metrics = conn.congestion_state().metrics();
             let cap = video_quinn_buffer_cap(metrics.congestion_window, metrics.pacing_rate);
-            let mut queued_in_quinn = QUINN_DATAGRAM_SEND_BUF.saturating_sub(conn.datagram_send_buffer_space());
+            let queued_in_quinn = QUINN_DATAGRAM_SEND_BUF.saturating_sub(conn.datagram_send_buffer_space());
+            let avail_bytes = cap.saturating_sub(queued_in_quinn);
+
+            batch.clear();
+            let mut waiting_for_space = {
+                let mut sched = self.sched.lock();
+                if sched.is_empty() {
+                    self.queue_age_ms.store(0, Ordering::Relaxed);
+                    false
+                } else if avail_bytes < 1156 {
+                    let age = sched.queue_age(now);
+                    self.queue_age_ms
+                        .store(age.as_millis().min(u32::MAX as u128) as u32, Ordering::Relaxed);
+                    true
+                } else {
+                    sched.pop_batch(now, avail_bytes, 96, &mut batch);
+                    let age = sched.queue_age(now);
+                    self.queue_age_ms
+                        .store(age.as_millis().min(u32::MAX as u128) as u32, Ordering::Relaxed);
+                    !sched.is_empty() && batch.len() < 96
+                }
+            };
 
             let mut sent_any = false;
-            let mut waiting_for_space = false;
-            let mut burst_count = 0usize;
-
-            while burst_count < 256 {
-                let pkt = {
-                    let mut sched = self.sched.lock();
-                    if sched.is_empty() {
-                        self.queue_age_ms.store(0, Ordering::Relaxed);
-                        None
-                    } else if queued_in_quinn + 1156 > cap {
-                        let age = sched.queue_age(now);
-                        self.queue_age_ms
-                            .store(age.as_millis().min(u32::MAX as u128) as u32, Ordering::Relaxed);
-                        waiting_for_space = true;
-                        None
-                    } else {
-                        let p = sched.pop_next(now);
-                        let age = sched.queue_age(now);
-                        self.queue_age_ms
-                            .store(age.as_millis().min(u32::MAX as u128) as u32, Ordering::Relaxed);
-                        p
-                    }
-                };
-                let Some(pkt) = pkt else {
-                    break;
-                };
-                let len = pkt.bytes.len();
+            for pkt in batch.drain(..) {
                 let seq = self.next_tx_seq();
                 let wire = VideoSymbolDatagram::stamp_tx_seq(pkt.bytes, seq);
                 if conn.send_datagram(wire).is_err() {
                     if conn.close_reason().is_some() {
+                        self.queue_age_ms.store(0, Ordering::Relaxed);
                         return;
                     }
                     waiting_for_space = true;
                     break;
                 }
-                queued_in_quinn += len;
                 sent_any = true;
-                burst_count += 1;
             }
 
             if waiting_for_space {

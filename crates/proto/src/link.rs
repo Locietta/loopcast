@@ -6,8 +6,9 @@ const MAX_BUDGET_BPS: f64 = 250_000_000.0;
 
 /// Reserved wire headroom for voice + screen audio + reliable control channel.
 const AUDIO_CTRL_RESERVE_BPS: f64 = 250_000.0;
-/// Safety margin below bottleneck pacing rate to keep standing router queues empty.
-const CONSTRAINED_SAFETY_FACTOR: f64 = 0.88;
+/// Safety margin below bottleneck pacing rate to keep standing router queues empty
+/// without double-discounting BBR's `inflight_hi` headroom.
+const CONSTRAINED_SAFETY_FACTOR: f64 = 0.92;
 
 /// Send-queue age thresholds indicating local or relay backpressure.
 const STALL_QUEUE_AGE: Duration = Duration::from_millis(60);
@@ -139,7 +140,9 @@ impl LinkSample {
         let throughput = now.bytes.saturating_sub(prev.bytes) as f64 * 8.0 / dt;
         // Discount retransmissions when estimating delivered goodput.
         let goodput = throughput * (1.0 - inst_loss).max(0.1);
-        let window_bps = cwnd as f64 * 8.0 / rtt.as_secs_f64().max(0.005);
+        // Align RTT floor with DeliveryBbr's 2 ms floor so loopback is not
+        // artificially capped at 0.66x while keeping true SRTT for WAN paths.
+        let window_bps = cwnd as f64 * 8.0 / rtt.as_secs_f64().max(0.002);
         let pacing = pacing_bps.filter(|&p| p > 0).map(|p| p as f64);
 
         let baseline_rtt = self.update_min_rtt(now.at, rtt);
@@ -152,22 +155,22 @@ impl LinkSample {
         // Separate true queueing congestion (send-queue stall, RTT inflation,
         // or heavy sustained tail-drop loss) from isolated random UDP loss.
         let estimate = if severe_stall || severe_rtt || self.loss_ewma > 0.14 {
-            self.recent_congestion_ticks = 10;
+            self.recent_congestion_ticks = 6;
             self.congestion_score = (self.congestion_score + 2).min(8);
             let target = (goodput * 0.70).max(1.0);
             self.smooth_bps.map_or(target, |prev_bps| prev_bps.min(target))
         } else if stalled {
-            self.recent_congestion_ticks = 10;
+            self.recent_congestion_ticks = 6;
             self.congestion_score = (self.congestion_score + 2).min(8);
             let target = (goodput * 0.75).max(1.0);
             self.smooth_bps.map_or(target, |prev_bps| prev_bps.min(target))
         } else if moderate_rtt {
-            self.recent_congestion_ticks = 10;
+            self.recent_congestion_ticks = 6;
             self.congestion_score = (self.congestion_score + 2).min(8);
-            let target = (goodput * 0.82).max(1.0);
+            let target = (goodput * 0.85).max(1.0);
             self.smooth_bps.map_or(target, |prev_bps| prev_bps.min(target))
-        } else if self.loss_ewma > 0.10 {
-            self.recent_congestion_ticks = 8;
+        } else if self.loss_ewma > 0.105 {
+            self.recent_congestion_ticks = 7;
             self.congestion_score = (self.congestion_score + 2).min(8);
             // Sustained high loss without RTT inflation (e.g. shallow-buffer policer):
             // back off smoothly without a multiplicative death spiral to zero.
@@ -182,29 +185,30 @@ impl LinkSample {
             let net_scale = (1.0 - self.loss_ewma).max(0.5);
             let net_window = window_bps * net_scale;
             let net_pacing = pacing.map(|p| p * net_scale);
-            let target = if self.loss_ewma > 0.075 {
-                // Elevated-loss hold band (7.5-10%): taper probing to 1.0x goodput
+            let clean_uncongested = queue_delay < Duration::from_millis(10) && queue_age < Duration::from_millis(25);
+            let target = if self.loss_ewma > 0.080 {
+                // Elevated-loss hold band (8.0-10.5%): taper probing to 1.0x goodput
                 // so shallow-buffer bottlenecks stabilize without standing loss.
-                let probe = 1.0 + 0.04 * ((0.10 - self.loss_ewma) / 0.025).clamp(0.0, 1.0);
+                let probe = 1.0 + 0.04 * ((0.105 - self.loss_ewma) / 0.025).clamp(0.0, 1.0);
                 (goodput * probe).min(net_window).max(1.0)
             } else if self.recent_congestion_ticks > 0 {
                 // Recently saw queueing/stall: keep total media demand safely below
                 // bottleneck delivery rate (minus audio/control reserve) so standing
                 // router queues stay empty instead of ramming the 100% cliff.
                 let cap = match net_pacing {
-                    Some(p) => (p * CONSTRAINED_SAFETY_FACTOR).min(net_window * 0.88),
-                    None => net_window * 0.88,
+                    Some(p) => (p * CONSTRAINED_SAFETY_FACTOR).min(net_window * 0.92),
+                    None => net_window * 0.92,
                 };
-                let video_cap = (cap - AUDIO_CTRL_RESERVE_BPS).max(cap * 0.75).max(1.0);
-                (goodput * 1.03).min(video_cap).max(1.0)
+                let video_cap = (cap - AUDIO_CTRL_RESERVE_BPS).max(cap * 0.78).max(1.0);
+                (goodput * 1.05).min(video_cap).max(1.0)
             } else {
-                // Uncongested path or isolated random UDP/GE loss (<=7.5%): keep
-                // probe >= 1.08 so 5-6% GE burst variance never spirals downward,
-                // while allowing app-limited VFR streams to probe up to net_window.
+                // Uncongested path or isolated random UDP/GE loss (<=8.0%): keep
+                // brisk probe so app-limited VFR streams discover WAN headroom fast
+                // and 5-6% GE burst variance never spirals downward.
                 let probe = if self.loss_ewma <= 0.05 {
-                    1.15
+                    if clean_uncongested { 1.25 } else { 1.15 }
                 } else {
-                    1.08 + 0.07 * ((0.075 - self.loss_ewma) / 0.025).clamp(0.0, 1.0)
+                    1.10 + 0.12 * ((0.080 - self.loss_ewma) / 0.030).clamp(0.0, 1.0)
                 };
                 match net_pacing {
                     Some(p) => (p * 0.94).max(goodput * probe).min(net_window),
@@ -216,7 +220,9 @@ impl LinkSample {
                 None => target,
                 Some(prev_bps) if target > prev_bps => {
                     if self.recent_congestion_ticks > 0 {
-                        (prev_bps * 0.85 + target * 0.15).min(prev_bps * 1.08 + 150_000.0)
+                        (prev_bps * 0.80 + target * 0.20).min(prev_bps * 1.12 + 200_000.0)
+                    } else if clean_uncongested {
+                        (prev_bps * 0.55 + target * 0.45).min(prev_bps * 1.40 + 500_000.0)
                     } else {
                         (prev_bps * 0.65 + target * 0.35).min(prev_bps * 1.35 + 250_000.0)
                     }

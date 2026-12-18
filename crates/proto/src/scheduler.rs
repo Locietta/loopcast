@@ -13,17 +13,19 @@ use crate::video_dgram::{LinkFeedbackDatagram, NackDatagram, VideoSymbolDatagram
 pub const QUINN_DATAGRAM_SEND_BUF: usize = 1024 * 1024;
 
 /// Maximum video bytes allowed inside Quinn's datagram send buffer at once.
-/// Caps video FIFO residency in Quinn to ~15 ms of pacing rate (within
-/// `14 KiB .. 111 KiB`, and at most `0.60 * cwnd`), so Opus voice and screen
-/// audio (which bypass the video scheduler into Quinn's remaining `>= 900 KiB`
-/// headroom) never queue behind multi-frame video bursts.
+/// Caps video FIFO residency in Quinn to ~10 ms of pacing rate (within
+/// `8..96` packets, ~`9.2 KiB .. 111 KiB`, and at most `0.75 * cwnd`), so Opus
+/// voice and screen audio stay low-latency while preventing 1–3 ms OS timer
+/// wakes from starving 80–100 Mbps pipes.
 #[inline]
 pub fn video_quinn_buffer_cap(cwnd: u64, pacing_bps: Option<u64>) -> usize {
-    let cwnd_cap = cwnd * 3 / 5;
+    const MIN_CAP: u64 = 8 * 1156;
+    const MAX_CAP: u64 = 96 * 1156;
+    let cwnd_cap = (cwnd * 3 / 4).max(MIN_CAP);
     let time_cap = pacing_bps
         .filter(|&p| p > 0)
-        .map_or(cwnd_cap, |bps| (bps / 8) * 15 / 1000);
-    cwnd_cap.min(time_cap.max(12 * 1156)).clamp(12 * 1156, 96 * 1156) as usize
+        .map_or(cwnd_cap, |bps| (bps / 8) * 10 / 1000);
+    cwnd_cap.min(time_cap.max(MIN_CAP)).clamp(MIN_CAP, MAX_CAP) as usize
 }
 
 /// Per-hop adaptive FEC controller driven by receiver `LinkFeedbackDatagram`s
@@ -211,6 +213,7 @@ pub struct VideoSendScheduler {
     repairs: VecDeque<ScheduledDatagram>,
     keyframes: VecDeque<ScheduledDatagram>,
     deltas: VecDeque<ScheduledDatagram>,
+    last_keyframe_enqueued: Option<Instant>,
     pub dropped_expired: u64,
     pub dropped_overflow: u64,
 }
@@ -218,11 +221,15 @@ pub struct VideoSendScheduler {
 impl VideoSendScheduler {
     pub fn new(max_queued_bytes: usize) -> Self {
         Self {
-            max_queued_bytes: max_queued_bytes.max(64 * 1024),
+            // Keep at least 3 MiB so a 100 Mbps 6.5x IDR (~1.35 MiB) + queued
+            // P-frames never suffer byte-cap overflow on clean high-rate paths
+            // (slow links remain strictly bounded by per-packet playout deadlines).
+            max_queued_bytes: max_queued_bytes.max(3 * 1024 * 1024),
             queued_bytes: 0,
             repairs: VecDeque::with_capacity(64),
             keyframes: VecDeque::with_capacity(256),
             deltas: VecDeque::with_capacity(512),
+            last_keyframe_enqueued: None,
             dropped_expired: 0,
             dropped_overflow: 0,
         }
@@ -240,6 +247,7 @@ impl VideoSendScheduler {
         self.repairs.clear();
         self.keyframes.clear();
         self.deltas.clear();
+        self.last_keyframe_enqueued = None;
         self.queued_bytes = 0;
     }
 
@@ -288,6 +296,10 @@ impl VideoSendScheduler {
             return false;
         }
         if pkt.keyframe {
+            self.last_keyframe_enqueued = Some(
+                self.last_keyframe_enqueued
+                    .map_or(pkt.enqueued, |prev| prev.max(pkt.enqueued)),
+            );
             // Keyframe always makes room by evicting older queued deltas first.
             while self.queued_bytes + pkt.bytes.len() > self.max_queued_bytes {
                 if let Some(old) = self.deltas.pop_front() {
@@ -330,6 +342,11 @@ impl VideoSendScheduler {
     /// Pops the highest-priority non-expired datagram ready to transmit.
     pub fn pop_next(&mut self, now: Instant) -> Option<ScheduledDatagram> {
         self.prune_expired(now);
+        self.pop_next_unpruned()
+    }
+
+    #[inline]
+    fn pop_next_unpruned(&mut self) -> Option<ScheduledDatagram> {
         for q in [&mut self.repairs, &mut self.keyframes, &mut self.deltas] {
             if let Some(pkt) = q.pop_front() {
                 self.queued_bytes = self.queued_bytes.saturating_sub(pkt.bytes.len());
@@ -339,17 +356,79 @@ impl VideoSendScheduler {
         None
     }
 
+    /// Pops up to `max_packets` / `max_bytes` highest-priority non-expired datagrams
+    /// in a single call, pruning expired entries once to minimize lock overhead.
+    pub fn pop_batch(
+        &mut self,
+        now: Instant,
+        max_bytes: usize,
+        max_packets: usize,
+        out: &mut Vec<ScheduledDatagram>,
+    ) -> usize {
+        self.prune_expired(now);
+        let mut bytes = 0usize;
+        let mut count = 0usize;
+        while count < max_packets {
+            let next_len = self
+                .repairs
+                .front()
+                .or_else(|| self.keyframes.front())
+                .or_else(|| self.deltas.front())
+                .map(|p| p.bytes.len());
+            let Some(len) = next_len else {
+                break;
+            };
+            if bytes + len > max_bytes {
+                break;
+            }
+            if let Some(pkt) = self.pop_next_unpruned() {
+                bytes += pkt.bytes.len();
+                count += 1;
+                out.push(pkt);
+            } else {
+                break;
+            }
+        }
+        bytes
+    }
+
+    /// Computes IDR burst grace active at `now`: full 120 ms while a healthy 6.5x
+    /// IDR serializes (`0..120 ms`), tapering linearly to 0 over `120..240 ms`
+    /// while P-frames temporarily queued behind the IDR drain.
+    fn idr_burst_grace(&self, now: Instant) -> Duration {
+        const FULL_GRACE_MS: u64 = 120;
+        const DECAY_END_MS: u64 = 240;
+        let Some(kf_at) = self.last_keyframe_enqueued else {
+            return Duration::ZERO;
+        };
+        let since_ms = now.saturating_duration_since(kf_at).as_millis() as u64;
+        if since_ms <= FULL_GRACE_MS {
+            Duration::from_millis(FULL_GRACE_MS)
+        } else if since_ms < DECAY_END_MS {
+            let rem = DECAY_END_MS - since_ms;
+            let span = DECAY_END_MS - FULL_GRACE_MS;
+            Duration::from_millis(FULL_GRACE_MS * rem / span)
+        } else {
+            Duration::ZERO
+        }
+    }
+
     /// Congestion-relevant queue age reported to `LinkSample`.
     ///
     /// A healthy 6.5x IDR naturally takes 60–110 ms to serialize at target rate,
-    /// so keyframe residency is given a 120 ms burst grace while P-frame (`deltas`)
-    /// backlog is reported immediately with zero grace.
+    /// temporarily holding subsequent P-frames in `deltas` behind the strictly
+    /// prioritized `keyframes` queue. Applying the decaying IDR burst grace to
+    /// both queues prevents healthy periodic IDRs from false-triggering `LinkSample`
+    /// stall backoff, while genuine sustained P-frame backlog still reports immediately.
     pub fn queue_age(&self, now: Instant) -> Duration {
+        let grace = self.idr_burst_grace(now);
         let delta_age = self
             .deltas
             .front()
             .filter(|f| now < f.deadline)
-            .map_or(Duration::ZERO, |f| now.saturating_duration_since(f.enqueued));
+            .map_or(Duration::ZERO, |f| {
+                now.saturating_duration_since(f.enqueued).saturating_sub(grace)
+            });
         let kf_excess = self
             .keyframes
             .front()
@@ -396,5 +475,46 @@ mod tests {
     fn fec_budget_deduction_scales_source_bitrate() {
         assert_eq!(deduct_fec_budget(10_000_000, 0.0), 10_000_000);
         assert_eq!(deduct_fec_budget(10_000_000, 0.25), 8_000_000);
+    }
+
+    #[test]
+    fn idr_grace_prevents_false_stall_while_reporting_real_delta_backlog() {
+        let t0 = Instant::now();
+        let mut sched = VideoSendScheduler::new(256 * 1024);
+        let mk = |fid: u32, kf: bool, enq: Instant, ttl_ms: u64| ScheduledDatagram {
+            frame_id: fid,
+            gop_id: 1,
+            keyframe: kf,
+            parity: false,
+            enqueued: enq,
+            deadline: enq + Duration::from_millis(ttl_ms),
+            bytes: Bytes::from(vec![0u8; 1000]),
+        };
+
+        sched.push_video(mk(1, true, t0, 320), t0);
+        sched.push_video(
+            mk(2, false, t0 + Duration::from_millis(17), 200),
+            t0 + Duration::from_millis(17),
+        );
+
+        // 100 ms into IDR serialization, P-frame queued behind IDR must not false-stall.
+        assert_eq!(sched.queue_age(t0 + Duration::from_millis(100)), Duration::ZERO);
+
+        // After IDR grace expires (>240 ms), sustained P-frame backlog is reported verbatim.
+        let t_late = t0 + Duration::from_millis(300);
+        sched.clear();
+        sched.push_video(mk(10, false, t_late, 200), t_late);
+        assert_eq!(
+            sched.queue_age(t_late + Duration::from_millis(75)),
+            Duration::from_millis(75)
+        );
+    }
+
+    #[test]
+    fn quinn_buffer_cap_keeps_low_audio_fifo_and_high_throughput_headroom() {
+        let cap_10m = video_quinn_buffer_cap(40_000, Some(10_000_000));
+        assert!((8 * 1156..=12 * 1156).contains(&cap_10m), "cap_10m={cap_10m}");
+        let cap_80m = video_quinn_buffer_cap(300_000, Some(80_000_000));
+        assert!((90_000..=111_000).contains(&cap_80m), "cap_80m={cap_80m}");
     }
 }

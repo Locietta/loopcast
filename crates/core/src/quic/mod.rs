@@ -1563,12 +1563,13 @@ async fn drive_video_upload(
     mut nack_rx: mpsc::UnboundedReceiver<NackDatagram>,
     stats: Arc<crate::video::VideoStats>,
 ) {
-    let mut sched = VideoSendScheduler::new(1_536 * 1024);
+    let mut sched = VideoSendScheduler::new(3 * 1024 * 1024);
     let mut cache = SenderBlockCache::new(24);
     let mut gop_id: u32 = 0;
     let mut frame_id: u32 = 0;
     let mut tx_seq: u32 = 0;
     let mut wait_spins = 0u8;
+    let mut batch: Vec<ScheduledDatagram> = Vec::with_capacity(96);
 
     loop {
         if conn.close_reason().is_some() || queue.closed.load(Ordering::Acquire) {
@@ -1661,23 +1662,20 @@ async fn drive_video_upload(
         let now = Instant::now();
         let metrics = conn.congestion_state().metrics();
         let cap = video_quinn_buffer_cap(metrics.congestion_window, metrics.pacing_rate);
-        let mut queued_in_quinn = QUINN_DATAGRAM_SEND_BUF.saturating_sub(conn.datagram_send_buffer_space());
-        let mut sent_any = false;
+        let queued_in_quinn = QUINN_DATAGRAM_SEND_BUF.saturating_sub(conn.datagram_send_buffer_space());
+        let avail_bytes = cap.saturating_sub(queued_in_quinn);
+        batch.clear();
         let mut waiting_for_space = false;
-        let mut burst = 0usize;
-
-        while burst < 256 {
-            if sched.is_empty() {
-                break;
-            }
-            if queued_in_quinn + 1156 > cap {
-                waiting_for_space = true;
-                break;
-            }
-            let Some(pkt) = sched.pop_next(now) else {
-                break;
-            };
-            let len = pkt.bytes.len();
+        if sched.is_empty() {
+            // nothing to send
+        } else if avail_bytes < 1156 {
+            waiting_for_space = true;
+        } else {
+            sched.pop_batch(now, avail_bytes, 96, &mut batch);
+            waiting_for_space = !sched.is_empty() && batch.len() < 96;
+        }
+        let mut sent_any = false;
+        for pkt in batch.drain(..) {
             tx_seq = tx_seq.wrapping_add(1);
             let wire = VideoSymbolDatagram::stamp_tx_seq(pkt.bytes, tx_seq);
             if conn.send_datagram(wire).is_err() {
@@ -1688,9 +1686,7 @@ async fn drive_video_upload(
                 waiting_for_space = true;
                 break;
             }
-            queued_in_quinn += len;
             sent_any = true;
-            burst += 1;
         }
         queue.set_sched_age(sched.queue_age(now));
 

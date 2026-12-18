@@ -19,18 +19,24 @@ use quinn_proto::RttEstimator;
 use quinn_proto::congestion::{Controller, ControllerFactory, ControllerMetrics};
 
 const BASE_DATAGRAM_SIZE: u64 = 1200;
-/// 64 MTU (~76.8 KB) avoids blasting 7.7x BDP (240 KB) into shallow 10 Mbps
-/// router queues while keeping enough packets in flight on 40 ms / 5% GE loss
-/// paths so a 3–4 packet burst does not starve ACKs into persistent congestion.
-const DEFAULT_INITIAL_WINDOW: u64 = 64 * BASE_DATAGRAM_SIZE;
+/// 48 MTU (~57.6 KB) stays below a 10 Mbps / 25 ms shallow router queue cliff
+/// (~62.5 KB BDP + queue) while keeping enough packets in flight on 40 ms / 5%
+/// GE loss paths so a 3–4 packet burst does not starve ACKs into persistent congestion.
+const DEFAULT_INITIAL_WINDOW: u64 = 48 * BASE_DATAGRAM_SIZE;
 const MAX_CWND: u64 = 4 * 1024 * 1024;
 const MIN_SAMPLE_INTERVAL: Duration = Duration::from_millis(4);
 const MIN_RTT_FLOOR: Duration = Duration::from_millis(2);
+/// Minimum RTT horizon used in `bdp()` so sub-millisecond loopback paths keep
+/// enough `cwnd` to absorb Quinn's 5 ms `max_ack_delay` + OS timer jitter.
+const MIN_BDP_RTT_FLOOR: Duration = Duration::from_millis(6);
 const MIN_RTT_BUCKET_SPAN: Duration = Duration::from_secs(5);
 const PROBE_RTT_INTERVAL: Duration = Duration::from_secs(10);
 const PROBE_RTT_DURATION_CAP: Duration = Duration::from_millis(120);
 const PROBE_RTT_DURATION_MIN: Duration = Duration::from_millis(40);
-const BW_WINDOW_ROUNDS: u64 = 10;
+/// 24 rounds (~0.6 s at 25 ms RTT, ~1.0 s at 40 ms RTT) preserves peak bandwidth
+/// estimates across 60 fps P-frame valleys while `inflight_hi` still clamps immediately
+/// on real queueing or loss.
+const BW_WINDOW_ROUNDS: u64 = 24;
 
 const STARTUP_GAIN: f32 = 2.885;
 const STARTUP_GROWTH_TARGET: f64 = 1.25;
@@ -45,10 +51,10 @@ const PROBE_DOWN_CWND_GAIN: f32 = 1.05;
 const CRUISE_CWND_GAIN: f32 = 1.65;
 const PROBE_UP_CWND_GAIN: f32 = 1.90;
 /// BBRv2-style headroom factor below `inflight_hi` during Cruise so shallow-buffer
-/// bottlenecks stay below the tail-drop cliff instead of hammering it every RTT.
-const INFLIGHT_HEADROOM: f64 = 0.85;
+/// bottlenecks stay below the tail-drop cliff without double-discounting LinkSample.
+const INFLIGHT_HEADROOM: f64 = 0.90;
 /// Clean rounds to cruise below `inflight_hi` before probing upward again.
-const INFLIGHT_HI_PROBE_ROUNDS: u32 = 12;
+const INFLIGHT_HI_PROBE_ROUNDS: u32 = 10;
 const PROBE_BW_GAINS: [f32; 6] = [1.25, 0.75, 1.0, 1.0, 1.0, 1.0];
 
 /// Kathleen Nichols' 3-sample windowed maximum filter over round numbers.
@@ -295,7 +301,15 @@ impl DeliveryBbr {
         if bw == 0 {
             return 0;
         }
-        let rtt = self.min_rtt().max(MIN_RTT_FLOOR);
+        let min_rtt = self.min_rtt();
+        // On sub-5 ms loopback paths, ACK coalescing (5 ms) + OS timer jitter
+        // push actual SRTT to 6–15 ms during bursts; floor BDP RTT against
+        // smoothed RTT (clamped 6..15 ms) so loopback cwnd never starves.
+        let rtt = if min_rtt < Duration::from_millis(5) {
+            self.smoothed_rtt.clamp(MIN_BDP_RTT_FLOOR, Duration::from_millis(15))
+        } else {
+            min_rtt.max(MIN_BDP_RTT_FLOOR)
+        };
         ((bw as u128 * rtt.as_micros()) / 1_000_000) as u64
     }
 
@@ -314,10 +328,10 @@ impl DeliveryBbr {
         if bw_bytes_s > 0 {
             let mut bps = bw_bytes_s.saturating_mul(8);
             // If a hard safety ceiling is active on a constrained/shallow-buffer link,
-            // reflect the cruising headroom cap honestly in reported pacing_rate.
+            // reflect the ceiling honestly without double-discounting LinkSample.
             if let Some(hi) = self.inflight_hi {
                 let rtt_s = min_rtt.max(MIN_RTT_FLOOR).as_secs_f64();
-                let hi_bps = (hi as f64 * INFLIGHT_HEADROOM * 8.0 / rtt_s) as u64;
+                let hi_bps = (hi as f64 * 0.95 * 8.0 / rtt_s) as u64;
                 bps = bps.min(hi_bps.max(1));
             }
             return Some(bps);
@@ -463,9 +477,10 @@ impl DeliveryBbr {
                     let floor = if loss_or_ecn {
                         self.min_cwnd
                     } else {
-                        // RTT-only inflation drains the standing queue toward 1 BDP
-                        // without ratcheting below 1 BDP during a route RTT shift.
-                        bdp.max(self.min_cwnd)
+                        // RTT-only inflation drains standing queue smoothly toward
+                        // ~1.0 BDP (`1.10 * INFLIGHT_HEADROOM`) without collapsing
+                        // below 1 BDP during healthy IDR bursts or route RTT shifts.
+                        (bdp.saturating_mul(11) / 10).max(self.min_cwnd)
                     };
                     let cap = ((anchor as f64 * beta) as u64).clamp(floor, MAX_CWND);
                     self.inflight_hi = Some(self.inflight_hi.map_or(cap, |prev| prev.min(cap).max(floor)));
@@ -481,12 +496,12 @@ impl DeliveryBbr {
                 self.clean_rounds = self.clean_rounds.saturating_add(1);
                 if let Some(hi) = self.inflight_hi {
                     // Cruise below `inflight_hi` before probing upward. When RTT shows
-                    // no queueing (`queue_delay < 20ms`, safely above WAN jitter + ACK
-                    // delay) and smoothed loss is below 9%, recover faster even if
-                    // app-limited so transient 5% GE bursts never freeze `inflight_hi`.
-                    let flat_rtt_low_loss = queue_delay < Duration::from_millis(20) && self.loss_ewma < 0.09;
+                    // no queueing (`queue_delay < 18ms`) and smoothed loss is below 11%,
+                    // recover rapidly even if app-limited so transient 5% GE bursts or
+                    // an early PTO never pin `inflight_hi` on an 80M WAN path.
+                    let flat_rtt_low_loss = queue_delay < Duration::from_millis(18) && self.loss_ewma < 0.11;
                     let needed_rounds = if flat_rtt_low_loss && self.inflight_hi_from_loss {
-                        6
+                        3
                     } else {
                         INFLIGHT_HI_PROBE_ROUNDS
                     };
@@ -495,7 +510,7 @@ impl DeliveryBbr {
                             || (self.mode == Mode::ProbeBw && self.cycle_idx == 0 && !round_app_limited));
                     if ready_to_probe {
                         let growth = if flat_rtt_low_loss && self.inflight_hi_from_loss {
-                            1.35
+                            1.50
                         } else {
                             // Gentle probing after queueing-induced caps avoids
                             // cyclic re-overflow on shallow-buffer links.
@@ -633,7 +648,20 @@ impl DeliveryBbr {
             Mode::Drain => DRAIN_CWND_GAIN,
             Mode::ProbeBw => match self.cycle_idx {
                 0 => PROBE_UP_CWND_GAIN,
-                1 => PROBE_DOWN_CWND_GAIN,
+                1 => {
+                    // Only shrink cwnd during ProbeDown when a queue cap is active
+                    // or measurable WAN queueing delay exists; never starve loopback
+                    // or uncongested app-limited WAN paths.
+                    let min_rtt = self.min_rtt();
+                    let q_delay = self.smoothed_rtt.saturating_sub(min_rtt);
+                    if self.inflight_hi.is_some()
+                        || (min_rtt >= Duration::from_millis(5) && q_delay >= Duration::from_millis(10))
+                    {
+                        PROBE_DOWN_CWND_GAIN
+                    } else {
+                        CRUISE_CWND_GAIN
+                    }
+                }
                 _ => CRUISE_CWND_GAIN,
             },
             Mode::ProbeRtt => 0.75,
@@ -672,7 +700,7 @@ impl DeliveryBbr {
             } else {
                 self.init_cwnd / 2
             };
-            let cap = base.max(8 * self.current_mtu);
+            let cap = base.max(16 * self.current_mtu);
             self.inflight_hi = Some(self.inflight_hi.map_or(cap, |prev| prev.min(cap)));
             self.inflight_hi_from_loss = true;
             return;
