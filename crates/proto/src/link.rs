@@ -131,7 +131,7 @@ impl LinkSample {
 
         // Separate true queueing congestion (send-queue stall, RTT inflation,
         // or heavy sustained tail-drop loss) from isolated random UDP loss.
-        let estimate = if severe_stall || severe_rtt || self.loss_ewma > 0.12 {
+        let estimate = if severe_stall || severe_rtt || self.loss_ewma > 0.14 {
             let target = (goodput * 0.70).max(1.0);
             self.smooth_bps.map_or(target, |prev_bps| prev_bps.min(target))
         } else if stalled {
@@ -140,35 +140,38 @@ impl LinkSample {
         } else if moderate_rtt {
             let target = (goodput * 0.85).max(1.0);
             self.smooth_bps.map_or(target, |prev_bps| prev_bps.min(target))
-        } else if self.loss_ewma > 0.08 {
+        } else if self.loss_ewma > 0.10 {
             // Sustained high loss without RTT inflation (e.g. shallow-buffer policer):
             // back off smoothly without a multiplicative death spiral to zero.
-            let factor = (1.0 - self.loss_ewma).clamp(0.60, 0.90);
+            let factor = (1.0 - self.loss_ewma).clamp(0.65, 0.90);
             let target = (goodput * factor).max(1.0);
             self.smooth_bps.map_or(target, |prev_bps| prev_bps.min(target))
         } else {
-            // Uncongested path or isolated random UDP loss: taper upward probing
-            // above 4% smoothed loss so shallow-buffer bottlenecks stabilize
-            // instead of building standing loss, while 0.5-5% random loss does
-            // not ratchet bitrate downward.
-            let probe = if self.loss_ewma <= 0.04 {
-                1.15
+            // Discount gross wire-rate ceilings ONCE by smoothed loss; `goodput`
+            // already excludes retransmissions and must not be double-discounted.
+            let net_scale = (1.0 - self.loss_ewma).max(0.5);
+            let net_window = window_bps * net_scale;
+            let net_pacing = pacing.map(|p| p * net_scale);
+            let target = if self.loss_ewma > 0.075 {
+                // Elevated-loss hold band (7.5-10%): taper probing to 1.0x goodput
+                // so shallow-buffer bottlenecks stabilize without standing loss.
+                let probe = 1.0 + 0.05 * ((0.10 - self.loss_ewma) / 0.025).clamp(0.0, 1.0);
+                (goodput * probe).min(net_window).max(1.0)
             } else {
-                1.0 + 0.15 * ((0.08 - self.loss_ewma) / 0.04).clamp(0.0, 1.0)
-            };
-            let discount = (1.0 - self.loss_ewma * 1.2).max(0.5);
-            let raw_cap = if self.loss_ewma > 0.055 {
-                // Elevated-loss hold band: avoid jumping to stale pacing/cwnd headroom.
-                (goodput * probe).min(window_bps)
-            } else {
-                // Allow app-limited VFR streams to probe past stale BBR pacing_bps
-                // up to cwnd-derived window_bps when the path is uncongested.
-                match pacing {
-                    Some(p) => p.max(goodput * probe).min(window_bps),
-                    None => window_bps.max(goodput),
+                // Uncongested path or isolated random UDP/GE loss (<=7.5%): keep
+                // probe >= 1.05 so 5% GE burst variance never spirals downward,
+                // while allowing app-limited VFR streams to probe up to net_window.
+                let probe = if self.loss_ewma <= 0.05 {
+                    1.15
+                } else {
+                    1.05 + 0.10 * ((0.075 - self.loss_ewma) / 0.025).clamp(0.0, 1.0)
+                };
+                match net_pacing {
+                    Some(p) => p.max(goodput * probe).min(net_window),
+                    None => net_window.max(goodput),
                 }
+                .max(1.0)
             };
-            let target = (raw_cap * discount).max(1.0);
             match self.smooth_bps {
                 None => target,
                 Some(prev_bps) if target > prev_bps => {
@@ -364,6 +367,59 @@ mod tests {
         assert!(
             (1_500_000.0..=3_500_000.0).contains(&send_bps),
             "expected shallow-buffer 3 Mbps bottleneck to stabilize near 3 Mbps, got {send_bps}"
+        );
+    }
+
+    #[test]
+    fn five_point_eight_percent_ge_loss_does_not_double_discount_spiral() {
+        let mut link = LinkSample::default();
+        let mut c = Counters {
+            at: Instant::now(),
+            sent: 0,
+            lost: 0,
+            bytes: 0,
+        };
+        link.update(c, 500_000, Some(6_000_000), Duration::from_millis(40), Duration::ZERO);
+
+        // Closed-loop 40 ticks (10 s) at 5.8% flat-RTT loss starting from 6 Mbps
+        // with low app-limited pacing (6 Mbps) while cwnd supports 100 Mbps:
+        // must never double-discount into a downward spiral, and must climb cleanly.
+        let mut send_bps = 6_000_000.0_f64;
+        for _ in 0..40 {
+            c.at += Duration::from_millis(250);
+            let delta_bytes = (send_bps * 0.25 / 8.0) as u64;
+            let sent_pkts = (delta_bytes / 1200).max(50);
+            let lost_pkts = (sent_pkts as f64 * 0.058).round() as u64;
+            c.sent += sent_pkts;
+            c.lost += lost_pkts;
+            c.bytes += delta_bytes;
+            let b = link
+                .update(c, 500_000, Some(6_000_000), Duration::from_millis(40), Duration::ZERO)
+                .unwrap();
+            send_bps = (b.bps as f64).min(60_000_000.0);
+        }
+        assert!(
+            send_bps >= 12_000_000.0,
+            "5.8% flat-RTT loss must not double-discount spiral even with stuck pacing; expected >=12 Mbps, got {send_bps}"
+        );
+
+        // And with healthy DeliveryBbr pacing (50 Mbps), must converge near net pacing (~47 Mbps).
+        for _ in 0..20 {
+            c.at += Duration::from_millis(250);
+            let delta_bytes = (send_bps * 0.25 / 8.0) as u64;
+            let sent_pkts = (delta_bytes / 1200).max(50);
+            let lost_pkts = (sent_pkts as f64 * 0.058).round() as u64;
+            c.sent += sent_pkts;
+            c.lost += lost_pkts;
+            c.bytes += delta_bytes;
+            let b = link
+                .update(c, 500_000, Some(50_000_000), Duration::from_millis(40), Duration::ZERO)
+                .unwrap();
+            send_bps = (b.bps as f64).min(60_000_000.0);
+        }
+        assert!(
+            send_bps >= 42_000_000.0,
+            "5.8% flat-RTT loss with 50 Mbps pacing should reach >=42 Mbps, got {send_bps}"
         );
     }
 }
