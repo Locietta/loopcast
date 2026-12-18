@@ -1,9 +1,9 @@
-//! Realistic Loopcast QUIC v3 streaming workload and telemetry collectors.
+//! Realistic Loopcast QUIC v4 streaming workload and telemetry collectors.
 //!
-//! Faithfully mirrors `crates/core/src/quic/mod.rs`, `crates/core/src/video.rs`,
-//! and `crates/core/src/decoder.rs` without requiring GPU/WGC capture hardware,
-//! while exercising the REAL `RelayServer`, `LinkSample`, `tls::build_client_config`,
-//! and `loopcast-proto` wire format end-to-end.
+//! Faithfully mirrors `crates/core/src/quic/mod.rs` and `crates/core/src/decoder.rs`
+//! without requiring GPU/WGC capture hardware, while exercising the REAL
+//! `RelayServer`, `LinkSample`, `DeliveryBbr`, `VideoSendScheduler`, `HopFecState`,
+//! `VideoReassembler`, and `loopcast-proto` v4 wire format end-to-end.
 
 use std::collections::VecDeque;
 use std::net::SocketAddr;
@@ -14,11 +14,18 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail, ensure};
 use loopcast_core::quic::tls;
 use loopcast_proto::link::{Counters, LinkSample};
+use loopcast_proto::reassembly::VideoReassembler;
+use loopcast_proto::scheduler::{
+    HopFecState, QUINN_DATAGRAM_SEND_BUF, ScheduledDatagram, SenderBlockCache, VideoSendScheduler, deduct_fec_budget,
+    video_quinn_buffer_cap,
+};
+use loopcast_proto::video_dgram::{
+    FramePacketizeMeta, LINK_FB_DATAGRAM_MAGIC, LinkFeedbackDatagram, NACK_DATAGRAM_MAGIC, NackDatagram,
+    VIDEO_DATAGRAM_MAGIC, VideoSymbolDatagram, interleave_frame_packets, packetize_frame,
+};
 use loopcast_proto::{
-    AudioCodec, AudioDatagram, AudioDatagramHeader, AudioKind, COLOR_BT709, ClientMsg, FRAME_FLAG_KEYFRAME,
-    GOP_HEADER_LEN, GOP_RESET_CODE, GopHeader, MAX_CONTROL_FRAME, PRIORITY_CONTROL, PRIORITY_VIDEO_ACTIVE,
-    PRIORITY_VIDEO_DRAINING, PROTOCOL_VERSION, ServerMsg, VIDEO_FRAME_HEADER_LEN, VideoCodec, VideoFrameHeader,
-    decode_control, encode_control,
+    AUDIO_DATAGRAM_MAGIC, AudioCodec, AudioDatagram, AudioDatagramHeader, AudioKind, COLOR_BT709, ClientMsg,
+    MAX_CONTROL_FRAME, PRIORITY_CONTROL, PROTOCOL_VERSION, ServerMsg, VideoCodec, decode_control, encode_control,
 };
 use quinn::{Connection, Endpoint, RecvStream, SendStream, VarInt};
 use tokio::sync::{Notify, mpsc};
@@ -28,17 +35,20 @@ use crate::netem::SplitMix64;
 const SHARE_ID: u64 = 1;
 const VIDEO_FPS: u32 = 60;
 const GOP_INTERVAL: Duration = Duration::from_secs(4);
-const STREAMER_PLI_COOLDOWN: Duration = Duration::from_millis(750);
+const STREAMER_PLI_COOLDOWN: Duration = Duration::from_millis(250);
 const OUTBOUND_VIDEO_QUEUE_CAP: usize = 12;
-const UPLOAD_WRITE_DEADLINE: Duration = Duration::from_millis(500);
-const MIN_UPLOAD_BACKLOG_BYTES: u64 = 128 * 1024;
-const UPLOAD_IDR_BURST_GRACE: Duration = Duration::from_millis(400);
 const DECODER_MAX_QUEUE: usize = 12;
 const DECODER_MAX_AGE: Duration = Duration::from_millis(140);
-const DECODER_OVERFLOW_PLI_COOLDOWN: Duration = Duration::from_millis(750);
+const DECODER_OVERFLOW_PLI_COOLDOWN: Duration = Duration::from_millis(250);
 const DECODER_FRAME_TIME: Duration = Duration::from_millis(2);
 const TIMELY_E2E_LIMIT_US: u64 = 500_000;
-const FRAME_PAYLOAD_MAGIC: u32 = 0x4C43_5633; // "LCV3"
+const FRAME_PAYLOAD_MAGIC: u32 = 0x4C43_5634; // "LCV4"
+
+fn fec_enabled_from_env() -> bool {
+    std::env::var("LOOPCAST_DISABLE_FEC")
+        .map(|v| v != "1" && !v.eq_ignore_ascii_case("true"))
+        .unwrap_or(true)
+}
 
 /// Returns total CPU time (kernel + user) consumed by the current process.
 pub fn process_cpu_time() -> Duration {
@@ -153,6 +163,8 @@ pub struct StreamerReport {
     pub audio_send_failures: u64,
     pub quic_sent_packets: u64,
     pub quic_lost_packets: u64,
+    pub uplink_fec_overhead_pct: f64,
+    pub uplink_nack_repairs: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -160,18 +172,20 @@ pub struct ViewerReport {
     pub name: String,
     pub is_slow: bool,
     pub decodable_frames: u64,
-    pub delivered_fps: f64,
     pub timely_goodput_mbps: f64,
     pub total_goodput_mbps: f64,
     pub late_frames_over_500ms: u64,
     pub within_100ms_pct: f64,
     pub within_150ms_pct: f64,
     pub within_250ms_pct: f64,
+    pub delivered_fps: f64,
     pub frame_drop_pct: f64,
     pub frame_latency: LatencySummary,
     pub gop_resets: u64,
     pub decoder_overflows: u64,
     pub plis_sent: u64,
+    pub fec_recovered_blocks: u32,
+    pub nacks_sent: u64,
     pub idr_recovery: LatencySummary,
     pub voice_delivery_pct: f64,
     pub voice_latency: LatencySummary,
@@ -252,67 +266,10 @@ fn connect_endpoint(cert_sha256: &str) -> Result<Endpoint> {
     tls::bind_client_endpoint("127.0.0.1:0".parse()?, client_cfg)
 }
 
-struct VideoBacklogTracker {
-    prev_udp_tx: u64,
-    prev_lost_bytes: u64,
-    prev_audio_bytes: u64,
-    estimated_buffered: u64,
-    total_net_video_tx: u64,
-}
-
-impl VideoBacklogTracker {
-    fn new(udp_tx: u64, lost_bytes: u64, audio_bytes: u64) -> Self {
-        Self {
-            prev_udp_tx: udp_tx,
-            prev_lost_bytes: lost_bytes,
-            prev_audio_bytes: audio_bytes,
-            estimated_buffered: 0,
-            total_net_video_tx: 0,
-        }
-    }
-
-    fn record_write(&mut self, bytes: u64) {
-        self.estimated_buffered = self.estimated_buffered.saturating_add(bytes);
-    }
-
-    fn sample(&mut self, udp_tx: u64, lost_bytes: u64, audio_bytes: u64) -> (u64, u64) {
-        let step_udp = udp_tx.saturating_sub(self.prev_udp_tx);
-        let step_lost = lost_bytes.saturating_sub(self.prev_lost_bytes);
-        let step_audio = audio_bytes.saturating_sub(self.prev_audio_bytes);
-        self.prev_udp_tx = udp_tx;
-        self.prev_lost_bytes = lost_bytes;
-        self.prev_audio_bytes = audio_bytes;
-        let step_net = step_udp.saturating_sub(step_lost).saturating_sub(step_audio);
-        self.total_net_video_tx = self.total_net_video_tx.saturating_add(step_net);
-        self.estimated_buffered = self.estimated_buffered.saturating_sub(step_net);
-        (self.estimated_buffered, self.total_net_video_tx)
-    }
-}
-
-fn estimate_upload_backlog_delay(
-    buffered_bytes: u64,
-    cwnd: u64,
-    pacing_bps: Option<u64>,
-    observed_tx_bps: f64,
-    rtt: Duration,
-) -> Duration {
-    if buffered_bytes <= cwnd.max(MIN_UPLOAD_BACKLOG_BYTES) {
-        return Duration::ZERO;
-    }
-    let window_bps = cwnd as f64 * 8.0 / rtt.as_secs_f64().max(0.005);
-    let rate_bps = pacing_bps
-        .filter(|&p| p > 0)
-        .map_or(window_bps, |p| (p as f64).max(window_bps))
-        .max(observed_tx_bps)
-        .max(100_000.0);
-    Duration::from_secs_f64((buffered_bytes as f64 * 8.0) / rate_bps)
-}
-
 struct OutboundFrame {
     enqueued: Instant,
     timestamp_us: i64,
     keyframe: bool,
-    gop_epoch: u64,
     data: Vec<u8>,
 }
 
@@ -322,11 +279,8 @@ struct QueueState {
 }
 
 struct OutboundVideoQueue {
-    created: Instant,
     state: Mutex<QueueState>,
-    in_flight_since_us: AtomicU64,
-    quinn_backlog_ms: AtomicU32,
-    gop_epoch: AtomicU64,
+    sched_age_ms: AtomicU32,
     closed: AtomicBool,
     notify: Notify,
 }
@@ -334,20 +288,17 @@ struct OutboundVideoQueue {
 impl OutboundVideoQueue {
     fn new() -> Arc<Self> {
         Arc::new(Self {
-            created: Instant::now(),
             state: Mutex::new(QueueState {
                 frames: VecDeque::with_capacity(OUTBOUND_VIDEO_QUEUE_CAP),
                 waiting_for_keyframe: true,
             }),
-            in_flight_since_us: AtomicU64::new(0),
-            quinn_backlog_ms: AtomicU32::new(0),
-            gop_epoch: AtomicU64::new(0),
+            sched_age_ms: AtomicU32::new(0),
             closed: AtomicBool::new(false),
             notify: Notify::new(),
         })
     }
 
-    fn push(&self, mut frame: OutboundFrame) -> bool {
+    fn push(&self, frame: OutboundFrame) -> bool {
         let mut q = self.state.lock().unwrap();
         if self.closed.load(Ordering::Acquire) {
             return false;
@@ -355,30 +306,18 @@ impl OutboundVideoQueue {
         if frame.keyframe {
             q.frames.clear();
             q.waiting_for_keyframe = false;
-            self.gop_epoch.fetch_add(1, Ordering::AcqRel);
         } else if q.waiting_for_keyframe {
             return false;
         } else if q.frames.len() >= OUTBOUND_VIDEO_QUEUE_CAP {
             q.frames.clear();
             q.waiting_for_keyframe = true;
-            self.gop_epoch.fetch_add(1, Ordering::AcqRel);
             self.notify.notify_waiters();
             return true;
         }
-        frame.gop_epoch = self.gop_epoch.load(Ordering::Acquire);
         q.frames.push_back(frame);
         drop(q);
         self.notify.notify_one();
         false
-    }
-
-    fn fail_gop(&self, epoch: u64, keyframe_requested: &AtomicBool) {
-        let mut q = self.state.lock().unwrap();
-        if self.gop_epoch.load(Ordering::Acquire) == epoch {
-            q.frames.clear();
-            q.waiting_for_keyframe = true;
-            keyframe_requested.store(true, Ordering::Release);
-        }
     }
 
     fn age(&self) -> Duration {
@@ -389,30 +328,12 @@ impl OutboundVideoQueue {
             .frames
             .front()
             .map_or(Duration::ZERO, |f| f.enqueued.elapsed());
-        let in_flight_raw = self.in_flight_since_us.load(Ordering::Acquire);
-        let in_flight = if in_flight_raw == 0 {
-            Duration::ZERO
-        } else {
-            let now_us = self.created.elapsed().as_micros().min(u64::MAX as u128) as u64;
-            Duration::from_micros(now_us.saturating_sub(in_flight_raw - 1))
-        };
-        let quinn_backlog = Duration::from_millis(u64::from(self.quinn_backlog_ms.load(Ordering::Relaxed)));
-        queued.max(in_flight).max(quinn_backlog)
+        let sched = Duration::from_millis(u64::from(self.sched_age_ms.load(Ordering::Relaxed)));
+        queued.max(sched)
     }
 
-    fn set_in_flight(&self, since: Option<Instant>) {
-        let raw = since.map_or(0, |t| {
-            let us = t
-                .saturating_duration_since(self.created)
-                .as_micros()
-                .min((u64::MAX - 1) as u128) as u64;
-            us + 1
-        });
-        self.in_flight_since_us.store(raw, Ordering::Release);
-    }
-
-    fn set_quinn_backlog(&self, delay: Duration) {
-        self.quinn_backlog_ms
+    fn set_sched_age(&self, delay: Duration) {
+        self.sched_age_ms
             .store(delay.as_millis().min(u32::MAX as u128) as u32, Ordering::Relaxed);
     }
 
@@ -421,31 +342,11 @@ impl OutboundVideoQueue {
         self.notify.notify_waiters();
     }
 
-    async fn pop(&self) -> Option<OutboundFrame> {
-        loop {
-            let notified = self.notify.notified();
-            if let Some(frame) = self.state.lock().unwrap().frames.pop_front() {
-                return Some(frame);
-            }
-            if self.closed.load(Ordering::Acquire) {
-                return None;
-            }
-            notified.await;
-        }
-    }
-
-    async fn wait_newer_keyframe(&self, current_epoch: u64) {
-        loop {
-            let notified = self.notify.notified();
-            if self.gop_epoch.load(Ordering::Acquire) > current_epoch || self.closed.load(Ordering::Acquire) {
-                return;
-            }
-            notified.await;
-        }
+    fn try_pop(&self) -> Option<OutboundFrame> {
+        self.state.lock().unwrap().frames.pop_front()
     }
 }
 
-/// Connected peer ready to begin a benchmark run.
 pub struct BenchStreamer {
     endpoint: Endpoint,
     conn: Connection,
@@ -516,7 +417,10 @@ impl BenchStreamer {
     }
 
     pub async fn run(mut self, cfg: WorkloadConfig, window: MeasureWindow) -> Result<StreamerReport> {
+        let fec_enabled = fec_enabled_from_env();
         let queue = OutboundVideoQueue::new();
+        let fec = Arc::new(Mutex::new(HopFecState::new(fec_enabled)));
+        let (nack_tx, mut nack_rx) = mpsc::unbounded_channel::<NackDatagram>();
         let keyframe_requested = Arc::new(AtomicBool::new(true));
         let downlink_target_bps = Arc::new(AtomicU32::new(0));
         let uplink_target_bps = Arc::new(AtomicU32::new(0));
@@ -535,7 +439,9 @@ impl BenchStreamer {
         let voice_sent = Arc::new(AtomicU64::new(0));
         let screen_audio_sent = Arc::new(AtomicU64::new(0));
         let audio_send_failures = Arc::new(AtomicU64::new(0));
-        let audio_tx_bytes = Arc::new(AtomicU64::new(0));
+        let uplink_nack_repairs = Arc::new(AtomicU64::new(0));
+        let uplink_src_pkts = Arc::new(AtomicU64::new(0));
+        let uplink_par_pkts = Arc::new(AtomicU64::new(0));
 
         let start_stats = self.conn.stats();
 
@@ -569,10 +475,45 @@ impl BenchStreamer {
             })
         };
 
-        // 2. Uplink 250 ms LinkSample task (exact mirror of core/quic/mod.rs:1028-1056).
+        // 2. Inbound datagram reader on streamer (uplink NACKs + relay link feedback).
+        let dgram_rx_task = {
+            let conn = self.conn.clone();
+            let fec = fec.clone();
+            let nack_tx = nack_tx.clone();
+            let stop = stop.clone();
+            tokio::spawn(async move {
+                while !stop.load(Ordering::Relaxed) {
+                    let Ok(raw) = conn.read_datagram().await else {
+                        break;
+                    };
+                    let Some(&magic) = raw.first() else { continue };
+                    let now = Instant::now();
+                    match magic {
+                        NACK_DATAGRAM_MAGIC => {
+                            if let Ok(nack) = NackDatagram::decode(&raw)
+                                && nack.share_id == SHARE_ID
+                            {
+                                let _ = nack_tx.send(nack);
+                            }
+                        }
+                        LINK_FB_DATAGRAM_MAGIC => {
+                            if let Ok(fb) = LinkFeedbackDatagram::decode(&raw)
+                                && fb.share_id == SHARE_ID
+                            {
+                                fec.lock().unwrap().on_feedback(&fb, now);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            })
+        };
+
+        // 3. Uplink 250 ms LinkSample task (exact mirror of core/quic/mod.rs).
         let uplink_task = {
             let conn = self.conn.clone();
             let queue = queue.clone();
+            let fec = fec.clone();
             let uplink_target_bps = uplink_target_bps.clone();
             let uplink_samples = uplink_samples.clone();
             let stop = stop.clone();
@@ -598,192 +539,254 @@ impl BenchStreamer {
                         st.path.rtt,
                         age,
                     ) {
-                        uplink_target_bps.store(sample.bps, Ordering::Relaxed);
+                        let loss_rate = f64::from(sample.loss_ppm) / 1_000_000.0;
+                        let congested = link.is_queueing_congested() || age >= Duration::from_millis(50);
+                        let fec_overhead = {
+                            let mut f = fec.lock().unwrap();
+                            f.on_local_path_sample(loss_rate, congested, now);
+                            f.overhead_ratio()
+                        };
+                        let video_bps = deduct_fec_budget(sample.bps, fec_overhead);
+                        if std::env::var_os("BENCH_TRACE").is_some() {
+                            let q_in = QUINN_DATAGRAM_SEND_BUF.saturating_sub(conn.datagram_send_buffer_space());
+                            eprintln!(
+                                "[trace ul] rtt={:.1}ms cwnd={}K pacing={:.1}M age={}ms q_in={}K loss={}ppm fec={:.1}% -> ul={:.1}M",
+                                st.path.rtt.as_secs_f64() * 1000.0,
+                                metrics.congestion_window / 1024,
+                                metrics.pacing_rate.unwrap_or(0) as f64 / 1e6,
+                                age.as_millis(),
+                                q_in / 1024,
+                                sample.loss_ppm,
+                                fec_overhead * 100.0,
+                                video_bps as f64 / 1e6,
+                            );
+                        }
+                        uplink_target_bps.store(video_bps, Ordering::Relaxed);
                         if window.contains(now) {
-                            uplink_samples.lock().unwrap().push(sample.bps);
+                            uplink_samples.lock().unwrap().push(video_bps);
                         }
                     }
                 }
             })
         };
 
-        // 3. GOP upload task (exact mirror of core/quic/mod.rs).
+        // 4. Protocol v4 unified DATAGRAM video upload task (exact mirror of core/quic/mod.rs).
         let upload_task = {
             let conn = self.conn.clone();
             let queue = queue.clone();
-            let keyframe_requested = keyframe_requested.clone();
+            let fec = fec.clone();
             let upload_write_resets = upload_write_resets.clone();
-            let audio_tx_bytes = audio_tx_bytes.clone();
             let app_queue_waits_us = app_queue_waits_us.clone();
             let quinn_write_waits_us = quinn_write_waits_us.clone();
+            let uplink_nack_repairs = uplink_nack_repairs.clone();
+            let uplink_src_pkts = uplink_src_pkts.clone();
+            let uplink_par_pkts = uplink_par_pkts.clone();
             tokio::spawn(async move {
-                let mut current: Option<SendStream> = None;
-                let mut gop_started = Instant::now();
-                let init_st = conn.stats();
-                let mut backlog = VideoBacklogTracker::new(
-                    init_st.udp_tx.bytes,
-                    init_st.path.lost_bytes,
-                    audio_tx_bytes.load(Ordering::Relaxed),
-                );
-                while let Some(frame) = queue.pop().await {
-                    let t_dequeue = Instant::now();
-                    let in_measure_window = window.contains(frame.enqueued);
-                    if in_measure_window {
-                        let q_us = t_dequeue.saturating_duration_since(frame.enqueued).as_micros() as u64;
-                        app_queue_waits_us.lock().unwrap().push(q_us);
-                    }
+                let mut sched = VideoSendScheduler::new(1_536 * 1024);
+                let mut cache = SenderBlockCache::new(24);
+                let mut gop_id: u32 = 0;
+                let mut frame_id: u32 = 0;
+                let mut tx_seq: u32 = 0;
+                let mut wait_spins = 0u8;
+
+                loop {
                     if conn.close_reason().is_some() || queue.closed.load(Ordering::Acquire) {
                         break;
                     }
-                    if !frame.keyframe && current.is_none() {
-                        continue;
-                    }
-                    let epoch = frame.gop_epoch;
-                    queue.set_in_flight(Some(frame.enqueued));
-                    if frame.keyframe {
-                        if let Some(mut old) = current.take() {
-                            let _ = old.set_priority(PRIORITY_VIDEO_DRAINING);
-                            let _ = old.finish();
+
+                    while let Ok(nack) = nack_rx.try_recv() {
+                        if nack.share_id != SHARE_ID || nack.remaining_deadline_ms < 15 {
+                            continue;
                         }
-                        let open = tokio::select! {
-                            biased;
-                            _ = queue.wait_newer_keyframe(epoch) => {
-                                queue.set_in_flight(None);
-                                continue;
+                        let now = Instant::now();
+                        let deadline = now + Duration::from_millis(u64::from(nack.remaining_deadline_ms));
+                        for pkt in cache.resolve_nack(&nack, 0) {
+                            if sched.push_repair(
+                                ScheduledDatagram {
+                                    frame_id: nack.frame_id,
+                                    gop_id,
+                                    keyframe: nack.keyframe,
+                                    parity: false,
+                                    enqueued: now,
+                                    deadline,
+                                    bytes: pkt,
+                                },
+                                now,
+                            ) && window.contains(now)
+                            {
+                                uplink_nack_repairs.fetch_add(1, Ordering::Relaxed);
                             }
-                            res = tokio::time::timeout(UPLOAD_WRITE_DEADLINE, conn.open_uni()) => res,
+                        }
+                    }
+
+                    while let Some(frame) = queue.try_pop() {
+                        let t_dequeue = Instant::now();
+                        let in_win = window.contains(frame.enqueued);
+                        if in_win {
+                            let q_us = t_dequeue.saturating_duration_since(frame.enqueued).as_micros() as u64;
+                            app_queue_waits_us.lock().unwrap().push(q_us);
+                        }
+                        if frame.keyframe {
+                            gop_id = gop_id.wrapping_add(1).max(1);
+                            sched.evict_older_gop(gop_id);
+                        } else if gop_id == 0 {
+                            continue;
+                        }
+                        frame_id = frame_id.wrapping_add(1).max(1);
+                        let meta = FramePacketizeMeta {
+                            streamer_id: 0,
+                            share_id: SHARE_ID,
+                            gop_id,
+                            frame_id,
+                            timestamp_us: frame.timestamp_us,
+                            codec: VideoCodec::Av1,
+                            color_flags: COLOR_BT709,
+                            width: 2560,
+                            height: 1440,
+                            fps: VIDEO_FPS as u8,
+                            keyframe: frame.keyframe,
                         };
-                        let Ok(Ok(stream)) = open else {
-                            queue.set_in_flight(None);
-                            queue.set_quinn_backlog(Duration::ZERO);
-                            if window.contains(Instant::now()) {
-                                upload_write_resets.fetch_add(1, Ordering::Relaxed);
-                            }
-                            queue.fail_gop(epoch, &keyframe_requested);
-                            if conn.close_reason().is_some() {
-                                break;
-                            }
+                        let blocks = {
+                            let mut f = fec.lock().unwrap();
+                            packetize_frame(meta, &frame.data, |k, total_blocks, depth| {
+                                f.choose_parity_m(k, total_blocks, depth, frame.keyframe)
+                            })
+                        };
+                        let Ok(blocks) = blocks else {
                             continue;
                         };
-                        let _ = stream.set_priority(PRIORITY_VIDEO_ACTIVE);
-                        gop_started = Instant::now();
-                        let st = conn.stats();
-                        backlog = VideoBacklogTracker::new(
-                            st.udp_tx.bytes,
-                            st.path.lost_bytes,
-                            audio_tx_bytes.load(Ordering::Relaxed),
-                        );
-                        current = Some(stream);
-                    }
-
-                    {
-                        let st = conn.stats();
-                        let metrics = conn.congestion_state().metrics();
-                        let (quinn_buffered, net_video_tx) = backlog.sample(
-                            st.udp_tx.bytes,
-                            st.path.lost_bytes,
-                            audio_tx_bytes.load(Ordering::Relaxed),
-                        );
-                        let gop_elapsed = gop_started.elapsed();
-                        let quinn_delay = if gop_elapsed < UPLOAD_IDR_BURST_GRACE {
-                            Duration::ZERO
+                        let cached_sources: Vec<Vec<_>> = blocks.iter().map(|b| b.sources.clone()).collect();
+                        cache.insert_frame(frame_id, cached_sources);
+                        let ttl = if frame.keyframe {
+                            Duration::from_millis(320)
                         } else {
-                            let observed_tx_bps = net_video_tx as f64 * 8.0 / gop_elapsed.as_secs_f64().max(0.01);
-                            estimate_upload_backlog_delay(
-                                quinn_buffered,
-                                metrics.congestion_window,
-                                metrics.pacing_rate,
-                                observed_tx_bps,
-                                st.path.rtt,
-                            )
+                            Duration::from_millis(200)
                         };
-                        queue.set_quinn_backlog(quinn_delay);
-                    }
-
-                    let mut hdr = Vec::with_capacity(GOP_HEADER_LEN + VIDEO_FRAME_HEADER_LEN);
-                    if frame.keyframe {
-                        hdr.extend_from_slice(
-                            &GopHeader {
-                                streamer_id: 0,
-                                share_id: SHARE_ID,
-                                gop_id: epoch,
-                                codec: VideoCodec::Av1,
-                                width: 2560,
-                                height: 1440,
-                                fps: VIDEO_FPS as u16,
-                                flags: 0,
-                                color_flags: COLOR_BT709,
-                            }
-                            .encode(),
-                        );
-                    }
-                    hdr.extend_from_slice(
-                        &VideoFrameHeader {
-                            timestamp_us: frame.timestamp_us,
-                            flags: if frame.keyframe { FRAME_FLAG_KEYFRAME } else { 0 },
-                            payload_len: frame.data.len() as u32,
-                        }
-                        .encode(),
-                    );
-                    let write_bytes = (hdr.len() + frame.data.len()) as u64;
-                    let mut chunks = [hdr.into(), frame.data.into()];
-
-                    let Some(stream) = current.as_mut() else {
-                        queue.set_in_flight(None);
-                        continue;
-                    };
-                    let remaining = UPLOAD_WRITE_DEADLINE.saturating_sub(frame.enqueued.elapsed());
-                    let written = if remaining.is_zero() {
-                        false
-                    } else {
-                        tokio::select! {
-                            biased;
-                            _ = queue.wait_newer_keyframe(epoch) => false,
-                            res = tokio::time::timeout(remaining, async {
-                                let mut slice = chunks.as_mut_slice();
-                                while !slice.is_empty() {
-                                    let w = stream.write_chunks(slice).await?;
-                                    slice = &mut slice[w.chunks..];
+                        let deadline = frame.enqueued + ttl;
+                        let pkts = interleave_frame_packets(&blocks, 0);
+                        for (is_parity, raw) in pkts {
+                            if in_win {
+                                if is_parity {
+                                    uplink_par_pkts.fetch_add(1, Ordering::Relaxed);
+                                } else {
+                                    uplink_src_pkts.fetch_add(1, Ordering::Relaxed);
                                 }
-                                Ok::<(), quinn::WriteError>(())
-                            }) => matches!(res, Ok(Ok(()))),
+                            }
+                            if !sched.push_video(
+                                ScheduledDatagram {
+                                    frame_id,
+                                    gop_id,
+                                    keyframe: frame.keyframe,
+                                    parity: is_parity,
+                                    enqueued: frame.enqueued,
+                                    deadline,
+                                    bytes: raw,
+                                },
+                                t_dequeue,
+                            ) && in_win
+                            {
+                                upload_write_resets.fetch_add(1, Ordering::Relaxed);
+                            }
                         }
-                    };
-                    queue.set_in_flight(None);
-                    if written {
-                        if in_measure_window {
-                            let w_us = Instant::now().saturating_duration_since(t_dequeue).as_micros() as u64;
-                            quinn_write_waits_us.lock().unwrap().push(w_us);
-                        }
-                        backlog.record_write(write_bytes);
-                    } else {
-                        let _ = stream.reset(GOP_RESET_CODE.into());
-                        current = None;
-                        queue.set_quinn_backlog(Duration::ZERO);
-                        if window.contains(Instant::now()) {
-                            upload_write_resets.fetch_add(1, Ordering::Relaxed);
-                        }
-                        queue.fail_gop(epoch, &keyframe_requested);
-                        if conn.close_reason().is_some() {
+                    }
+
+                    let now = Instant::now();
+                    let metrics = conn.congestion_state().metrics();
+                    let cap = video_quinn_buffer_cap(metrics.congestion_window, metrics.pacing_rate);
+                    let mut queued_in_quinn = QUINN_DATAGRAM_SEND_BUF.saturating_sub(conn.datagram_send_buffer_space());
+                    let mut sent_any = false;
+                    let mut waiting_for_space = false;
+                    let mut burst = 0usize;
+
+                    while burst < 256 {
+                        if sched.is_empty() {
                             break;
                         }
+                        if queued_in_quinn + 1156 > cap {
+                            waiting_for_space = true;
+                            break;
+                        }
+                        let Some(pkt) = sched.pop_next(now) else {
+                            break;
+                        };
+                        let len = pkt.bytes.len();
+                        let pkt_enq = pkt.enqueued;
+                        tx_seq = tx_seq.wrapping_add(1);
+                        let wire = VideoSymbolDatagram::stamp_tx_seq(pkt.bytes, tx_seq);
+                        if conn.send_datagram(wire).is_err() {
+                            if conn.close_reason().is_some() {
+                                queue.set_sched_age(Duration::ZERO);
+                                return;
+                            }
+                            waiting_for_space = true;
+                            break;
+                        }
+                        if window.contains(pkt_enq) && !pkt.parity {
+                            let w_us = now.saturating_duration_since(pkt_enq).as_micros() as u64;
+                            quinn_write_waits_us.lock().unwrap().push(w_us);
+                        }
+                        queued_in_quinn += len;
+                        sent_any = true;
+                        burst += 1;
+                    }
+                    queue.set_sched_age(sched.queue_age(now));
+
+                    if waiting_for_space {
+                        if sent_any || wait_spins < 4 {
+                            wait_spins = if sent_any { 0 } else { wait_spins + 1 };
+                            tokio::task::yield_now().await;
+                        } else {
+                            tokio::time::sleep(Duration::from_millis(1)).await;
+                        }
+                    } else if sent_any {
+                        wait_spins = 0;
+                        tokio::task::yield_now().await;
+                    } else {
+                        wait_spins = 0;
+                        let notified = queue.notify.notified();
+                        if !queue.state.lock().unwrap().frames.is_empty() {
+                            continue;
+                        }
+                        tokio::select! {
+                            _ = notified => {}
+                            Some(nack) = nack_rx.recv() => {
+                                if nack.share_id == SHARE_ID && nack.remaining_deadline_ms >= 15 {
+                                    let now = Instant::now();
+                                    let deadline = now + Duration::from_millis(u64::from(nack.remaining_deadline_ms));
+                                    for pkt in cache.resolve_nack(&nack, 0) {
+                                        if sched.push_repair(
+                                            ScheduledDatagram {
+                                                frame_id: nack.frame_id,
+                                                gop_id,
+                                                keyframe: nack.keyframe,
+                                                parity: false,
+                                                enqueued: now,
+                                                deadline,
+                                                bytes: pkt,
+                                            },
+                                            now,
+                                        ) && window.contains(now)
+                                        {
+                                            uplink_nack_repairs.fetch_add(1, Ordering::Relaxed);
+                                        }
+                                    }
+                                }
+                            }
+                            _ = tokio::time::sleep(Duration::from_millis(20)) => {}
+                        }
                     }
                 }
-                queue.set_quinn_backlog(Duration::ZERO);
-                if let Some(mut old) = current {
-                    let _ = old.reset(GOP_RESET_CODE.into());
-                }
+                queue.set_sched_age(Duration::ZERO);
             })
         };
 
-        // 4. 10 ms Opus voice + screen-audio datagram generator.
+        // 5. 10 ms Opus voice + screen-audio datagram generator (direct high-priority admission).
         let audio_task = {
             let conn = self.conn.clone();
             let stop = stop.clone();
             let voice_sent = voice_sent.clone();
             let screen_audio_sent = screen_audio_sent.clone();
             let audio_send_failures = audio_send_failures.clone();
-            let audio_tx_bytes = audio_tx_bytes.clone();
             tokio::spawn(async move {
                 let voice_seq = AtomicU16::new(0);
                 let screen_seq = AtomicU16::new(0);
@@ -803,7 +806,6 @@ impl BenchStreamer {
                     let ts_ms = (send_us / 1000) as u32;
                     let in_window = window.contains_us(send_us);
 
-                    // 10 ms Opus voice (60 B payload).
                     let mut v_payload = vec![0x55u8; 60];
                     v_payload[..8].copy_from_slice(&send_us.to_le_bytes());
                     let v_pkt = AudioDatagram {
@@ -819,9 +821,7 @@ impl BenchStreamer {
                         payload: v_payload.into(),
                     };
                     if let Ok(wire) = v_pkt.encode() {
-                        let wire_len = wire.len() as u64;
                         if conn.send_datagram(wire).is_ok() {
-                            audio_tx_bytes.fetch_add(wire_len, Ordering::Relaxed);
                             if in_window {
                                 voice_sent.fetch_add(1, Ordering::Relaxed);
                             }
@@ -830,7 +830,6 @@ impl BenchStreamer {
                         }
                     }
 
-                    // 10 ms stereo Opus screen-audio (160 B payload).
                     let mut s_payload = vec![0xAAu8; 160];
                     s_payload[..8].copy_from_slice(&send_us.to_le_bytes());
                     let s_pkt = AudioDatagram {
@@ -846,9 +845,7 @@ impl BenchStreamer {
                         payload: s_payload.into(),
                     };
                     if let Ok(wire) = s_pkt.encode() {
-                        let wire_len = wire.len() as u64;
                         if conn.send_datagram(wire).is_ok() {
-                            audio_tx_bytes.fetch_add(wire_len, Ordering::Relaxed);
                             if in_window {
                                 screen_audio_sent.fetch_add(1, Ordering::Relaxed);
                             }
@@ -862,7 +859,7 @@ impl BenchStreamer {
             })
         };
 
-        // 5. Bursty 60 fps synthetic video encoder loop.
+        // 6. Bursty 60 fps synthetic video encoder loop.
         let mut rng = SplitMix64::new(cfg.seed);
         let gen_start = Instant::now();
         let mut frame_seq = 0u64;
@@ -882,7 +879,6 @@ impl BenchStreamer {
                 break;
             }
 
-            // Closed-loop bitrate update matching QuicVideoSink::target_bitrate().
             if let Some(fixed) = cfg.fixed_bitrate_bps {
                 active_bps = fixed;
             } else {
@@ -903,7 +899,6 @@ impl BenchStreamer {
                 last_target_sample = t_gen;
             }
 
-            // Determine keyframe: initial frame, 4s periodic GOP, or PLI with 750ms cooldown.
             let periodic_idr = last_keyframe_at.is_none_or(|t| t_gen.duration_since(t) >= GOP_INTERVAL);
             let pli_ready = last_pli_honored.is_none_or(|t| t_gen.duration_since(t) >= STREAMER_PLI_COOLDOWN);
             let pli_idr = pli_ready && keyframe_requested.swap(false, Ordering::AcqRel);
@@ -915,13 +910,10 @@ impl BenchStreamer {
                 }
             }
 
-            // Realistic bursty frame sizing preserving exact mean = active_bps.
             let avg_frame_bytes = (f64::from(active_bps) / 8.0) / f64::from(VIDEO_FPS);
             let bytes = if is_keyframe {
                 (avg_frame_bytes * 6.5).clamp(4_000.0, 1_500_000.0) as usize
             } else {
-                // Every 90 frames (1.5s), simulate a 12-frame high-motion burst (1.45x)
-                // balanced by 0.92x calm frames so long-run average equals 1.0x target.
                 let phase = frame_seq % 90;
                 let burst_mult = if phase < 12 { 1.45 } else { 0.92 };
                 let jitter_mult = 0.85 + rng.next_f64() * 0.30;
@@ -949,7 +941,6 @@ impl BenchStreamer {
                 enqueued: t_gen,
                 timestamp_us: ts_us,
                 keyframe: is_keyframe,
-                gop_epoch: 0,
                 data,
             });
             if overflow {
@@ -961,8 +952,7 @@ impl BenchStreamer {
             frame_seq += 1;
         }
 
-        // Allow in-flight packets generated near window.end to drain (up to timely limit + margin).
-        tokio::time::sleep(Duration::from_millis(550)).await;
+        tokio::time::sleep(Duration::from_millis(400)).await;
         let end_stats = self.conn.stats();
         stop.store(true, Ordering::Release);
         queue.close();
@@ -981,6 +971,7 @@ impl BenchStreamer {
         )
         .await;
         ctrl_task.abort();
+        dgram_rx_task.abort();
         uplink_task.abort();
         upload_task.abort();
         audio_task.abort();
@@ -993,6 +984,13 @@ impl BenchStreamer {
         let eff_vec = effective_samples.lock().unwrap().clone();
         let app_q_vec = app_queue_waits_us.lock().unwrap().clone();
         let quinn_w_vec = quinn_write_waits_us.lock().unwrap().clone();
+        let src_p = uplink_src_pkts.load(Ordering::Relaxed);
+        let par_p = uplink_par_pkts.load(Ordering::Relaxed);
+        let fec_pct = if src_p > 0 {
+            par_p as f64 * 100.0 / src_p as f64
+        } else {
+            0.0
+        };
 
         Ok(StreamerReport {
             frames_generated: frames_generated.load(Ordering::Relaxed),
@@ -1016,6 +1014,8 @@ impl BenchStreamer {
                 .path
                 .lost_packets
                 .saturating_sub(start_stats.path.lost_packets),
+            uplink_fec_overhead_pct: fec_pct,
+            uplink_nack_repairs: uplink_nack_repairs.load(Ordering::Relaxed),
         })
     }
 }
@@ -1069,6 +1069,8 @@ struct ViewerMetrics {
     gop_resets: u64,
     decoder_overflows: u64,
     plis_sent: u64,
+    fec_recovered_blocks: u32,
+    nacks_sent: u64,
     gap_started_at: Option<Instant>,
     idr_recoveries_us: Vec<u64>,
     voice_received: u64,
@@ -1088,6 +1090,8 @@ impl ViewerMetrics {
             gop_resets: 0,
             decoder_overflows: 0,
             plis_sent: 0,
+            fec_recovered_blocks: 0,
+            nacks_sent: 0,
             gap_started_at: None,
             idr_recoveries_us: Vec::new(),
             voice_received: 0,
@@ -1196,9 +1200,8 @@ impl BenchViewer {
     }
 
     async fn run_inner(mut self, window: MeasureWindow, stop: Arc<AtomicBool>) -> Result<ViewerRawResult> {
+        let enable_nack = fec_enabled_from_env();
         let metrics = Arc::new(Mutex::new(ViewerMetrics::new()));
-        let latest_gop = Arc::new(AtomicU64::new(0));
-        let superseded = Arc::new(Notify::new());
         let decoder = Arc::new(Mutex::new(SimDecoderQueue::new()));
         let decoder_notify = Arc::new(Notify::new());
         let (pli_tx, mut pli_rx) = mpsc::unbounded_channel::<ClientMsg>();
@@ -1225,7 +1228,6 @@ impl BenchViewer {
             })
         };
 
-        // Control writer task for PLI messages.
         let ctrl_writer = {
             let mut ctrl_tx = self.ctrl_tx;
             tokio::spawn(async move {
@@ -1237,7 +1239,6 @@ impl BenchViewer {
             })
         };
 
-        // Drain inbound control messages so stream flow control stays open.
         let ctrl_reader = {
             let stop = stop.clone();
             tokio::spawn(async move {
@@ -1249,7 +1250,6 @@ impl BenchViewer {
             })
         };
 
-        // Simulated hardware decoder consumer (~2 ms per frame).
         let decoder_task = {
             let decoder = decoder.clone();
             let decoder_notify = decoder_notify.clone();
@@ -1272,200 +1272,165 @@ impl BenchViewer {
             })
         };
 
-        // Audio datagram receiver.
-        let audio_task = {
+        // Unified Protocol v4 datagram receiver (audio + video symbols + 5 ms NACK/feedback maintenance).
+        let dgram_task = {
             let conn = self.conn.clone();
             let metrics = metrics.clone();
-            let streamer_id = self.streamer_id;
-            let stop = stop.clone();
-            tokio::spawn(async move {
-                while !stop.load(Ordering::Relaxed) {
-                    let Ok(raw) = conn.read_datagram().await else {
-                        break;
-                    };
-                    let now = Instant::now();
-                    let Ok(pkt) = AudioDatagram::decode(raw) else {
-                        continue;
-                    };
-                    if pkt.header.sender_id != streamer_id || pkt.payload.len() < 8 {
-                        continue;
-                    }
-                    let send_us = u64::from_le_bytes(pkt.payload[..8].try_into().unwrap());
-                    if !window.contains_us(send_us) {
-                        continue;
-                    }
-                    let now_us = now.saturating_duration_since(window.epoch).as_micros() as u64;
-                    let lat_us = now_us.saturating_sub(send_us);
-                    let mut m = metrics.lock().unwrap();
-                    match pkt.header.kind {
-                        AudioKind::Voice => {
-                            m.voice_received += 1;
-                            m.voice_latencies_us.push(lat_us);
-                        }
-                        AudioKind::ScreenAudio => {
-                            m.screen_audio_received += 1;
-                            m.screen_audio_latencies_us.push(lat_us);
-                        }
-                    }
-                }
-            })
-        };
-
-        // Inbound video GOP uni-stream acceptor (exact mirror of core/quic/mod.rs:1466-1550).
-        let video_task = {
-            let conn = self.conn.clone();
-            let metrics = metrics.clone();
-            let latest_gop = latest_gop.clone();
-            let superseded = superseded.clone();
             let decoder = decoder.clone();
             let decoder_notify = decoder_notify.clone();
             let request_pli = request_pli.clone();
             let streamer_id = self.streamer_id;
+            let name_clone = self.name.clone();
             let stop = stop.clone();
             tokio::spawn(async move {
+                let mut reassembler = VideoReassembler::new(streamer_id, SHARE_ID, Instant::now());
+                let mut last_frame_seq: Option<u64> = None;
+                let mut timer = tokio::time::interval(Duration::from_millis(5));
+                timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+                let deliver = |frames: Vec<loopcast_proto::reassembly::ReassembledFrame>,
+                               now: Instant,
+                               last_seq: &mut Option<u64>,
+                               reassembler: &mut VideoReassembler| {
+                    for frame in frames {
+                        let data = &frame.data;
+                        if data.len() < 16 {
+                            continue;
+                        }
+                        let seq = u64::from_le_bytes(data[0..8].try_into().unwrap());
+                        let exp_len = u32::from_le_bytes(data[8..12].try_into().unwrap()) as usize;
+                        let magic = u32::from_le_bytes(data[12..16].try_into().unwrap());
+                        if exp_len != data.len() || magic != FRAME_PAYLOAD_MAGIC {
+                            continue;
+                        }
+                        if last_seq.is_some_and(|prev| seq <= prev) {
+                            continue;
+                        }
+                        *last_seq = Some(seq);
+
+                        let accepted = decoder
+                            .lock()
+                            .unwrap()
+                            .push(now, u64::from(frame.gop_id), frame.keyframe);
+                        if !accepted {
+                            reassembler.invalidate_chain();
+                            let mut m = metrics.lock().unwrap();
+                            if window.contains(now) {
+                                m.decoder_overflows += 1;
+                                m.gop_resets += 1;
+                            }
+                            m.note_gap(now, window);
+                            drop(m);
+                            request_pli();
+                            break;
+                        }
+                        decoder_notify.notify_one();
+
+                        let gen_us = frame.timestamp_us.max(0) as u64;
+                        if window.contains_us(gen_us) {
+                            let now_us = now.saturating_duration_since(window.epoch).as_micros() as u64;
+                            let lat_us = now_us.saturating_sub(gen_us);
+                            let mut m = metrics.lock().unwrap();
+                            m.decodable_frames += 1;
+                            m.total_goodput_bytes += data.len() as u64;
+                            m.frame_latencies_us.push(lat_us);
+                            if lat_us > TIMELY_E2E_LIMIT_US {
+                                m.late_frames += 1;
+                            } else {
+                                m.timely_goodput_bytes += data.len() as u64;
+                            }
+                            if frame.keyframe
+                                && let Some(gap_start) = m.gap_started_at.take()
+                            {
+                                let rec_us = now.saturating_duration_since(gap_start).as_micros() as u64;
+                                m.idr_recoveries_us.push(rec_us);
+                            }
+                        }
+                    }
+                };
+
                 while !stop.load(Ordering::Relaxed) {
-                    let Ok(mut recv) = conn.accept_uni().await else {
-                        break;
-                    };
-                    let metrics = metrics.clone();
-                    let latest_gop = latest_gop.clone();
-                    let superseded = superseded.clone();
-                    let decoder = decoder.clone();
-                    let decoder_notify = decoder_notify.clone();
-                    let request_pli = request_pli.clone();
-                    let stop = stop.clone();
-                    tokio::spawn(async move {
-                        let mut hdr_buf = [0u8; GOP_HEADER_LEN];
-                        if recv.read_exact(&mut hdr_buf).await.is_err() {
-                            return;
-                        }
-                        let Ok(gop) = GopHeader::decode(&hdr_buf) else {
-                            return;
-                        };
-                        if gop.streamer_id != streamer_id || gop.share_id != SHARE_ID {
-                            let _ = recv.stop(GOP_RESET_CODE.into());
-                            return;
-                        }
-                        if latest_gop.fetch_max(gop.gop_id, Ordering::AcqRel) >= gop.gop_id {
-                            let _ = recv.stop(GOP_RESET_CODE.into());
-                            return;
-                        }
-                        superseded.notify_waiters();
-
-                        let mut first = true;
-                        let mut last_frame_seq: Option<u64> = None;
-                        let mut read_buf = Vec::<u8>::with_capacity(64 * 1024);
-                        loop {
-                            if stop.load(Ordering::Relaxed) {
-                                break;
-                            }
-                            let sup = superseded.notified();
-                            if latest_gop.load(Ordering::Acquire) != gop.gop_id {
-                                let _ = recv.stop(GOP_RESET_CODE.into());
-                                break;
-                            }
-                            let frame = tokio::select! {
-                                biased;
-                                _ = sup => {
-                                    let _ = recv.stop(GOP_RESET_CODE.into());
-                                    break;
-                                }
-                                res = read_video_frame(&mut recv, &mut read_buf) => res,
-                            };
-                            let (fhdr, data) = match frame {
-                                Ok(Some(f)) => f,
-                                Ok(None) => break,
-                                Err(_) => {
-                                    // Match core/quic/mod.rs:1696: do not send a viewer PLI on
-                                    // stream Reset (relay already initiates PLI on overflow, and
-                                    // normal 4s GOP handovers reset the outgoing stream).
-                                    if latest_gop.load(Ordering::Acquire) == gop.gop_id {
-                                        let now = Instant::now();
-                                        let mut m = metrics.lock().unwrap();
-                                        if window.contains(now) {
-                                            m.gop_resets += 1;
-                                        }
-                                        m.note_gap(now, window);
-                                    }
-                                    break;
-                                }
-                            };
+                    tokio::select! {
+                        raw = conn.read_datagram() => {
+                            let Ok(raw) = raw else { break };
+                            let Some(&magic) = raw.first() else { continue };
                             let now = Instant::now();
-                            if first && !fhdr.is_keyframe() {
-                                let _ = recv.stop(GOP_RESET_CODE.into());
-                                let mut m = metrics.lock().unwrap();
-                                if window.contains(now) {
-                                    m.gop_resets += 1;
+                            match magic {
+                                AUDIO_DATAGRAM_MAGIC => {
+                                    let Ok(pkt) = AudioDatagram::decode(raw) else { continue };
+                                    if pkt.header.sender_id != streamer_id || pkt.payload.len() < 8 {
+                                        continue;
+                                    }
+                                    let send_us = u64::from_le_bytes(pkt.payload[..8].try_into().unwrap());
+                                    if !window.contains_us(send_us) {
+                                        continue;
+                                    }
+                                    let now_us = now.saturating_duration_since(window.epoch).as_micros() as u64;
+                                    let lat_us = now_us.saturating_sub(send_us);
+                                    let mut m = metrics.lock().unwrap();
+                                    match pkt.header.kind {
+                                        AudioKind::Voice => {
+                                            m.voice_received += 1;
+                                            m.voice_latencies_us.push(lat_us);
+                                        }
+                                        AudioKind::ScreenAudio => {
+                                            m.screen_audio_received += 1;
+                                            m.screen_audio_latencies_us.push(lat_us);
+                                        }
+                                    }
                                 }
-                                m.note_gap(now, window);
-                                drop(m);
-                                request_pli();
-                                break;
-                            }
-                            first = false;
-
-                            // Validate payload integrity & strictly increasing frame_seq within GOP.
-                            if data.len() < 16 {
-                                continue;
-                            }
-                            let seq = u64::from_le_bytes(data[0..8].try_into().unwrap());
-                            let exp_len = u32::from_le_bytes(data[8..12].try_into().unwrap()) as usize;
-                            let magic = u32::from_le_bytes(data[12..16].try_into().unwrap());
-                            if exp_len != data.len() || magic != FRAME_PAYLOAD_MAGIC {
-                                continue;
-                            }
-                            if last_frame_seq.is_some_and(|prev| seq <= prev) {
-                                continue;
-                            }
-                            last_frame_seq = Some(seq);
-
-                            if latest_gop.load(Ordering::Acquire) != gop.gop_id {
-                                let _ = recv.stop(GOP_RESET_CODE.into());
-                                break;
-                            }
-
-                            let accepted = decoder.lock().unwrap().push(now, gop.gop_id, fhdr.is_keyframe());
-                            if !accepted {
-                                let _ = recv.stop(GOP_RESET_CODE.into());
-                                let mut m = metrics.lock().unwrap();
-                                if window.contains(now) {
-                                    m.decoder_overflows += 1;
-                                    m.gop_resets += 1;
+                                VIDEO_DATAGRAM_MAGIC => {
+                                    if let Ok(pkt) = VideoSymbolDatagram::decode(raw) {
+                                        let ready = reassembler.on_datagram(pkt, now);
+                                        if !ready.is_empty() {
+                                            deliver(ready, now, &mut last_frame_seq, &mut reassembler);
+                                        }
+                                    }
                                 }
-                                m.note_gap(now, window);
-                                drop(m);
-                                request_pli();
-                                break;
-                            }
-                            decoder_notify.notify_one();
-
-                            let gen_us = fhdr.timestamp_us.max(0) as u64;
-                            if window.contains_us(gen_us) {
-                                let now_us = now.saturating_duration_since(window.epoch).as_micros() as u64;
-                                let lat_us = now_us.saturating_sub(gen_us);
-                                let mut m = metrics.lock().unwrap();
-                                m.decodable_frames += 1;
-                                m.total_goodput_bytes += data.len() as u64;
-                                m.frame_latencies_us.push(lat_us);
-                                if lat_us > TIMELY_E2E_LIMIT_US {
-                                    m.late_frames += 1;
-                                } else {
-                                    m.timely_goodput_bytes += data.len() as u64;
-                                }
-                                if fhdr.is_keyframe()
-                                    && let Some(gap_start) = m.gap_started_at.take()
-                                {
-                                    let rec_us = now.saturating_duration_since(gap_start).as_micros() as u64;
-                                    m.idr_recoveries_us.push(rec_us);
-                                }
+                                _ => {}
                             }
                         }
-                    });
+                        _ = timer.tick() => {
+                            let now = Instant::now();
+                            let rtt = conn.stats().path.rtt;
+                            let actions = reassembler.poll_maintenance(now, rtt, enable_nack);
+                            for nack in actions.nacks {
+                                let _ = conn.send_datagram(nack.encode());
+                            }
+                            if let Some(fb) = actions.feedback {
+                                let _ = conn.send_datagram(fb.encode());
+                            }
+                            if actions.expired_frames > 0 && window.contains(now) {
+                                if std::env::var_os("BENCH_TRACE").is_some() {
+                                    eprintln!(
+                                        "[trace viewer {}] expired={} chain={} rtt={:.1}ms fec_rec={} nacks={}",
+                                        name_clone,
+                                        actions.expired_frames,
+                                        reassembler.is_chain_valid(),
+                                        rtt.as_secs_f64() * 1000.0,
+                                        reassembler.fec_recovered_blocks,
+                                        reassembler.nacks_sent,
+                                    );
+                                }
+                                let mut m = metrics.lock().unwrap();
+                                m.gop_resets += u64::from(actions.expired_frames);
+                                m.note_gap(now, window);
+                            }
+                            if actions.request_keyframe {
+                                request_pli();
+                            }
+                            if !actions.ready_frames.is_empty() {
+                                deliver(actions.ready_frames, now, &mut last_frame_seq, &mut reassembler);
+                            }
+                            let mut m = metrics.lock().unwrap();
+                            m.fec_recovered_blocks = reassembler.fec_recovered_blocks;
+                            m.nacks_sent = reassembler.nacks_sent;
+                        }
+                    }
                 }
             })
         };
 
-        // Wait until stop signal after measurement window ends.
         while !stop.load(Ordering::Relaxed) {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
@@ -1473,8 +1438,7 @@ impl BenchViewer {
         ctrl_writer.abort();
         ctrl_reader.abort();
         decoder_task.abort();
-        audio_task.abort();
-        video_task.abort();
+        dgram_task.abort();
         self.conn.close(VarInt::from_u32(0), b"bench done");
         self.endpoint.close(VarInt::from_u32(0), b"bench done");
 
@@ -1490,6 +1454,8 @@ impl BenchViewer {
             gop_resets: m.gop_resets,
             decoder_overflows: m.decoder_overflows,
             plis_sent: m.plis_sent,
+            fec_recovered_blocks: m.fec_recovered_blocks,
+            nacks_sent: m.nacks_sent,
             idr_recoveries_us: m.idr_recoveries_us.clone(),
             voice_received: m.voice_received,
             voice_latencies_us: m.voice_latencies_us.clone(),
@@ -1510,6 +1476,8 @@ pub struct ViewerRawResult {
     pub gop_resets: u64,
     pub decoder_overflows: u64,
     pub plis_sent: u64,
+    pub fec_recovered_blocks: u32,
+    pub nacks_sent: u64,
     pub idr_recoveries_us: Vec<u64>,
     pub voice_received: u64,
     pub voice_latencies_us: Vec<u64>,
@@ -1543,37 +1511,13 @@ impl ViewerRawResult {
             gop_resets: self.gop_resets,
             decoder_overflows: self.decoder_overflows,
             plis_sent: self.plis_sent,
+            fec_recovered_blocks: self.fec_recovered_blocks,
+            nacks_sent: self.nacks_sent,
             idr_recovery: LatencySummary::from_us(self.idr_recoveries_us),
             voice_delivery_pct: (self.voice_received as f64) * 100.0 / (voice_sent as f64),
             voice_latency: LatencySummary::from_us(self.voice_latencies_us),
             screen_audio_delivery_pct: (self.screen_audio_received as f64) * 100.0 / (screen_sent as f64),
             screen_audio_latency: LatencySummary::from_us(self.screen_audio_latencies_us),
-        }
-    }
-}
-
-async fn read_video_frame(recv: &mut RecvStream, buf: &mut Vec<u8>) -> Result<Option<(VideoFrameHeader, Vec<u8>)>> {
-    loop {
-        if buf.len() >= VIDEO_FRAME_HEADER_LEN {
-            let header = VideoFrameHeader::decode(&buf[..VIDEO_FRAME_HEADER_LEN])?;
-            let total = VIDEO_FRAME_HEADER_LEN + header.payload_len as usize;
-            if buf.len() >= total {
-                let tail = buf.split_off(total);
-                let mut packet = std::mem::replace(buf, tail);
-                packet.drain(..VIDEO_FRAME_HEADER_LEN);
-                return Ok(Some((header, packet)));
-            }
-            let need = (total - buf.len()).min(256 * 1024);
-            buf.reserve(need);
-        }
-        match recv.read_chunk(usize::MAX, true).await? {
-            Some(chunk) => buf.extend_from_slice(&chunk.bytes),
-            None => {
-                if buf.is_empty() {
-                    return Ok(None);
-                }
-                bail!("truncated video frame ({} trailing bytes)", buf.len());
-            }
         }
     }
 }

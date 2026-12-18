@@ -1,5 +1,5 @@
-//! Exercise the v3 wire protocol independently of hardware availability.
-//! A normal QuicSession consumes incoming streams in its hardware player.
+//! Exercise the v4 wire protocol independently of hardware availability.
+//! A normal QuicSession consumes incoming datagrams in its hardware player.
 
 use std::net::SocketAddr;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -7,9 +7,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, bail, ensure};
 use loopcast_core::quic::opus::{FRAME_SAMPLES, OpusAudioDecoder, OpusAudioEncoder, SAMPLE_RATE};
 use loopcast_core::quic::{RelayEndpoint, tls};
+use loopcast_proto::reassembly::VideoReassembler;
+use loopcast_proto::video_dgram::{FramePacketizeMeta, VideoSymbolDatagram, interleave_frame_packets, packetize_frame};
 use loopcast_proto::{
-    AudioCodec, AudioDatagram, AudioDatagramHeader, AudioKind, COLOR_BT709, ClientMsg, FRAME_FLAG_KEYFRAME, GopHeader,
-    MAX_CONTROL_FRAME, PROTOCOL_VERSION, ServerMsg, VideoCodec, VideoFrameHeader, decode_control, encode_control,
+    AudioCodec, AudioDatagram, AudioDatagramHeader, AudioKind, COLOR_BT709, ClientMsg, MAX_CONTROL_FRAME,
+    PROTOCOL_VERSION, ServerMsg, VideoCodec, decode_control, encode_control,
 };
 use quinn::{Connection, Endpoint, RecvStream, SendStream};
 use tokio::time::timeout;
@@ -102,7 +104,7 @@ async fn check(server: &str, room: &str, pin: Option<&str>) -> Result<()> {
     } = host
         .next()
         .await
-        .context("等待共享端 Welcome 失败，请检查中继是否支持协议 v3")?
+        .context("等待共享端 Welcome 失败，请检查中继是否支持协议 v4")?
     else {
         bail!("共享端未收到中继 Welcome");
     };
@@ -179,8 +181,8 @@ async fn check(server: &str, room: &str, pin: Option<&str>) -> Result<()> {
     println!("10 ms Opus 语音收发与解码通过");
     timeout(Duration::from_secs(5), video(&host.conn, &viewer.conn, host_id, codec))
         .await
-        .context("等待视频 GOP 超时")??;
-    println!("合成 GOP 转发通过");
+        .context("等待视频帧超时")??;
+    println!("合成视频数据报 + 逐跳 RS 恢复转发通过");
 
     viewer.send(watch(false)).await?;
     ensure!(
@@ -239,34 +241,43 @@ async fn audio(host: &Connection, viewer: &Connection, host_id: u32) -> Result<(
 }
 
 async fn video(host: &Connection, viewer: &Connection, host_id: u32, codec: VideoCodec) -> Result<()> {
-    let mut gop = GopHeader {
-        streamer_id: 0,
-        gop_id: 1,
-        share_id: 1,
-        color_flags: COLOR_BT709,
-        codec,
-        width: 1280,
-        height: 720,
-        fps: 30,
-        flags: 0,
-    };
-    let payload = b"loopcast-synthetic-keyframe";
-    let frame = VideoFrameHeader {
-        timestamp_us: 10_000,
-        flags: FRAME_FLAG_KEYFRAME,
-        payload_len: payload.len() as u32,
-    };
-    let mut send = host.open_uni().await?;
-    send.write_all(&gop.encode()).await?;
-    send.write_all(&frame.encode()).await?;
-    send.write_all(payload).await?;
-    send.finish()?;
+    let payload: Vec<u8> = (0..4096usize).map(|i| ((i * 19 + 7) & 0xff) as u8).collect();
+    let blocks = packetize_frame(
+        FramePacketizeMeta {
+            streamer_id: 0,
+            share_id: 1,
+            gop_id: 1,
+            frame_id: 1,
+            timestamp_us: 10_000,
+            codec,
+            color_flags: COLOR_BT709,
+            width: 1280,
+            height: 720,
+            fps: 30,
+            keyframe: true,
+        },
+        &payload,
+        |_, _, _| 2,
+    )?;
+    let pkts = interleave_frame_packets(&blocks, 0);
+    // Drop the first source symbol to verify hop-by-hop RS recovery across the relay.
+    for (i, (_, raw)) in pkts.into_iter().enumerate().skip(1) {
+        host.send_datagram(VideoSymbolDatagram::stamp_tx_seq(raw, (i + 1) as u32))?;
+    }
 
-    gop.streamer_id = host_id;
-    let expected = [&gop.encode()[..], &frame.encode(), payload].concat();
-    let received = viewer.accept_uni().await?.read_to_end(expected.len()).await?;
-    ensure!(received == expected, "视频 GOP 头、帧头或内容不符");
-    Ok(())
+    let mut reassembler = VideoReassembler::new(host_id, 1, Instant::now());
+    loop {
+        let raw = viewer.read_datagram().await?;
+        let Ok(pkt) = VideoSymbolDatagram::decode(raw) else {
+            continue;
+        };
+        let ready = reassembler.on_datagram(pkt, Instant::now());
+        if let Some(frame) = ready.into_iter().next() {
+            ensure!(frame.data == payload, "视频帧内容不符");
+            ensure!(frame.codec == codec && frame.keyframe, "视频帧元数据不符");
+            return Ok(());
+        }
+    }
 }
 
 #[cfg(test)]
@@ -275,7 +286,7 @@ mod tests {
     use loopcast_relay::server::{RelayConfig, RelayServer};
 
     #[tokio::test]
-    async fn v3_relay_roundtrip() -> Result<()> {
+    async fn v4_relay_roundtrip() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let relay = RelayServer::start(RelayConfig {
             listen: "127.0.0.1:0".parse()?,

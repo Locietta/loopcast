@@ -197,8 +197,8 @@ pub fn build_server_config(identity: ServerIdentity) -> Result<ServerConfig> {
     transport.mtu_discovery_config(Some(discovery));
     transport.max_concurrent_uni_streams(VarInt::from_u32(256));
     transport.max_concurrent_bidi_streams(VarInt::from_u32(16));
-    transport.datagram_receive_buffer_size(Some(512 * 1024));
-    transport.datagram_send_buffer_size(512 * 1024);
+    transport.datagram_receive_buffer_size(Some(1024 * 1024));
+    transport.datagram_send_buffer_size(1024 * 1024);
     server_config.transport_config(Arc::new(transport));
     Ok(server_config)
 }

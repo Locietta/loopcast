@@ -298,7 +298,7 @@ async fn run_scenario(spec: ScenarioSpec, cfg: WorkloadConfig) -> Result<Scenari
 fn print_report(results: &[ScenarioResult], cfg: WorkloadConfig) {
     println!();
     println!(
-        "=== Loopcast QUIC v3 Protocol Benchmark ({:.0}s warmup + {:.0}s steady-state, 60 fps bursty video + 10ms Opus voice & screen audio) ===",
+        "=== Loopcast QUIC v4 Protocol Benchmark ({:.0}s warmup + {:.0}s steady-state, 60 fps bursty video + 10ms Opus voice & screen audio) ===",
         cfg.warmup.as_secs_f64(),
         cfg.measure.as_secs_f64(),
     );
@@ -338,7 +338,7 @@ fn print_report(results: &[ScenarioResult], cfg: WorkloadConfig) {
             .link_cap_mbps
             .map_or_else(|| "uncapped".into(), |c| format!("{c} Mbps"));
         println!(
-            "- {} ({}): {} | cap={} | relay_fanout={:.2} Mbps | ul_budget_p50={:.2} Mbps (n={}), dl_budget_p50={:.2} Mbps (n={}) | app_q={:.1}/{:.1}ms, quinn_w={:.1}/{:.1}ms, netem_lag={:.1}ms | ul_ovf={}, ul_resets={}, kfs={}, aud_fail={} | netem ul_loss={:.2}% (qdrop={}), dl_loss={:.2}% (qdrop={}) | quic_ul_loss={}/{}",
+            "- {} ({}): {} | cap={} | relay_fanout={:.2} Mbps | ul_budget_p50={:.2} Mbps (n={}), dl_budget_p50={:.2} Mbps (n={}) | ul_fec={:.1}%, ul_nack_rep={} | app_q={:.1}/{:.1}ms, sched_w={:.1}/{:.1}ms, netem_lag={:.1}ms | ul_ovf={}, ul_drops={}, kfs={}, aud_fail={} | netem ul_loss={:.2}% (qdrop={}), dl_loss={:.2}% (qdrop={}) | quic_ul_loss={}/{}",
             r.spec.id,
             r.spec.label,
             r.spec.path_desc,
@@ -348,6 +348,8 @@ fn print_report(results: &[ScenarioResult], cfg: WorkloadConfig) {
             r.streamer.uplink_budget.samples,
             r.streamer.downlink_budget.p50_mbps,
             r.streamer.downlink_budget.samples,
+            r.streamer.uplink_fec_overhead_pct,
+            r.streamer.uplink_nack_repairs,
             r.streamer.app_queue_wait.p50_ms,
             r.streamer.app_queue_wait.p99_ms,
             r.streamer.quinn_write_wait.p50_ms,
@@ -366,7 +368,7 @@ fn print_report(results: &[ScenarioResult], cfg: WorkloadConfig) {
         );
         for v in &r.viewers {
             println!(
-                "    viewer {}: timely={:.2} Mbps (total={:.2} Mbps, late={}), <=100/150/250ms={:.1}/{:.1}/{:.1}%, fps={:.1}, lat={:.1}/{:.1}/{:.1}ms, resets={}, dec_ovf={}, pli={}",
+                "    viewer {}: timely={:.2} Mbps (total={:.2} Mbps, late={}), <=100/150/250ms={:.1}/{:.1}/{:.1}%, fps={:.1}, lat={:.1}/{:.1}/{:.1}ms, exp={}, dec_ovf={}, pli={}, fec_rec={}, nacks={}",
                 v.name,
                 v.timely_goodput_mbps,
                 v.total_goodput_mbps,
@@ -381,6 +383,8 @@ fn print_report(results: &[ScenarioResult], cfg: WorkloadConfig) {
                 v.gop_resets,
                 v.decoder_overflows,
                 v.plis_sent,
+                v.fec_recovered_blocks,
+                v.nacks_sent,
             );
         }
     }

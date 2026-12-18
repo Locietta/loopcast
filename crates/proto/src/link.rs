@@ -46,6 +46,10 @@ pub struct LinkSample {
     /// which probing stays strictly bounded below BBR pacing to prevent
     /// cyclic overshoot on shallow-buffer links.
     recent_congestion_ticks: u8,
+    /// Leaky congestion score (+2 on queueing/stall, -1 on clean, max 8):
+    /// a single 30 ms IDR burst scores 2 (< 3, keeping FEC active on WAN),
+    /// while recurring shallow-buffer queueing (S6) scores >= 3 and keeps FEC off.
+    congestion_score: u8,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -56,6 +60,13 @@ pub struct Budget {
 }
 
 impl LinkSample {
+    /// Returns `true` when this hop is experiencing recurring router queueing
+    /// so adaptive FEC stays disabled on shallow-buffer links without disabling
+    /// FEC during a single isolated IDR burst.
+    pub fn is_queueing_congested(&self) -> bool {
+        self.congestion_score >= 3
+    }
+
     fn update_min_rtt(&mut self, now: Instant, rtt: Duration) -> Duration {
         if rtt.is_zero() {
             return self
@@ -142,18 +153,22 @@ impl LinkSample {
         // or heavy sustained tail-drop loss) from isolated random UDP loss.
         let estimate = if severe_stall || severe_rtt || self.loss_ewma > 0.14 {
             self.recent_congestion_ticks = 10;
+            self.congestion_score = (self.congestion_score + 2).min(8);
             let target = (goodput * 0.70).max(1.0);
             self.smooth_bps.map_or(target, |prev_bps| prev_bps.min(target))
         } else if stalled {
             self.recent_congestion_ticks = 10;
+            self.congestion_score = (self.congestion_score + 2).min(8);
             let target = (goodput * 0.75).max(1.0);
             self.smooth_bps.map_or(target, |prev_bps| prev_bps.min(target))
         } else if moderate_rtt {
             self.recent_congestion_ticks = 10;
+            self.congestion_score = (self.congestion_score + 2).min(8);
             let target = (goodput * 0.82).max(1.0);
             self.smooth_bps.map_or(target, |prev_bps| prev_bps.min(target))
         } else if self.loss_ewma > 0.10 {
             self.recent_congestion_ticks = 8;
+            self.congestion_score = (self.congestion_score + 2).min(8);
             // Sustained high loss without RTT inflation (e.g. shallow-buffer policer):
             // back off smoothly without a multiplicative death spiral to zero.
             let factor = (1.0 - self.loss_ewma).clamp(0.65, 0.90);
@@ -161,6 +176,7 @@ impl LinkSample {
             self.smooth_bps.map_or(target, |prev_bps| prev_bps.min(target))
         } else {
             self.recent_congestion_ticks = self.recent_congestion_ticks.saturating_sub(1);
+            self.congestion_score = self.congestion_score.saturating_sub(1);
             // Discount gross wire-rate ceilings ONCE by smoothed loss; `goodput`
             // already excludes retransmissions and must not be double-discounted.
             let net_scale = (1.0 - self.loss_ewma).max(0.5);

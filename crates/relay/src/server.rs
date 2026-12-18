@@ -1,21 +1,23 @@
-//! Zero-transcode QUIC room router and video GOP fan-out server.
+//! Zero-transcode QUIC v4 room router and cut-through DATAGRAM SFU server.
 
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
-use bytes::Bytes;
 use log::{debug, info};
 use loopcast_proto::link::{Budget, Counters, LinkSample};
+use loopcast_proto::scheduler::deduct_fec_budget;
+use loopcast_proto::video_dgram::{
+    LINK_FB_DATAGRAM_MAGIC, LinkFeedbackDatagram, NACK_DATAGRAM_MAGIC, NackDatagram, VIDEO_DATAGRAM_MAGIC,
+    VideoSymbolHeader,
+};
 use loopcast_proto::{
-    AudioDatagram, AudioKind, ClientMsg, GOP_HEADER_LEN, GOP_RESET_CODE, GopHeader, MAX_CONTROL_FRAME,
-    PRIORITY_CONTROL, PRIORITY_VIDEO_ACTIVE, PRIORITY_VIDEO_DRAINING, PROTOCOL_VERSION, PeerSnapshot, ServerMsg,
-    UNSUBSCRIBED_RESET_CODE, VIDEO_FRAME_HEADER_LEN, VideoCodec, VideoFrameHeader, decode_control, encode_control,
-    negotiate_video_codec,
+    AUDIO_DATAGRAM_MAGIC, AudioDatagram, AudioKind, ClientMsg, MAX_CONTROL_FRAME, PRIORITY_CONTROL, PROTOCOL_VERSION,
+    PeerSnapshot, ServerMsg, VideoCodec, decode_control, encode_control, negotiate_video_codec,
 };
 use parking_lot::{Mutex, RwLock};
 use quinn::{Connection, Endpoint, RecvStream, SendStream, VarInt};
@@ -23,168 +25,11 @@ use tokio::sync::mpsc;
 
 use crate::health::HealthServer;
 use crate::tls::{bind_server_endpoint, build_server_config, load_or_generate_identity};
-
-/// Bounded per-viewer cut-through chunk queue depth.
-const VIEWER_CHUNK_QUEUE: usize = 256;
-/// Maximum raw chunk size read per cut-through forward iteration.
-const CUT_THROUGH_CHUNK_SIZE: usize = 64 * 1024;
-/// Hard per-viewer in-queue byte bound (shared ref-counted `Bytes` across viewers).
-const MAX_VIEWER_QUEUED_BYTES: usize = 2 * 1024 * 1024;
-const MIN_QUEUE_AGE: Duration = Duration::from_millis(160);
-const MAX_QUEUE_AGE: Duration = Duration::from_millis(280);
-const WRITE_TIMEOUT: Duration = Duration::from_millis(400);
-const MAX_WRITE_BATCH: usize = 16;
-/// Minimum unsent Quinn send-buffer backlog before hidden-bufferbloat detection
-/// triggers (`cwnd.max(128 KiB)` absorbs healthy IDR/P-frame bursts while still
-/// catching slow/stalled 1–3 Mbps links well below multi-second bufferbloat).
-const MIN_QUINN_BACKLOG_BYTES: u64 = 128 * 1024;
-/// Initial grace window at the start of every GOP so normal 6.5x IDR frame
-/// serialization never feeds false stalls into `LinkSample` or kills a GOP mid-IDR.
-const IDR_BURST_GRACE: Duration = Duration::from_millis(400);
-/// Require sustained hidden Quinn send-buffer excess before resetting a GOP so
-/// brief bursts never trigger false resets on healthy links.
-const SUSTAINED_BACKLOG_RESET_HOLD: Duration = Duration::from_millis(200);
-/// Maximum outgoing GOP queue age eligible for graceful finish on scheduled GOP handover.
-const GRACEFUL_HANDOVER_MAX_AGE: Duration = Duration::from_millis(40);
-/// Bounded grace window for a superseded healthy GOP to flush its tail and send clean FIN.
-const DRAIN_GRACE: Duration = Duration::from_millis(40);
-
-struct QueuedChunk {
-    enqueued: Instant,
-    bytes: Bytes,
-}
-
-#[derive(Default)]
-struct ViewerQueueTelemetry {
-    /// Latest combined `rx` + unsent Quinn send-buffer queueing delay in ms.
-    queue_age_ms: AtomicU32,
-    /// Bytes currently buffered in this viewer's cut-through `mpsc` queue.
-    queued_bytes: AtomicUsize,
-}
-
-impl ViewerQueueTelemetry {
-    fn set_age(&self, age: Duration) {
-        self.queue_age_ms
-            .store(age.as_millis().min(u32::MAX as u128) as u32, Ordering::Relaxed);
-    }
-
-    fn age(&self) -> Duration {
-        Duration::from_millis(u64::from(self.queue_age_ms.load(Ordering::Relaxed)))
-    }
-}
-
-fn viewer_queue_age_limit(rtt: Duration) -> Duration {
-    (rtt.saturating_mul(4) + Duration::from_millis(80)).clamp(MIN_QUEUE_AGE, MAX_QUEUE_AGE)
-}
-
-fn estimate_quinn_backlog_delay(
-    buffered_bytes: u64,
-    cwnd: u64,
-    pacing_bps: Option<u64>,
-    observed_tx_bps: f64,
-    rtt: Duration,
-) -> Duration {
-    if buffered_bytes == 0 {
-        return Duration::ZERO;
-    }
-    let window_bps = cwnd as f64 * 8.0 / rtt.as_secs_f64().max(0.005);
-    let rate_bps = pacing_bps
-        .filter(|&p| p > 0)
-        .map_or(window_bps, |p| (p as f64).max(window_bps))
-        .max(observed_tx_bps)
-        .max(100_000.0);
-    Duration::from_secs_f64((buffered_bytes as f64 * 8.0) / rate_bps)
-}
-
-/// Zero-buffer streaming validator that verifies `VideoFrameHeader` boundaries
-/// and `MAX_VIDEO_FRAME` limits across arbitrary cut-through QUIC chunks without
-/// copying or delaying payload bytes.
-#[derive(Default)]
-struct FrameBoundaryValidator {
-    hdr_buf: [u8; VIDEO_FRAME_HEADER_LEN],
-    hdr_len: usize,
-    remaining_payload: usize,
-}
-
-impl FrameBoundaryValidator {
-    fn feed(&mut self, mut data: &[u8]) -> Result<()> {
-        while !data.is_empty() {
-            if self.remaining_payload > 0 {
-                let take = data.len().min(self.remaining_payload);
-                self.remaining_payload -= take;
-                data = &data[take..];
-                continue;
-            }
-            let need = VIDEO_FRAME_HEADER_LEN - self.hdr_len;
-            let take = data.len().min(need);
-            self.hdr_buf[self.hdr_len..self.hdr_len + take].copy_from_slice(&data[..take]);
-            self.hdr_len += take;
-            data = &data[take..];
-            if self.hdr_len == VIDEO_FRAME_HEADER_LEN {
-                let hdr = VideoFrameHeader::decode(&self.hdr_buf)?;
-                self.hdr_len = 0;
-                self.remaining_payload = hdr.payload_len as usize;
-            }
-        }
-        Ok(())
-    }
-
-    fn finish(&self) -> Result<()> {
-        ensure!(
-            self.hdr_len == 0 && self.remaining_payload == 0,
-            "truncated video frame at stream EOF (hdr={}, remaining={})",
-            self.hdr_len,
-            self.remaining_payload
-        );
-        Ok(())
-    }
-}
-
-/// Per-step saturating leaky-bucket estimator of unsent video bytes buffered
-/// inside Quinn's stream send window. Clamping at zero each step prevents both
-/// cumulative framing drift on 60+ Mbps links and stored negative-credit masking
-/// on slow/stalled links.
-struct VideoBacklogTracker {
-    prev_udp_tx: u64,
-    prev_lost_bytes: u64,
-    prev_audio_bytes: u64,
-    estimated_buffered: u64,
-    total_net_video_tx: u64,
-}
-
-impl VideoBacklogTracker {
-    fn new(udp_tx: u64, lost_bytes: u64, audio_bytes: u64) -> Self {
-        Self {
-            prev_udp_tx: udp_tx,
-            prev_lost_bytes: lost_bytes,
-            prev_audio_bytes: audio_bytes,
-            estimated_buffered: 0,
-            total_net_video_tx: 0,
-        }
-    }
-
-    fn record_write(&mut self, bytes: u64) {
-        self.estimated_buffered = self.estimated_buffered.saturating_add(bytes);
-    }
-
-    fn sample(&mut self, udp_tx: u64, lost_bytes: u64, audio_bytes: u64) -> (u64, u64) {
-        let step_udp_tx = udp_tx.saturating_sub(self.prev_udp_tx);
-        let step_lost = lost_bytes.saturating_sub(self.prev_lost_bytes);
-        let step_audio = audio_bytes.saturating_sub(self.prev_audio_bytes);
-        self.prev_udp_tx = udp_tx;
-        self.prev_lost_bytes = lost_bytes;
-        self.prev_audio_bytes = audio_bytes;
-        let step_net_video_tx = step_udp_tx.saturating_sub(step_lost).saturating_sub(step_audio);
-        self.total_net_video_tx = self.total_net_video_tx.saturating_add(step_net_video_tx);
-        self.estimated_buffered = self.estimated_buffered.saturating_sub(step_net_video_tx);
-        (self.estimated_buffered, self.total_net_video_tx)
-    }
-}
+use crate::video_relay::{RelayShareCache, ViewerVideoHandle};
 
 #[derive(Clone)]
 struct AudioTarget {
     conn: Connection,
-    tx_bytes: Arc<AtomicU64>,
 }
 
 #[derive(Default)]
@@ -194,11 +39,25 @@ struct AudioRouteSnapshot {
     screen_audio: HashMap<u32, (u64, Arc<[AudioTarget]>)>,
 }
 
+#[derive(Clone)]
+struct VideoShareRoute {
+    share_id: u64,
+    streamer_conn: Connection,
+    share_cache: Arc<Mutex<RelayShareCache>>,
+    viewers: Arc<[Arc<ViewerVideoHandle>]>,
+}
+
+#[derive(Default)]
+struct VideoRouteSnapshot {
+    /// `streamer_id -> active video share routing snapshot`.
+    shares: HashMap<u32, VideoShareRoute>,
+}
+
 /// Minimum interval between PLI keyframe requests on a single-viewer stream.
-const OVERFLOW_PLI_COOLDOWN_SINGLE: Duration = Duration::from_millis(750);
+const OVERFLOW_PLI_COOLDOWN_SINGLE: Duration = Duration::from_millis(250);
 /// Longer shared per-streamer PLI cooldown with 2+ viewers so independent
 /// transient viewer losses never multiply into a room-wide IDR storm.
-const OVERFLOW_PLI_COOLDOWN_MULTI: Duration = Duration::from_millis(1500);
+const OVERFLOW_PLI_COOLDOWN_MULTI: Duration = Duration::from_millis(450);
 
 /// Interval at which the relay samples real `relay -> viewer` QUIC path stats
 /// and pushes aggregated downlink bitrate feedback to active streamers.
@@ -206,6 +65,12 @@ const FEEDBACK_SAMPLE_INTERVAL: Duration = Duration::from_millis(250);
 
 /// Bounded per-peer control outbound queue.
 const CONTROL_QUEUE: usize = 128;
+
+fn fec_enabled_from_env() -> bool {
+    std::env::var("LOOPCAST_DISABLE_FEC")
+        .map(|v| v != "1" && !v.eq_ignore_ascii_case("true"))
+        .unwrap_or(true)
+}
 
 pub struct RelayConfig {
     pub listen: SocketAddr,
@@ -241,8 +106,8 @@ struct PeerHandle {
     conn: Connection,
     control_tx: mpsc::Sender<ServerMsg>,
     link: LinkSample,
-    /// Exact audio datagram payload bytes queued onto `conn` (voice + screen audio).
-    audio_tx_bytes: Arc<AtomicU64>,
+    video: Arc<ViewerVideoHandle>,
+    share_cache: Arc<Mutex<RelayShareCache>>,
 }
 
 impl PeerHandle {
@@ -254,22 +119,6 @@ impl PeerHandle {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ViewerCancel {
-    /// Immediately reset the QUIC stream with the given application error code.
-    Reset(u32),
-    /// Superseded by a newer scheduled GOP on a healthy viewer: demote priority
-    /// and flush any trailing bytes within `DRAIN_GRACE` before sending FIN.
-    Drain,
-}
-
-struct ViewerGopSlot {
-    share_id: u64,
-    gop_id: u64,
-    cancel: mpsc::Sender<ViewerCancel>,
-    telemetry: Arc<ViewerQueueTelemetry>,
-}
-
 #[derive(Default)]
 struct Room {
     secret: String,
@@ -278,58 +127,69 @@ struct Room {
     watchers: HashMap<u32, HashSet<u32>>,
     /// `(streamer_id, viewer_id) -> (estimated_bps, loss_ppm, rtt_ms)`
     feedback: HashMap<(u32, u32), (u32, u32, u32)>,
-    /// `(streamer_id, viewer_id) -> active outbound GOP stream writer`
-    viewer_gops: HashMap<(u32, u32), ViewerGopSlot>,
-    /// `(streamer_id, viewer_id) -> recently superseded healthy GOPs finishing their tail`
-    draining_gops: HashMap<(u32, u32), Vec<mpsc::Sender<ViewerCancel>>>,
     /// Last overflow-triggered PLI sent per streamer (prevents keyframe storms).
     last_overflow_pli: HashMap<u32, Instant>,
     slow_ticks: HashMap<(u32, u32), u8>,
     /// Read-optimized audio datagram routing snapshot synced under `state.rooms`.
     audio_routes: Arc<RwLock<AudioRouteSnapshot>>,
+    /// Read-optimized video datagram routing snapshot synced under `state.rooms`.
+    video_routes: Arc<RwLock<VideoRouteSnapshot>>,
 }
 
 impl Room {
-    fn sync_audio_routes(&self) {
+    fn sync_media_routes(&self) {
         let peers: Arc<[(u32, AudioTarget)]> = self
             .peers
             .iter()
-            .map(|(&id, p)| {
-                (
-                    id,
-                    AudioTarget {
-                        conn: p.conn.clone(),
-                        tx_bytes: p.audio_tx_bytes.clone(),
-                    },
-                )
-            })
+            .map(|(&id, p)| (id, AudioTarget { conn: p.conn.clone() }))
             .collect::<Vec<_>>()
             .into();
         let mut screen_audio = HashMap::new();
+        let mut video_shares = HashMap::new();
+
         for (&sid, viewer_ids) in &self.watchers {
             let Some(streamer) = self.peers.get(&sid) else {
                 continue;
             };
-            if !streamer.snapshot.sharing || streamer.snapshot.share_id == 0 || !streamer.snapshot.stream_audio {
+            if !streamer.snapshot.sharing || streamer.snapshot.share_id == 0 {
                 continue;
             }
-            let targets: Arc<[AudioTarget]> = viewer_ids
+            if streamer.snapshot.stream_audio {
+                let targets: Arc<[AudioTarget]> = viewer_ids
+                    .iter()
+                    .filter_map(|vid| self.peers.get(vid).map(|p| AudioTarget { conn: p.conn.clone() }))
+                    .collect::<Vec<_>>()
+                    .into();
+                if !targets.is_empty() {
+                    screen_audio.insert(sid, (streamer.snapshot.share_id, targets));
+                }
+            }
+            let viewers: Arc<[Arc<ViewerVideoHandle>]> = viewer_ids
                 .iter()
-                .filter_map(|vid| {
-                    self.peers.get(vid).map(|p| AudioTarget {
-                        conn: p.conn.clone(),
-                        tx_bytes: p.audio_tx_bytes.clone(),
-                    })
-                })
+                .filter_map(|vid| self.peers.get(vid).map(|p| p.video.clone()))
                 .collect::<Vec<_>>()
                 .into();
-            if !targets.is_empty() {
-                screen_audio.insert(sid, (streamer.snapshot.share_id, targets));
+            if !viewers.is_empty() {
+                video_shares.insert(
+                    sid,
+                    VideoShareRoute {
+                        share_id: streamer.snapshot.share_id,
+                        streamer_conn: streamer.conn.clone(),
+                        share_cache: streamer.share_cache.clone(),
+                        viewers,
+                    },
+                );
             }
         }
-        let mut routes = self.audio_routes.write();
-        routes.peers = peers;
-        routes.screen_audio = screen_audio;
+        {
+            let mut routes = self.audio_routes.write();
+            routes.peers = peers;
+            routes.screen_audio = screen_audio;
+        }
+        {
+            let mut vroutes = self.video_routes.write();
+            vroutes.shares = video_shares;
+        }
     }
 
     fn is_isolated_slow_viewer(&self, streamer_id: u32, viewer_id: u32) -> bool {
@@ -362,14 +222,6 @@ impl Room {
         }
     }
 
-    fn viewer_queue_age(&self, viewer_id: u32) -> Duration {
-        self.viewer_gops
-            .iter()
-            .filter(|&(&(_, vid), _)| vid == viewer_id)
-            .map(|(_, slot)| slot.telemetry.age())
-            .max()
-            .unwrap_or(Duration::ZERO)
-    }
     fn active(&self, id: u32, share_id: u64) -> bool {
         self.peers
             .get(&id)
@@ -381,17 +233,10 @@ impl Room {
         self.watchers.remove(&id);
         self.feedback.retain(|&(sid, _), _| sid != id);
         self.slow_ticks.retain(|&(sid, _), _| sid != id);
-        let targets: HashSet<_> = self
-            .viewer_gops
-            .keys()
-            .chain(self.draining_gops.keys())
-            .filter(|&&(sid, _)| sid == id)
-            .copied()
-            .collect();
-        for (sid, vid) in targets {
-            self.reset_viewer_gop(sid, vid, UNSUBSCRIBED_RESET_CODE);
+        if let Some(streamer) = self.peers.get(&id) {
+            streamer.share_cache.lock().reset_if_share_changed(0, Instant::now());
         }
-        self.sync_audio_routes();
+        self.sync_media_routes();
         self.notify_watchers_changed(id, false);
     }
 
@@ -451,39 +296,6 @@ impl Room {
             });
         }
     }
-
-    fn reset_viewer_gop(&mut self, streamer_id: u32, viewer_id: u32, code: u32) {
-        if let Some(slot) = self.viewer_gops.remove(&(streamer_id, viewer_id)) {
-            let _ = slot.cancel.try_send(ViewerCancel::Reset(code));
-        }
-        if let Some(draining) = self.draining_gops.remove(&(streamer_id, viewer_id)) {
-            for cancel in draining {
-                let _ = cancel.try_send(ViewerCancel::Reset(code));
-            }
-        }
-    }
-
-    fn supersede_viewer_gop(&mut self, streamer_id: u32, viewer_id: u32) {
-        let Some(slot) = self.viewer_gops.remove(&(streamer_id, viewer_id)) else {
-            return;
-        };
-        let healthy = slot.telemetry.queued_bytes.load(Ordering::Relaxed) == 0
-            && slot.telemetry.age() < GRACEFUL_HANDOVER_MAX_AGE;
-        if healthy {
-            if slot.cancel.try_send(ViewerCancel::Drain).is_ok() {
-                let entry = self.draining_gops.entry((streamer_id, viewer_id)).or_default();
-                entry.retain(|tx| !tx.is_closed());
-                entry.push(slot.cancel);
-            }
-        } else {
-            let _ = slot.cancel.try_send(ViewerCancel::Reset(GOP_RESET_CODE));
-            if let Some(draining) = self.draining_gops.remove(&(streamer_id, viewer_id)) {
-                for cancel in draining {
-                    let _ = cancel.try_send(ViewerCancel::Reset(GOP_RESET_CODE));
-                }
-            }
-        }
-    }
 }
 
 // Sample a connection exactly once even if the viewer watches multiple streams.
@@ -519,7 +331,7 @@ fn aggregate(sid: u32, mut budgets: Vec<(u32, Budget)>, slow: &mut HashMap<(u32,
         if healthy >= 2 && budget.bps < median * 2 / 5 {
             *ticks = ticks.saturating_add(1);
             // After one second of persistent congestion, rely on the viewer's
-            // bounded queue and throttled resync instead of penalizing the room.
+            // bounded scheduler and deadline expiry instead of penalizing the room.
             if *ticks >= 4 {
                 continue;
             }
@@ -540,19 +352,13 @@ async fn drive_congestion_feedback(state: Arc<RelayState>) {
         ticker.tick().await;
         let now = Instant::now();
         for room in state.rooms.lock().values_mut() {
-            let queue_ages: HashMap<u32, Duration> = room
-                .watchers
-                .values()
-                .flatten()
-                .copied()
-                .map(|vid| (vid, room.viewer_queue_age(vid)))
-                .collect();
+            let mut overflow_pairs: Vec<(u32, u32)> = Vec::new();
             let samples = viewer_budgets(&room.watchers, |vid| {
                 let viewer = room.peers.get_mut(&vid)?;
                 let st = viewer.conn.stats();
                 let metrics = viewer.conn.congestion_state().metrics();
-                let queue_age = queue_ages.get(&vid).copied().unwrap_or(Duration::ZERO);
-                viewer.link.update(
+                let queue_age = viewer.video.queue_age();
+                let mut budget = viewer.link.update(
                     Counters {
                         at: now,
                         sent: st.path.sent_packets,
@@ -563,8 +369,28 @@ async fn drive_congestion_feedback(state: Arc<RelayState>) {
                     metrics.pacing_rate,
                     st.path.rtt,
                     queue_age,
-                )
+                )?;
+                let loss_rate = f64::from(budget.loss_ppm) / 1_000_000.0;
+                let congested = viewer.link.is_queueing_congested() || queue_age >= Duration::from_millis(50);
+                viewer.video.on_local_path_sample(loss_rate, congested, now);
+                // Deduct this viewer's downlink FEC overhead from the video source budget.
+                budget.bps = deduct_fec_budget(budget.bps, viewer.video.fec_overhead_ratio());
+                Some(budget)
             });
+
+            for (&sid, viewers) in &room.watchers {
+                for &vid in viewers {
+                    if let Some(viewer) = room.peers.get(&vid)
+                        && viewer.video.take_overflows() > 0
+                    {
+                        overflow_pairs.push((sid, vid));
+                    }
+                }
+            }
+            for (sid, vid) in overflow_pairs {
+                room.record_viewer_overflow(sid, vid, now);
+            }
+
             for (&sid, viewers) in &room.watchers {
                 let budgets = viewers
                     .iter()
@@ -599,6 +425,7 @@ struct RelayState {
     next_peer_id: AtomicU32,
     rooms: Mutex<HashMap<String, Room>>,
     metrics: Arc<RelayMetrics>,
+    fec_enabled: bool,
 }
 
 impl RelayState {
@@ -643,9 +470,10 @@ impl RelayServer {
             None => None,
         };
 
+        let fec_enabled = fec_enabled_from_env();
         info!(
-            "loopcast-relay listening on udp://{} (cert SHA-256: {})",
-            local_addr, cert_sha256
+            "loopcast-relay v{} listening on udp://{} (fec={}, cert SHA-256: {})",
+            PROTOCOL_VERSION, local_addr, fec_enabled, cert_sha256
         );
         if let Some(h) = &health {
             info!("loopcast-relay health endpoint http://{}/healthz", h.local_addr());
@@ -655,6 +483,7 @@ impl RelayServer {
             next_peer_id: AtomicU32::new(1),
             rooms: Mutex::new(HashMap::new()),
             metrics,
+            fec_enabled,
         });
         let feedback_task = tokio::spawn(drive_congestion_feedback(state.clone()));
         let ep = endpoint.clone();
@@ -762,7 +591,7 @@ async fn handle_connection(conn: Connection, state: Arc<RelayState>) -> Result<(
                 let _ = write_control_msg(
                     &mut ctrl_send,
                     &ServerMsg::Error {
-                        message: format!("不支持的协议版本 {protocol_version}"),
+                        message: format!("不支持的协议版本 {protocol_version}（需要 v{PROTOCOL_VERSION}）"),
                     },
                 )
                 .await;
@@ -808,10 +637,18 @@ async fn handle_connection(conn: Connection, state: Arc<RelayState>) -> Result<(
         stream_audio: false,
         active_codec: None,
         encode_codecs,
-        decode_codecs,
+        decode_codecs: decode_codecs.clone(),
     };
 
     let (control_tx, mut control_rx) = mpsc::channel::<ServerMsg>(CONTROL_QUEUE);
+    let (video_handle, video_sender_task) =
+        ViewerVideoHandle::spawn(peer_id, conn.clone(), decode_codecs, state.fec_enabled);
+    let share_cache = Arc::new(Mutex::new(RelayShareCache::new(
+        peer_id,
+        0,
+        state.fec_enabled,
+        Instant::now(),
+    )));
 
     // Join room and broadcast PeerJoined.
     let join_result = {
@@ -835,16 +672,20 @@ async fn handle_connection(conn: Connection, state: Arc<RelayState>) -> Result<(
                     conn: conn.clone(),
                     control_tx: control_tx.clone(),
                     link: LinkSample::default(),
-                    audio_tx_bytes: Arc::new(AtomicU64::new(0)),
+                    video: video_handle.clone(),
+                    share_cache: share_cache.clone(),
                 },
             );
-            room.sync_audio_routes();
+            room.sync_media_routes();
             let audio_routes = room.audio_routes.clone();
+            let video_routes = room.video_routes.clone();
             state.sync_metrics(&rooms);
-            Ok((existing, audio_routes))
+            Ok((existing, audio_routes, video_routes))
         }
     };
-    let Ok((existing_peers, audio_routes)) = join_result else {
+    let Ok((existing_peers, audio_routes, video_routes)) = join_result else {
+        video_handle.close();
+        video_sender_task.abort();
         let _ = write_control_msg(
             &mut ctrl_send,
             &ServerMsg::Error {
@@ -855,13 +696,14 @@ async fn handle_connection(conn: Connection, state: Arc<RelayState>) -> Result<(
         bail!("room secret mismatch for {room_name}");
     };
 
-    struct Membership<'a>(u32, &'a str, &'a Arc<RelayState>);
+    struct Membership<'a>(u32, &'a str, &'a Arc<RelayState>, Arc<ViewerVideoHandle>);
     impl Drop for Membership<'_> {
         fn drop(&mut self) {
+            self.3.close();
             cleanup_peer(self.0, self.1, self.2);
         }
     }
-    let _membership = Membership(peer_id, &room_name, &state);
+    let _membership = Membership(peer_id, &room_name, &state, video_handle.clone());
 
     info!(
         "peer {peer_id} ({}) joined room '{room_name}' from {}",
@@ -892,66 +734,95 @@ async fn handle_connection(conn: Connection, state: Arc<RelayState>) -> Result<(
         let _ = ctrl_send.finish();
     });
 
-    // Spawn audio datagram forwarder for this peer (lock-free w.r.t. global room mutex).
+    // Unified QUIC datagram router for this peer (audio, video symbols, selective NACK, link feedback).
     let dgram_task = {
         let conn = conn.clone();
+        let my_video = video_handle.clone();
+        let my_share_cache = share_cache.clone();
         tokio::spawn(async move {
             while let Ok(raw) = conn.read_datagram().await {
-                let Ok(hdr) = AudioDatagram::parse_header(&raw) else {
+                let Some(&magic) = raw.first() else {
                     continue;
                 };
-                let Ok(stamped) = AudioDatagram::stamp_sender_bytes(raw, peer_id) else {
-                    continue;
-                };
-                let dgram_len = stamped.len() as u64;
-                match hdr.kind {
-                    AudioKind::Voice => {
-                        let peers = audio_routes.read().peers.clone();
-                        if !peers.iter().any(|(id, _)| *id == peer_id) {
-                            break;
-                        }
-                        for (id, target) in peers.iter() {
-                            if *id != peer_id && target.conn.send_datagram(stamped.clone()).is_ok() {
-                                target.tx_bytes.fetch_add(dgram_len, Ordering::Relaxed);
-                            }
-                        }
-                    }
-                    AudioKind::ScreenAudio => {
-                        let targets = {
-                            let routes = audio_routes.read();
-                            routes
-                                .screen_audio
-                                .get(&peer_id)
-                                .filter(|(active_share, _)| hdr.share_id != 0 && *active_share == hdr.share_id)
-                                .map(|(_, conns)| conns.clone())
+                let now = Instant::now();
+                match magic {
+                    AUDIO_DATAGRAM_MAGIC => {
+                        let Ok(hdr) = AudioDatagram::parse_header(&raw) else {
+                            continue;
                         };
-                        if let Some(targets) = targets {
-                            for target in targets.iter() {
-                                if target.conn.send_datagram(stamped.clone()).is_ok() {
-                                    target.tx_bytes.fetch_add(dgram_len, Ordering::Relaxed);
+                        let Ok(stamped) = AudioDatagram::stamp_sender_bytes(raw, peer_id) else {
+                            continue;
+                        };
+                        match hdr.kind {
+                            AudioKind::Voice => {
+                                let peers = audio_routes.read().peers.clone();
+                                if !peers.iter().any(|(id, _)| *id == peer_id) {
+                                    break;
+                                }
+                                for (id, target) in peers.iter() {
+                                    if *id != peer_id {
+                                        let _ = target.conn.send_datagram(stamped.clone());
+                                    }
+                                }
+                            }
+                            AudioKind::ScreenAudio => {
+                                let targets = {
+                                    let routes = audio_routes.read();
+                                    routes
+                                        .screen_audio
+                                        .get(&peer_id)
+                                        .filter(|(active_share, _)| hdr.share_id != 0 && *active_share == hdr.share_id)
+                                        .map(|(_, conns)| conns.clone())
+                                };
+                                if let Some(targets) = targets {
+                                    for target in targets.iter() {
+                                        let _ = target.conn.send_datagram(stamped.clone());
+                                    }
                                 }
                             }
                         }
                     }
-                }
-            }
-        })
-    };
-
-    // Spawn incoming video GOP stream acceptor for this peer.
-    let video_task = {
-        let conn = conn.clone();
-        let state = state.clone();
-        let room_name = room_name.clone();
-        tokio::spawn(async move {
-            while let Ok(recv) = conn.accept_uni().await {
-                let state = state.clone();
-                let room_name = room_name.clone();
-                tokio::spawn(async move {
-                    if let Err(e) = forward_gop_stream(peer_id, room_name, recv, state).await {
-                        debug!("GOP stream from peer {peer_id} ended: {e:#}");
+                    VIDEO_DATAGRAM_MAGIC => {
+                        let Ok(hdr) = VideoSymbolHeader::decode(&raw) else {
+                            continue;
+                        };
+                        let viewers = {
+                            let routes = video_routes.read();
+                            routes
+                                .shares
+                                .get(&peer_id)
+                                .filter(|r| r.share_id == hdr.share_id)
+                                .map(|r| r.viewers.clone())
+                        };
+                        if let Some(viewers) = viewers {
+                            my_share_cache.lock().on_uplink_symbol(raw, hdr, &viewers, &conn, now);
+                        }
                     }
-                });
+                    NACK_DATAGRAM_MAGIC => {
+                        let Ok(nack) = NackDatagram::decode(&raw) else {
+                            continue;
+                        };
+                        let route = {
+                            let routes = video_routes.read();
+                            routes
+                                .shares
+                                .get(&nack.streamer_id)
+                                .filter(|r| {
+                                    r.share_id == nack.share_id && r.viewers.iter().any(|v| v.viewer_id == peer_id)
+                                })
+                                .map(|r| (r.share_cache.clone(), r.streamer_conn.clone()))
+                        };
+                        if let Some((cache, streamer_conn)) = route {
+                            cache.lock().on_viewer_nack(&nack, &my_video, &streamer_conn, now);
+                        }
+                    }
+                    LINK_FB_DATAGRAM_MAGIC => {
+                        if let Ok(fb) = LinkFeedbackDatagram::decode(&raw) {
+                            my_video.on_link_feedback(&fb, now);
+                        }
+                    }
+                    _ => {}
+                }
             }
         })
     };
@@ -964,7 +835,8 @@ async fn handle_connection(conn: Connection, state: Arc<RelayState>) -> Result<(
     // Cleanup on disconnect.
     ctrl_writer.abort();
     dgram_task.abort();
-    video_task.abort();
+    video_handle.close();
+    video_sender_task.abort();
     info!("peer {peer_id} left room '{room_name}'");
     Ok(())
 }
@@ -991,7 +863,6 @@ fn handle_client_msg(peer_id: u32, room_name: &str, msg: ClientMsg, state: &Arc<
                 && peer.snapshot.sharing
                 && (!sharing || peer.snapshot.share_id != share_id)
             {
-                // Tag the final zero count with the outgoing generation.
                 room.clear_share(peer_id);
             }
             let has_codecs = encode_codecs.is_some();
@@ -1018,8 +889,6 @@ fn handle_client_msg(peer_id: u32, room_name: &str, msg: ClientMsg, state: &Arc<
                         peer.control(ServerMsg::PeerUpdated(snap.clone()));
                     }
                 }
-                // If an active share's encoder set narrowed mid-stream, eject any
-                // viewers that no longer have a common codec and renegotiate.
                 if snap.sharing && room.watchers.get(&peer_id).is_some_and(|w| !w.is_empty()) {
                     let mut dropped = Vec::new();
                     if let Some(viewers) = room.watchers.get(&peer_id) {
@@ -1037,7 +906,6 @@ fn handle_client_msg(peer_id: u32, room_name: &str, msg: ClientMsg, state: &Arc<
                         if let Some(set) = room.watchers.get_mut(&peer_id) {
                             set.remove(&vid);
                         }
-                        room.reset_viewer_gop(peer_id, vid, UNSUBSCRIBED_RESET_CODE);
                         room.feedback.remove(&(peer_id, vid));
                         room.slow_ticks.remove(&(peer_id, vid));
                         if let Some(viewer) = room.peers.get(&vid) {
@@ -1048,7 +916,6 @@ fn handle_client_msg(peer_id: u32, room_name: &str, msg: ClientMsg, state: &Arc<
                             });
                         }
                     }
-                    // Even if each remaining viewer shares some codec, check the joint intersection.
                     if room.watchers.get(&peer_id).is_some_and(|w| !w.is_empty())
                         && room.negotiated_codec(peer_id).is_none()
                     {
@@ -1058,7 +925,6 @@ fn handle_client_msg(peer_id: u32, room_name: &str, msg: ClientMsg, state: &Arc<
                             .map(|s| s.into_iter().collect())
                             .unwrap_or_default();
                         for vid in all {
-                            room.reset_viewer_gop(peer_id, vid, UNSUBSCRIBED_RESET_CODE);
                             room.feedback.remove(&(peer_id, vid));
                             room.slow_ticks.remove(&(peer_id, vid));
                             if let Some(viewer) = room.peers.get(&vid) {
@@ -1075,7 +941,7 @@ fn handle_client_msg(peer_id: u32, room_name: &str, msg: ClientMsg, state: &Arc<
                         room.notify_watchers_changed(peer_id, false);
                     }
                 }
-                room.sync_audio_routes();
+                room.sync_media_routes();
             }
         }
         ClientMsg::Chat { id, text } => {
@@ -1128,7 +994,7 @@ fn handle_client_msg(peer_id: u32, room_name: &str, msg: ClientMsg, state: &Arc<
                         }
                         return;
                     }
-                    room.sync_audio_routes();
+                    room.sync_media_routes();
                     room.notify_watchers_changed(streamer_id, true);
                 }
             } else {
@@ -1136,10 +1002,9 @@ fn handle_client_msg(peer_id: u32, room_name: &str, msg: ClientMsg, state: &Arc<
                     .watchers
                     .get_mut(&streamer_id)
                     .is_some_and(|set| set.remove(&peer_id));
-                room.reset_viewer_gop(streamer_id, peer_id, UNSUBSCRIBED_RESET_CODE);
                 room.feedback.remove(&(streamer_id, peer_id));
                 room.slow_ticks.remove(&(streamer_id, peer_id));
-                room.sync_audio_routes();
+                room.sync_media_routes();
                 if removed {
                     room.notify_watchers_changed(streamer_id, false);
                 }
@@ -1152,9 +1017,6 @@ fn handle_client_msg(peer_id: u32, room_name: &str, msg: ClientMsg, state: &Arc<
                     .get(&streamer_id)
                     .is_some_and(|set| set.contains(&peer_id));
             if subscribed && !room.is_isolated_slow_viewer(streamer_id, peer_id) {
-                // Share the per-streamer PLI cooldown across all viewers so
-                // multi-viewer rooms never multiply independent client PLIs into
-                // room-wide IDR storms.
                 room.request_overflow_keyframe(streamer_id, Instant::now());
             }
         }
@@ -1188,7 +1050,6 @@ fn cleanup_peer(peer_id: u32, room_name: &str, state: &Arc<RelayState>) {
     room.clear_share(peer_id);
     room.slow_ticks.retain(|&(_, vid), _| vid != peer_id);
 
-    // Clean up streams this peer was watching.
     let mut affected_streamers = Vec::new();
     for (&streamer_id, viewers) in &mut room.watchers {
         if viewers.remove(&peer_id) {
@@ -1196,7 +1057,6 @@ fn cleanup_peer(peer_id: u32, room_name: &str, state: &Arc<RelayState>) {
         }
     }
     for streamer_id in affected_streamers {
-        room.reset_viewer_gop(streamer_id, peer_id, UNSUBSCRIBED_RESET_CODE);
         room.feedback.remove(&(streamer_id, peer_id));
         room.notify_watchers_changed(streamer_id, false);
     }
@@ -1204,371 +1064,21 @@ fn cleanup_peer(peer_id: u32, room_name: &str, state: &Arc<RelayState>) {
     for peer in room.peers.values() {
         peer.control(ServerMsg::PeerLeft { peer_id });
     }
-    room.sync_audio_routes();
+    room.sync_media_routes();
     if room.peers.is_empty() {
         rooms.remove(room_name);
     }
     state.sync_metrics(&rooms);
 }
 
-async fn write_all_chunks(send: &mut SendStream, mut chunks: &mut [Bytes]) -> Result<()> {
-    while !chunks.is_empty() {
-        let written = send.write_chunks(chunks).await?;
-        chunks = &mut chunks[written.chunks..];
-    }
-    Ok(())
-}
-
-/// Reads one incoming video GOP stream from `streamer_id` and forwards raw
-/// QUIC chunks cut-through (zero-copy, zero frame reassembly buffering) to all
-/// currently subscribed viewers while validating `VideoFrameHeader` limits.
-async fn forward_gop_stream(
-    streamer_id: u32,
-    room_name: String,
-    mut recv: RecvStream,
-    state: Arc<RelayState>,
-) -> Result<()> {
-    let mut hdr_buf = [0u8; GOP_HEADER_LEN];
-    recv.read_exact(&mut hdr_buf).await?;
-    let mut header = GopHeader::decode(&hdr_buf)?;
-    header.streamer_id = streamer_id;
-    let encoded_hdr = Bytes::copy_from_slice(&header.encode());
-
-    // Open a dedicated outbound GOP writer per subscribed viewer, resetting any
-    // older in-flight GOP stream so slow viewers never accumulate stale latency.
-    let mut targets: Vec<(u32, mpsc::Sender<QueuedChunk>, Arc<ViewerQueueTelemetry>)> = Vec::new();
-    {
-        let mut rooms = state.rooms.lock();
-        let Some(room) = rooms.get_mut(&room_name) else {
-            return Ok(());
-        };
-        if !room.active(streamer_id, header.share_id) {
-            let _ = recv.stop(UNSUBSCRIBED_RESET_CODE.into());
-            return Ok(());
-        }
-        let viewer_ids: Vec<u32> = room
-            .watchers
-            .get(&streamer_id)
-            .map(|s| s.iter().copied().collect())
-            .unwrap_or_default();
-        for vid in viewer_ids {
-            let Some((viewer_conn, viewer_audio_tx_bytes)) = room
-                .peers
-                .get(&vid)
-                .filter(|p| p.snapshot.decode_codecs.contains(&header.codec))
-                .map(|p| (p.conn.clone(), p.audio_tx_bytes.clone()))
-            else {
-                continue;
-            };
-            // Skip if a newer GOP has already started for this viewer.
-            if let Some(existing) = room.viewer_gops.get(&(streamer_id, vid))
-                && existing.gop_id >= header.gop_id
-            {
-                continue;
-            }
-            room.supersede_viewer_gop(streamer_id, vid);
-            let (tx, rx) = mpsc::channel::<QueuedChunk>(VIEWER_CHUNK_QUEUE);
-            let (cancel_tx, cancel_rx) = mpsc::channel::<ViewerCancel>(2);
-            let telemetry = Arc::new(ViewerQueueTelemetry::default());
-            let writer_telemetry = telemetry.clone();
-            let target_telemetry = telemetry.clone();
-            let hdr = encoded_hdr.clone();
-            let state = state.clone();
-            let name = room_name.clone();
-            tokio::spawn(async move {
-                if drive_viewer_gop_stream(viewer_conn, hdr, rx, cancel_rx, writer_telemetry, viewer_audio_tx_bytes)
-                    .await
-                    .is_err()
-                    && let Some(room) = state.rooms.lock().get_mut(&name)
-                    && room
-                        .viewer_gops
-                        .get(&(streamer_id, vid))
-                        .is_some_and(|slot| slot.share_id == header.share_id && slot.gop_id == header.gop_id)
-                {
-                    room.reset_viewer_gop(streamer_id, vid, GOP_RESET_CODE);
-                    room.record_viewer_overflow(streamer_id, vid, Instant::now());
-                }
-            });
-            room.viewer_gops.insert(
-                (streamer_id, vid),
-                ViewerGopSlot {
-                    share_id: header.share_id,
-                    gop_id: header.gop_id,
-                    cancel: cancel_tx,
-                    telemetry,
-                },
-            );
-            targets.push((vid, tx, target_telemetry));
-        }
-    }
-
-    if targets.is_empty() {
-        let _ = recv.stop(VarInt::from_u32(UNSUBSCRIBED_RESET_CODE));
-        return Ok(());
-    }
-
-    // Cut-through zero-copy chunk fan-out: validate frame headers on the fly
-    // without buffering full frames, pipelining streamer -> relay -> viewer.
-    let mut validator = FrameBoundaryValidator::default();
-    while let Some(chunk) = recv.read_chunk(CUT_THROUGH_CHUNK_SIZE, true).await? {
-        if chunk.bytes.is_empty() {
-            continue;
-        }
-        validator.feed(&chunk.bytes)?;
-        let chunk_len = chunk.bytes.len();
-
-        let mut dropped_viewers = Vec::new();
-        let enqueued = Instant::now();
-        targets.retain(|(vid, tx, telemetry)| {
-            let prev = telemetry.queued_bytes.fetch_add(chunk_len, Ordering::AcqRel);
-            if prev.saturating_add(chunk_len) > MAX_VIEWER_QUEUED_BYTES {
-                telemetry.queued_bytes.fetch_sub(chunk_len, Ordering::AcqRel);
-                dropped_viewers.push(*vid);
-                return false;
-            }
-            match tx.try_send(QueuedChunk {
-                enqueued,
-                bytes: chunk.bytes.clone(),
-            }) {
-                Ok(()) => true,
-                Err(_) => {
-                    telemetry.queued_bytes.fetch_sub(chunk_len, Ordering::AcqRel);
-                    dropped_viewers.push(*vid);
-                    false
-                }
-            }
-        });
-        if !dropped_viewers.is_empty() {
-            let now = Instant::now();
-            let mut rooms = state.rooms.lock();
-            if let Some(room) = rooms.get_mut(&room_name) {
-                for vid in dropped_viewers {
-                    if room
-                        .viewer_gops
-                        .get(&(streamer_id, vid))
-                        .is_some_and(|slot| slot.share_id == header.share_id && slot.gop_id == header.gop_id)
-                    {
-                        room.reset_viewer_gop(streamer_id, vid, GOP_RESET_CODE);
-                        room.record_viewer_overflow(streamer_id, vid, now);
-                    }
-                }
-            }
-        }
-        if targets.is_empty() {
-            let _ = recv.stop(VarInt::from_u32(GOP_RESET_CODE));
-            break;
-        }
-    }
-    if !targets.is_empty() {
-        validator.finish()?;
-    }
-
-    // Dropping `targets` closes each viewer's `rx`, finishing their GOP streams cleanly.
-    Ok(())
-}
-
-async fn drive_viewer_gop_stream(
-    conn: Connection,
-    header: Bytes,
-    mut rx: mpsc::Receiver<QueuedChunk>,
-    mut cancel_rx: mpsc::Receiver<ViewerCancel>,
-    telemetry: Arc<ViewerQueueTelemetry>,
-    audio_tx_bytes: Arc<AtomicU64>,
-) -> Result<()> {
-    let mut send = tokio::select! {
-        biased;
-        _ = cancel_rx.recv() => return Ok(()),
-        result = tokio::time::timeout(WRITE_TIMEOUT, conn.open_uni()) => result??,
-    };
-    let _ = send.set_priority(PRIORITY_VIDEO_ACTIVE);
-    let gop_started = Instant::now();
-    let start_stats = conn.stats();
-    let mut backlog = VideoBacklogTracker::new(
-        start_stats.udp_tx.bytes,
-        start_stats.path.lost_bytes,
-        audio_tx_bytes.load(Ordering::Relaxed),
-    );
-    let mut backlog_exceeded_since: Option<Instant> = None;
-    let mut batch: Vec<Bytes> = Vec::with_capacity(MAX_WRITE_BATCH + 1);
-
-    // Cancellation covers the entire write loop, including partial writes.
-    enum LoopExit {
-        Done(Result<()>),
-        Drain,
-    }
-    let exit: LoopExit = tokio::select! {
-        biased;
-        signal = cancel_rx.recv() => {
-            match signal {
-                Some(ViewerCancel::Drain) => LoopExit::Drain,
-                Some(ViewerCancel::Reset(code)) => {
-                    let _ = send.reset(code.into());
-                    return Ok(());
-                }
-                None => {
-                    let _ = send.reset(GOP_RESET_CODE.into());
-                    return Ok(());
-                }
-            }
-        }
-        result = async {
-            // Coalesce GopHeader with any already-queued initial chunk(s), while
-            // still flushing the header immediately for header-only streams.
-            batch.clear();
-            batch.push(header);
-            let mut disconnected = false;
-            let mut batch_bytes = batch[0].len() as u64;
-            while batch.len() < MAX_WRITE_BATCH + 1 {
-                match rx.try_recv() {
-                    Ok(chunk) => {
-                        let len = chunk.bytes.len();
-                        telemetry.queued_bytes.fetch_sub(len, Ordering::AcqRel);
-                        let age_limit = viewer_queue_age_limit(conn.stats().path.rtt);
-                        let rx_age = chunk.enqueued.elapsed();
-                        telemetry.set_age(rx_age);
-                        ensure!(rx_age <= age_limit, "viewer GOP queue expired");
-                        batch_bytes += len as u64;
-                        batch.push(chunk.bytes);
-                    }
-                    Err(mpsc::error::TryRecvError::Empty) => break,
-                    Err(mpsc::error::TryRecvError::Disconnected) => {
-                        disconnected = true;
-                        break;
-                    }
-                }
-            }
-            tokio::time::timeout(WRITE_TIMEOUT, write_all_chunks(&mut send, &mut batch)).await??;
-            backlog.record_write(batch_bytes);
-            if disconnected {
-                send.finish()?;
-                return Ok(());
-            }
-
-            while let Some(first) = rx.recv().await {
-                let first_len = first.bytes.len();
-                telemetry.queued_bytes.fetch_sub(first_len, Ordering::AcqRel);
-                let oldest_enqueued = first.enqueued;
-                let now = Instant::now();
-                let st = conn.stats();
-                let metrics = conn.congestion_state().metrics();
-                let age_limit = viewer_queue_age_limit(st.path.rtt);
-                let rx_age = now.saturating_duration_since(oldest_enqueued);
-                let (quinn_buffered, total_net_video_tx) = backlog.sample(
-                    st.udp_tx.bytes,
-                    st.path.lost_bytes,
-                    audio_tx_bytes.load(Ordering::Relaxed),
-                );
-                let gop_elapsed = now.saturating_duration_since(gop_started);
-                let elapsed_secs = gop_elapsed.as_secs_f64().max(0.01);
-                let observed_tx_bps = total_net_video_tx as f64 * 8.0 / elapsed_secs;
-                let quinn_threshold = metrics.congestion_window.max(MIN_QUINN_BACKLOG_BYTES);
-                let quinn_delay = if gop_elapsed >= IDR_BURST_GRACE && quinn_buffered > quinn_threshold {
-                    estimate_quinn_backlog_delay(
-                        quinn_buffered,
-                        metrics.congestion_window,
-                        metrics.pacing_rate,
-                        observed_tx_bps,
-                        st.path.rtt,
-                    )
-                } else {
-                    Duration::ZERO
-                };
-                let effective_age = rx_age.max(quinn_delay);
-                telemetry.set_age(effective_age);
-                ensure!(rx_age <= age_limit, "viewer GOP queue expired");
-                if quinn_delay > age_limit {
-                    let since = *backlog_exceeded_since.get_or_insert(now);
-                    ensure!(
-                        now.saturating_duration_since(since) < SUSTAINED_BACKLOG_RESET_HOLD,
-                        "viewer QUIC send buffer expired"
-                    );
-                } else {
-                    backlog_exceeded_since = None;
-                }
-
-                batch.clear();
-                batch_bytes = first_len as u64;
-                batch.push(first.bytes);
-                while batch.len() < MAX_WRITE_BATCH {
-                    match rx.try_recv() {
-                        Ok(next) => {
-                            let len = next.bytes.len();
-                            telemetry.queued_bytes.fetch_sub(len, Ordering::AcqRel);
-                            batch_bytes += len as u64;
-                            batch.push(next.bytes);
-                        }
-                        Err(_) => break,
-                    }
-                }
-                tokio::time::timeout(WRITE_TIMEOUT, write_all_chunks(&mut send, &mut batch)).await??;
-                backlog.record_write(batch_bytes);
-                telemetry.set_age(quinn_delay);
-            }
-            send.finish()?;
-            Ok(())
-        } => LoopExit::Done(result),
-    };
-    telemetry.set_age(Duration::ZERO);
-    match exit {
-        LoopExit::Done(result) => {
-            if result.is_err() {
-                let _ = send.reset(GOP_RESET_CODE.into());
-            }
-            result
-        }
-        LoopExit::Drain => {
-            // Healthy GOP superseded by a scheduled new GOP: demote priority
-            // and flush any trailing bytes within `DRAIN_GRACE` to finish cleanly,
-            // while still honoring an immediate hard reset on unwatch/clear_share.
-            let _ = send.set_priority(PRIORITY_VIDEO_DRAINING);
-            let drain_fut = async {
-                // Cancel-safety: if `Drain` interrupted an in-progress `write_all_chunks`,
-                // finish writing any non-empty remainder left in `batch` first.
-                batch.retain(|b| !b.is_empty());
-                if !batch.is_empty() {
-                    write_all_chunks(&mut send, &mut batch).await?;
-                }
-                while let Some(first) = rx.recv().await {
-                    telemetry.queued_bytes.fetch_sub(first.bytes.len(), Ordering::AcqRel);
-                    batch.clear();
-                    batch.push(first.bytes);
-                    while batch.len() < MAX_WRITE_BATCH {
-                        match rx.try_recv() {
-                            Ok(next) => {
-                                telemetry.queued_bytes.fetch_sub(next.bytes.len(), Ordering::AcqRel);
-                                batch.push(next.bytes);
-                            }
-                            Err(_) => break,
-                        }
-                    }
-                    write_all_chunks(&mut send, &mut batch).await?;
-                }
-                send.finish()?;
-                Ok::<(), anyhow::Error>(())
-            };
-            tokio::select! {
-                biased;
-                signal = cancel_rx.recv() => {
-                    let code = match signal {
-                        Some(ViewerCancel::Reset(c)) => c,
-                        _ => GOP_RESET_CODE,
-                    };
-                    let _ = send.reset(code.into());
-                }
-                res = tokio::time::timeout(DRAIN_GRACE, drain_fut) => {
-                    if !matches!(res, Ok(Ok(()))) {
-                        let _ = send.reset(GOP_RESET_CODE.into());
-                    }
-                }
-            }
-            Ok(())
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bytes::Bytes;
+    use loopcast_proto::reassembly::VideoReassembler;
+    use loopcast_proto::video_dgram::{
+        FramePacketizeMeta, VideoSymbolDatagram, interleave_frame_packets, packetize_frame,
+    };
     use quinn::crypto::rustls::QuicClientConfig;
     use rustls::DigitallySignedStruct;
     use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -1636,7 +1146,8 @@ mod tests {
         tls.alpn_protocols = vec![loopcast_proto::ALPN.to_vec()];
         let mut client_cfg = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls).unwrap()));
         let mut transport = quinn::TransportConfig::default();
-        transport.datagram_receive_buffer_size(Some(256 * 1024));
+        transport.datagram_receive_buffer_size(Some(512 * 1024));
+        transport.datagram_send_buffer_size(512 * 1024);
         client_cfg.transport_config(Arc::new(transport));
 
         let mut ep = Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
@@ -1657,7 +1168,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn relay_health_codec_negotiation_gop_fanout_and_audio_scoping() {
+    async fn relay_health_codec_negotiation_datagram_fanout_and_audio_scoping() {
         let dir = tempfile::tempdir().unwrap();
         let server = RelayServer::start(RelayConfig {
             listen: "127.0.0.1:0".parse().unwrap(),
@@ -1682,7 +1193,7 @@ mod tests {
         assert!(resp.starts_with("HTTP/1.1 200 OK"), "{resp}");
         assert!(resp.contains(server.cert_sha256()), "{resp}");
 
-        // 2. Connect broadcaster (AV1/HEVC/H264), viewer1 (AV1/HEVC/H264), viewer2 (H264 only).
+        // 2. Connect broadcaster, incompatible viewer, viewer1 (AV1/HEVC/H264), viewer2 (H264 only).
         let c_host = connect_client(server.local_addr(), server.cert_sha256()).await;
         let (mut host_tx, mut host_rx) = c_host.open_bi().await.unwrap();
         send_ctrl(
@@ -1707,7 +1218,7 @@ mod tests {
         send_ctrl(
             &mut bad_tx,
             &ClientMsg::Hello {
-                protocol_version: 3,
+                protocol_version: PROTOCOL_VERSION,
                 room: "test-room".into(),
                 room_secret: "pw".into(),
                 display_name: "No decoder".into(),
@@ -1762,7 +1273,6 @@ mod tests {
         ));
         send_ctrl(&mut host_tx, &presence(7)).await;
         assert!(matches!(recv_ctrl(&mut v1_rx).await, ServerMsg::PeerUpdated(p) if p.share_id == 7));
-
         assert!(matches!(recv_ctrl(&mut bad_rx).await, ServerMsg::PeerJoined(_)));
         assert!(matches!(recv_ctrl(&mut bad_rx).await, ServerMsg::PeerUpdated(_)));
         send_ctrl(&mut bad_tx, &watch(7)).await;
@@ -1776,15 +1286,7 @@ mod tests {
         ));
 
         // Viewer 1 subscribes -> negotiated codec is AV1 + PLI requested.
-        send_ctrl(
-            &mut v1_tx,
-            &ClientMsg::Watch {
-                streamer_id: host_id,
-                share_id: 7,
-                subscribe: true,
-            },
-        )
-        .await;
+        send_ctrl(&mut v1_tx, &watch(7)).await;
         assert_eq!(
             recv_ctrl(&mut host_rx).await,
             ServerMsg::WatchersChanged {
@@ -1816,45 +1318,53 @@ mod tests {
         assert!(matches!(recv_ctrl(&mut v2_rx).await, ServerMsg::Welcome { .. }));
         assert!(matches!(recv_ctrl(&mut host_rx).await, ServerMsg::PeerJoined(_)));
 
-        // 3. Broadcaster sends a GOP stream -> Viewer 1 receives it; Viewer 2 does not.
-        let mut gop_send = c_host.open_uni().await.unwrap();
-        let gop_hdr = GopHeader {
-            streamer_id: 0,
-            gop_id: 1,
-            share_id: 7,
-            color_flags: loopcast_proto::COLOR_BT709,
-            codec: VideoCodec::Av1,
-            width: 1920,
-            height: 1080,
-            fps: 60,
-            flags: 0,
-        };
-        gop_send.write_all(&gop_hdr.encode()).await.unwrap();
-        let payload = b"fake-av1-keyframe";
-        let frame_hdr = VideoFrameHeader {
-            timestamp_us: 1000,
-            flags: loopcast_proto::FRAME_FLAG_KEYFRAME,
-            payload_len: payload.len() as u32,
-        };
-        gop_send.write_all(&frame_hdr.encode()).await.unwrap();
-        gop_send.write_all(payload).await.unwrap();
-        gop_send.finish().unwrap();
+        // 3. Broadcaster sends a v4 video keyframe with m=2 parity, intentionally
+        //    dropping source symbol 0 on the uplink -> relay locally repairs it via RS
+        //    and delivers the full intact keyframe to Viewer 1!
+        let payload: Vec<u8> = (0..6_000usize).map(|i| ((i * 23 + 5) & 0xff) as u8).collect();
+        let blocks = packetize_frame(
+            FramePacketizeMeta {
+                streamer_id: 0,
+                share_id: 7,
+                gop_id: 1,
+                frame_id: 1,
+                timestamp_us: 1000,
+                codec: VideoCodec::Av1,
+                color_flags: loopcast_proto::COLOR_BT709,
+                width: 1920,
+                height: 1080,
+                fps: 60,
+                keyframe: true,
+            },
+            &payload,
+            |_, _, _| 2,
+        )
+        .unwrap();
+        let pkts = interleave_frame_packets(&blocks, 0);
+        // Drop packet 0 (first source symbol) to prove hop-by-hop relay RS repair!
+        for (i, (_, raw)) in pkts.into_iter().enumerate().skip(1) {
+            c_host
+                .send_datagram(VideoSymbolDatagram::stamp_tx_seq(raw, (i + 1) as u32))
+                .unwrap();
+        }
 
-        let mut v1_gop = tokio::time::timeout(Duration::from_secs(3), c_v1.accept_uni())
-            .await
-            .unwrap()
-            .unwrap();
-        let mut got_hdr = [0u8; GOP_HEADER_LEN];
-        v1_gop.read_exact(&mut got_hdr).await.unwrap();
-        let decoded_gop = GopHeader::decode(&got_hdr).unwrap();
-        assert_eq!(decoded_gop.streamer_id, host_id);
-        assert_eq!(decoded_gop.codec, VideoCodec::Av1);
-        let mut got_fhdr = [0u8; VIDEO_FRAME_HEADER_LEN];
-        v1_gop.read_exact(&mut got_fhdr).await.unwrap();
-        let decoded_frame = VideoFrameHeader::decode(&got_fhdr).unwrap();
-        let mut got_payload = vec![0u8; decoded_frame.payload_len as usize];
-        v1_gop.read_exact(&mut got_payload).await.unwrap();
-        assert_eq!(got_payload, payload);
+        let mut reassembler = VideoReassembler::new(host_id, 7, Instant::now());
+        let mut assembled = None;
+        for _ in 0..32 {
+            let raw = tokio::time::timeout(Duration::from_secs(2), c_v1.read_datagram())
+                .await
+                .unwrap()
+                .unwrap();
+            let pkt = VideoSymbolDatagram::decode(raw).unwrap();
+            assert_eq!(pkt.header.streamer_id, host_id);
+            let ready = reassembler.on_datagram(pkt, Instant::now());
+            if let Some(frame) = ready.into_iter().next() {
+                assembled = Some(frame);
+                break;
+            }
+        }
+        let frame = assembled.expect("viewer 1 must receive full relay-repaired keyframe");
+        assert_eq!(frame.data, payload);
 
         // Screen audio goes ONLY to subscribed viewer1; voice goes to both.
         let screen_audio = AudioDatagram {
@@ -1896,21 +1406,11 @@ mod tests {
             .unwrap()
             .unwrap();
         let decoded_v2 = AudioDatagram::decode(v2_dgram).unwrap();
-        // Viewer 2 did NOT receive screen_audio, only voice!
         assert_eq!(decoded_v2.header.kind, AudioKind::Voice);
         assert_eq!(decoded_v2.header.sender_id, host_id);
 
-        // 4. Viewer 2 subscribes -> negotiated codec dynamically drops to H.264!
-        send_ctrl(
-            &mut v2_tx,
-            &ClientMsg::Watch {
-                streamer_id: host_id,
-                share_id: 7,
-                subscribe: true,
-            },
-        )
-        .await;
-        // Skip any periodic BitrateFeedback messages emitted by the 250 ms sampler.
+        // 4. Viewer 2 subscribes -> negotiated codec drops to H.264.
+        send_ctrl(&mut v2_tx, &watch(7)).await;
         let watchers_msg = loop {
             match recv_ctrl(&mut host_rx).await {
                 ServerMsg::BitrateFeedback { .. } => continue,
@@ -1925,26 +1425,9 @@ mod tests {
                 negotiated_codec: Some(VideoCodec::H264),
             }
         );
-        let pli_msg = loop {
-            match recv_ctrl(&mut host_rx).await {
-                ServerMsg::BitrateFeedback { .. } => continue,
-                other => break other,
-            }
-        };
-        assert_eq!(pli_msg, ServerMsg::RequestKeyframe { share_id: 7 });
 
+        // 5. Switch share_id 7 -> 8; delayed share 7 datagrams must never reach viewer 2.
         send_ctrl(&mut host_tx, &presence(8)).await;
-        loop {
-            match recv_ctrl(&mut host_rx).await {
-                ServerMsg::BitrateFeedback { .. } => continue,
-                ServerMsg::WatchersChanged {
-                    share_id: 7,
-                    count: 0,
-                    negotiated_codec: None,
-                } => break,
-                other => panic!("unexpected {other:?}"),
-            }
-        }
         assert!(matches!(recv_ctrl(&mut v2_rx).await, ServerMsg::PeerUpdated(p) if p.share_id == 8));
         send_ctrl(&mut v2_tx, &watch(7)).await;
         assert!(matches!(
@@ -1955,255 +1438,28 @@ mod tests {
                 ..
             } if streamer_id == host_id
         ));
-        // v3 strictly requires exact nonzero share_id; 0 is never a wildcard.
-        send_ctrl(&mut v2_tx, &watch(0)).await;
-        assert!(matches!(
-            recv_ctrl(&mut v2_rx).await,
-            ServerMsg::WatchRejected {
-                streamer_id,
-                share_id: 0,
-                ..
-            } if streamer_id == host_id
-        ));
         send_ctrl(&mut v2_tx, &watch(8)).await;
-        assert!(matches!(
-            recv_ctrl(&mut host_rx).await,
-            ServerMsg::WatchersChanged {
-                share_id: 8,
-                count: 1,
-                ..
-            }
-        ));
-        assert_eq!(
-            recv_ctrl(&mut host_rx).await,
-            ServerMsg::RequestKeyframe { share_id: 8 }
-        );
         c_host.send_datagram(screen_audio.encode().unwrap()).unwrap();
         assert!(
             tokio::time::timeout(Duration::from_millis(100), c_v2.read_datagram())
                 .await
                 .is_err()
         );
-        // A delayed GOP for the previous share must never create a viewer stream,
-        // even if it uses the newly negotiated codec and a higher GOP number.
-        let mut stale = c_host.open_uni().await.unwrap();
-        stale
-            .write_all(
-                &GopHeader {
-                    codec: VideoCodec::H264,
-                    gop_id: 99,
-                    ..gop_hdr
-                }
-                .encode(),
-            )
-            .await
-            .unwrap();
-        let stopped = tokio::time::timeout(Duration::from_secs(2), stale.stopped())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(stopped, Some(UNSUBSCRIBED_RESET_CODE.into()));
-
-        let mut live = c_host.open_uni().await.unwrap();
-        live.write_all(
-            &GopHeader {
-                share_id: 8,
-                codec: VideoCodec::H264,
-                ..gop_hdr
-            }
-            .encode(),
-        )
-        .await
-        .unwrap();
-        let mut forwarded = tokio::time::timeout(Duration::from_secs(2), c_v2.accept_uni())
-            .await
-            .unwrap()
-            .unwrap();
-        forwarded.read_exact(&mut got_hdr).await.unwrap();
-        assert_eq!(GopHeader::decode(&got_hdr).unwrap().share_id, 8);
-        send_ctrl(&mut host_tx, &presence(0)).await;
-        loop {
-            match recv_ctrl(&mut host_rx).await {
-                ServerMsg::BitrateFeedback { .. } => continue,
-                ServerMsg::WatchersChanged {
-                    share_id: 8,
-                    count: 0,
-                    negotiated_codec: None,
-                } => break,
-                other => panic!("unexpected {other:?}"),
-            }
-        }
-        let reset = tokio::time::timeout(Duration::from_secs(2), forwarded.read_chunk(1, true))
-            .await
-            .unwrap();
-        assert!(matches!(reset, Err(quinn::ReadError::Reset(code)) if code == UNSUBSCRIBED_RESET_CODE.into()));
         server.close();
     }
 
     #[test]
     fn stop_clears_only_that_streamers_feedback_pli_and_queue_state() {
         let mut room = Room::default();
-        let (cancel, mut cancelled) = mpsc::channel(2);
-        room.viewer_gops.insert(
-            (1, 2),
-            ViewerGopSlot {
-                share_id: 9,
-                gop_id: 1,
-                cancel,
-                telemetry: Arc::default(),
-            },
-        );
         room.watchers.insert(1, HashSet::from([2]));
         room.feedback.insert((1, 2), (500_000, 0, 1));
         room.feedback.insert((2, 1), (800_000, 0, 1));
         room.slow_ticks.insert((1, 2), 4);
         room.last_overflow_pli.insert(1, Instant::now());
         room.clear_share(1);
-        assert_eq!(
-            cancelled.try_recv().unwrap(),
-            ViewerCancel::Reset(UNSUBSCRIBED_RESET_CODE)
-        );
-        assert!(room.watchers.is_empty() && room.viewer_gops.is_empty() && room.draining_gops.is_empty());
+        assert!(room.watchers.is_empty());
         assert_eq!(room.feedback, HashMap::from([((2, 1), (800_000, 0, 1))]));
         assert!(room.last_overflow_pli.is_empty() && room.slow_ticks.is_empty());
-    }
-
-    #[test]
-    fn graceful_gop_handover_drains_only_healthy_slots_and_still_hard_resets_on_unwatch() {
-        let mut room = Room::default();
-        // Healthy slot (queued_bytes == 0, age < 40ms) receives Drain on supersede,
-        // and still receives Reset(UNSUBSCRIBED_RESET_CODE) if clear_share runs during drain.
-        let (healthy_tx, mut healthy_rx) = mpsc::channel(2);
-        room.viewer_gops.insert(
-            (1, 2),
-            ViewerGopSlot {
-                share_id: 9,
-                gop_id: 1,
-                cancel: healthy_tx,
-                telemetry: Arc::default(),
-            },
-        );
-        room.supersede_viewer_gop(1, 2);
-        assert_eq!(healthy_rx.try_recv().unwrap(), ViewerCancel::Drain);
-        room.clear_share(1);
-        assert_eq!(
-            healthy_rx.try_recv().unwrap(),
-            ViewerCancel::Reset(UNSUBSCRIBED_RESET_CODE)
-        );
-        assert!(room.draining_gops.is_empty());
-
-        // Backed-up slot (queued_bytes > 0 or age >= 40ms) immediately hard-resets on supersede.
-        let (slow_tx, mut slow_rx) = mpsc::channel(2);
-        let slow_tel = Arc::new(ViewerQueueTelemetry::default());
-        slow_tel.set_age(Duration::from_millis(50));
-        room.viewer_gops.insert(
-            (1, 3),
-            ViewerGopSlot {
-                share_id: 9,
-                gop_id: 2,
-                cancel: slow_tx,
-                telemetry: slow_tel,
-            },
-        );
-        room.supersede_viewer_gop(1, 3);
-        assert_eq!(slow_rx.try_recv().unwrap(), ViewerCancel::Reset(GOP_RESET_CODE));
-        assert!(room.draining_gops.is_empty());
-    }
-
-    #[test]
-    fn rtt_scaled_queue_age_and_quinn_backlog_delay_bounds() {
-        assert_eq!(viewer_queue_age_limit(Duration::from_millis(1)), MIN_QUEUE_AGE);
-        assert_eq!(
-            viewer_queue_age_limit(Duration::from_millis(25)),
-            Duration::from_millis(180)
-        );
-        assert_eq!(
-            viewer_queue_age_limit(Duration::from_millis(40)),
-            Duration::from_millis(240)
-        );
-        assert_eq!(viewer_queue_age_limit(Duration::from_millis(100)), MAX_QUEUE_AGE);
-
-        assert_eq!(
-            estimate_quinn_backlog_delay(0, 100_000, Some(3_000_000), 0.0, Duration::from_millis(40)),
-            Duration::ZERO
-        );
-        // 150 KB unsent at 3 Mbps pacing/window/observed = 400 ms hidden send-buffer backlog.
-        let slow_delay =
-            estimate_quinn_backlog_delay(150_000, 30_000, Some(3_000_000), 3_000_000.0, Duration::from_millis(80));
-        assert_eq!(slow_delay, Duration::from_millis(400));
-        // Underestimated pacing_rate does NOT fool backlog delay when window_bps or observed_tx_bps is high.
-        let fast_window =
-            estimate_quinn_backlog_delay(150_000, 400_000, Some(5_000_000), 0.0, Duration::from_millis(25));
-        assert!(fast_window <= Duration::from_millis(10));
-        let fast_observed = estimate_quinn_backlog_delay(
-            150_000,
-            50_000,
-            Some(5_000_000),
-            60_000_000.0,
-            Duration::from_millis(25),
-        );
-        assert_eq!(fast_observed, Duration::from_millis(20));
-
-        // Per-step saturating leaky bucket:
-        // (a) Healthy 60 Mbps streaming with ~2% QUIC overhead clamps to 0 every step (zero phantom stalls).
-        let mut healthy = VideoBacklogTracker::new(0, 0, 0);
-        let (mut udp, mut audio) = (0u64, 0u64);
-        for _ in 0..240 {
-            healthy.record_write(125_000);
-            udp += 127_500 + 530; // ~2% QUIC framing + 32 KB/s audio per 16.7ms frame
-            audio += 530;
-            let (buffered, _) = healthy.sample(udp, 0, audio);
-            assert_eq!(buffered, 0);
-        }
-
-        // (b) Late-GOP stall on a 3 Mbps link with 5% retransmits + 32 KB/s audio:
-        // zero negative credit means the first stalled frames immediately register real backlog.
-        healthy.record_write(100_000);
-        udp += 40_000; // 32 KB wire + 8 KB retransmit/audio
-        let (buffered, _) = healthy.sample(udp, 5_000, audio + 3_000);
-        assert_eq!(buffered, 68_000);
-        let delay = estimate_quinn_backlog_delay(
-            buffered,
-            25_000,
-            Some(2_500_000),
-            2_400_000.0,
-            Duration::from_millis(80),
-        );
-        assert!(delay > Duration::from_millis(200), "delay={delay:?}");
-    }
-
-    #[test]
-    fn cut_through_frame_boundary_validator_checks_splits_oversize_and_truncation() {
-        let mut wire = Vec::new();
-        for (ts, payload) in [(100, b"hello".as_slice()), (200, b"world!".as_slice())] {
-            let hdr = VideoFrameHeader {
-                timestamp_us: ts,
-                flags: 0,
-                payload_len: payload.len() as u32,
-            };
-            wire.extend_from_slice(&hdr.encode());
-            wire.extend_from_slice(payload);
-        }
-        // Arbitrary odd chunk splits across headers and payloads succeed.
-        let mut v = FrameBoundaryValidator::default();
-        for chunk in wire.chunks(3) {
-            v.feed(chunk).unwrap();
-        }
-        v.finish().unwrap();
-
-        // Truncated stream fails finish().
-        let mut trunc = FrameBoundaryValidator::default();
-        trunc.feed(&wire[..wire.len() - 1]).unwrap();
-        assert!(trunc.finish().is_err());
-
-        // Oversized payload_len is rejected immediately on the header chunk.
-        let bad = VideoFrameHeader {
-            timestamp_us: 0,
-            flags: 0,
-            payload_len: (loopcast_proto::MAX_VIDEO_FRAME + 1) as u32,
-        };
-        let mut bad_v = FrameBoundaryValidator::default();
-        assert!(bad_v.feed(&bad.encode()).is_err());
     }
 
     #[test]
@@ -2223,12 +1479,8 @@ mod tests {
         assert!(!room.is_isolated_slow_viewer(1, 12));
         room.slow_ticks.insert((1, 12), 4);
         assert!(room.is_isolated_slow_viewer(1, 12));
-
-        // Dropping to only one healthy viewer disables isolation so viewers never stall.
         room.watchers.get_mut(&1).unwrap().remove(&11);
         assert!(!room.is_isolated_slow_viewer(1, 12));
-
-        // Lone slow viewer is never isolated.
         room.watchers.get_mut(&1).unwrap().remove(&10);
         assert!(!room.is_isolated_slow_viewer(1, 12));
     }

@@ -1,28 +1,31 @@
-//! Shared QUIC v3 wire protocol for `loopcast` clients and the headless
+//! Shared QUIC v4 wire protocol for `loopcast` clients and the headless
 //! `loopcast-relay` SFU server.
 //!
 //! Transport layout:
 //! - One reliable bidirectional stream per peer for length-prefixed JSON
 //!   control messages (`ClientMsg` / `ServerMsg`).
-//! - One unidirectional QUIC stream per video GOP: starts with a fixed 31-byte
-//!   [`GopHeader`], followed by length-prefixed [`VideoFrameHeader`] + encoded
-//!   bitstream payloads until stream FIN. Slow viewers drop stale GOPs via
-//!   QUIC stream reset (`GOP_RESET_CODE`).
-//! - Unordered QUIC datagrams (RFC 9221) carrying [`AudioDatagram`] frames
-//!   (voice and screen-share audio).
+//! - Unordered QUIC datagrams (RFC 9221) carrying:
+//!   - [`AudioDatagram`] (`b'A'`): 48 kHz Opus voice and screen-share audio (highest priority).
+//!   - [`video_dgram::VideoSymbolDatagram`] (`b'D'`): fixed-MTU video source & GF(2^8) RS parity symbols.
+//!   - [`video_dgram::NackDatagram`] (`b'N'`): hop-by-hop selective deadline-aware NACK.
+//!   - [`video_dgram::LinkFeedbackDatagram`] (`b'F'`): per-hop raw loss & Gilbert-Elliott burst telemetry.
 
 pub mod bbr;
+pub mod fec;
 pub mod link;
+pub mod reassembly;
+pub mod scheduler;
+pub mod video_dgram;
 
 use anyhow::{Context, Result, bail, ensure};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use serde::{Deserialize, Serialize};
 
-/// QUIC ALPN identifier for Loopcast Phase 2 transport.
-pub const ALPN: &[u8] = b"loopcast/2";
+/// QUIC ALPN identifier for Loopcast Protocol v4 transport.
+pub const ALPN: &[u8] = b"loopcast/4";
 
 /// Wire protocol version carried in [`ClientMsg::Hello`].
-pub const PROTOCOL_VERSION: u16 = 3;
+pub const PROTOCOL_VERSION: u16 = 4;
 
 /// Longest room name, in UTF-8 bytes, accepted by clients and the relay.
 pub const MAX_ROOM_BYTES: usize = 256;
@@ -545,8 +548,9 @@ mod tests {
     }
 
     #[test]
-    fn v3_rejects_old_audio_codecs_and_defaults_missing_share_id() {
-        assert_eq!(PROTOCOL_VERSION, 3);
+    fn v4_rejects_old_audio_codecs_and_defaults_missing_share_id() {
+        assert_eq!(PROTOCOL_VERSION, 4);
+        assert_eq!(ALPN, b"loopcast/4");
         assert_eq!(AudioCodec::from_u8(2), None);
         assert_eq!(AudioCodec::from_u8(3), None);
         let msg: ServerMsg = decode_control(br#"{"type":"request_keyframe"}"#).unwrap();
