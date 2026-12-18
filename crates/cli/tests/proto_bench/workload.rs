@@ -540,7 +540,7 @@ impl BenchStreamer {
                         age,
                     ) {
                         let loss_rate = f64::from(sample.loss_ppm) / 1_000_000.0;
-                        let congested = link.is_queueing_congested() || age >= Duration::from_millis(50);
+                        let congested = link.is_queueing_congested();
                         let fec_overhead = {
                             let mut f = fec.lock().unwrap();
                             f.on_local_path_sample(loss_rate, congested, now);

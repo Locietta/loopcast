@@ -241,6 +241,7 @@ struct RelayBlock {
     dl_parity_emitted: bool,
     first_seen: Instant,
     last_symbol_at: Instant,
+    first_tx_seq: u32,
     last_tx_seq: u32,
     highest_sym: usize,
     uplink_nacked_mask: u32,
@@ -265,6 +266,7 @@ impl RelayBlock {
             dl_parity_emitted: false,
             first_seen: now,
             last_symbol_at: now,
+            first_tx_seq: header.tx_seq,
             last_tx_seq: header.tx_seq,
             highest_sym: 0,
             uplink_nacked_mask: 0,
@@ -346,6 +348,7 @@ impl RelayBlock {
         let wire_len = VIDEO_SYMBOL_HEADER_LEN + self.sym_len;
         let mut hdr = self.header;
         hdr.streamer_id = streamer_id;
+        hdr.m = target as u8;
         hdr.parity = true;
         hdr.repair = false;
         hdr.tx_seq = 0;
@@ -372,6 +375,8 @@ struct UplinkNackCtx {
     highest_fid: u32,
     highest_tx_seq: u32,
     has_tx_seq: bool,
+    last_tx_gap_seq: u32,
+    has_tx_gap: bool,
     ul_rtt: Duration,
     now: Instant,
 }
@@ -385,6 +390,8 @@ pub struct RelayShareCache {
     highest_frame_id: u32,
     highest_tx_seq: u32,
     has_tx_seq: bool,
+    last_tx_gap_seq: u32,
+    has_tx_gap: bool,
     cached_ul_rtt: Duration,
     last_rtt_sample: Instant,
     last_nack_scan: Instant,
@@ -404,6 +411,8 @@ impl RelayShareCache {
             highest_frame_id: 0,
             highest_tx_seq: 0,
             has_tx_seq: false,
+            last_tx_gap_seq: 0,
+            has_tx_gap: false,
             cached_ul_rtt: Duration::from_millis(30),
             last_rtt_sample: now - Duration::from_secs(1),
             last_nack_scan: now,
@@ -421,6 +430,8 @@ impl RelayShareCache {
             self.highest_frame_id = 0;
             self.highest_tx_seq = 0;
             self.has_tx_seq = false;
+            self.last_tx_gap_seq = 0;
+            self.has_tx_gap = false;
             self.frames.clear();
             self.loss_estimator.reset(now);
             self.fec_recovered = 0;
@@ -563,8 +574,17 @@ impl RelayShareCache {
         let parity_done = m_ann == 0 || b.highest_sym + 1 >= b.k + m_ann;
         let block_group_finished = fid < ctx.highest_fid || highest_group > (b_idx / 4);
         let unrecoverable = b.is_unrecoverable_by_fec();
+        let has_uplink_gap = ctx.has_tx_gap && (ctx.last_tx_gap_seq.wrapping_sub(b.first_tx_seq) as i32) >= 0;
 
-        let candidate_missing = if unrecoverable {
+        let candidate_missing = if !has_uplink_gap {
+            // No uplink tx_seq gap observed for this block — never fire premature uplink NACKs
+            // on clean links (fallback only after 14 ms if a frame finished incomplete).
+            if block_group_finished && idle >= Duration::from_millis(14) {
+                b.missing_bitmap()
+            } else {
+                0
+            }
+        } else if unrecoverable {
             if block_group_finished || parity_done || b.highest_sym + 1 >= b.k {
                 b.missing_bitmap()
             } else if b.highest_sym >= 2 {
@@ -587,7 +607,7 @@ impl RelayShareCache {
                 0
             }
         } else if (parity_done && (seq_advance > interleave_stride || idle >= UPLINK_NACK_GRACE))
-            || (block_group_finished && (seq_advance >= interleave_stride + 2 || idle >= Duration::from_millis(4)))
+            || (block_group_finished && idle >= Duration::from_millis(4))
         {
             b.missing_bitmap()
         } else {
@@ -649,9 +669,18 @@ impl RelayShareCache {
     ) {
         self.reset_if_share_changed(hdr.share_id, now);
         self.loss_estimator.on_seq(hdr.tx_seq);
-        if !self.has_tx_seq || (hdr.tx_seq.wrapping_sub(self.highest_tx_seq) as i32) > 0 {
+        if !self.has_tx_seq {
             self.highest_tx_seq = hdr.tx_seq;
             self.has_tx_seq = true;
+        } else {
+            let delta = hdr.tx_seq.wrapping_sub(self.highest_tx_seq) as i32;
+            if delta > 0 {
+                if delta > 1 {
+                    self.last_tx_gap_seq = hdr.tx_seq;
+                    self.has_tx_gap = true;
+                }
+                self.highest_tx_seq = hdr.tx_seq;
+            }
         }
 
         // Emit periodic 100 ms uplink loss/burst feedback back to the streamer.
@@ -769,13 +798,26 @@ impl RelayShareCache {
         if !hdr.parity {
             let sym_id = hdr.symbol_id as usize;
             if sym_id < blk.k && blk.sources[sym_id].is_none() {
-                blk.sources[sym_id] = Some(raw.clone());
-                blk.received_sources += 1;
-                single_forward = Some((is_new_gop && sym_id == 0 && block_idx == 0, raw));
-                if blk.received_sources == blk.k {
-                    blk.completed = true;
-                    blk.completed_at = Some(now);
-                    blk.parities.clear();
+                // Restamp uniquely-owned incoming datagram in-place once with the first
+                // compatible viewer's planned `m` so fanout across viewers with identical
+                // downlink `m` (e.g., S5 3x fanout) hits `restamp`'s zero-copy fast path.
+                let first_m = viewers
+                    .iter()
+                    .find(|v| v.decode_codecs.contains(&hdr.codec))
+                    .map_or(0, |v| {
+                        blk.planned_m_for_viewer(v, self.fec_enabled, total_blocks, interleave_depth)
+                    });
+                let prepared = VideoSymbolDatagram::restamp(raw, self.streamer_id, first_m, false, 0)
+                    .unwrap_or_else(|_| Bytes::new());
+                if !prepared.is_empty() {
+                    blk.sources[sym_id] = Some(prepared.clone());
+                    blk.received_sources += 1;
+                    single_forward = Some((is_new_gop && sym_id == 0 && block_idx == 0, prepared));
+                    if blk.received_sources == blk.k {
+                        blk.completed = true;
+                        blk.completed_at = Some(now);
+                        blk.parities.clear();
+                    }
                 }
             }
         } else if !blk.completed {
@@ -888,6 +930,8 @@ impl RelayShareCache {
                 highest_fid: self.highest_frame_id,
                 highest_tx_seq: self.highest_tx_seq,
                 has_tx_seq: self.has_tx_seq,
+                last_tx_gap_seq: self.last_tx_gap_seq,
+                has_tx_gap: self.has_tx_gap,
                 ul_rtt: self.ul_rtt(streamer_conn, now),
                 now,
             };
@@ -925,6 +969,8 @@ impl RelayShareCache {
                 highest_fid: self.highest_frame_id,
                 highest_tx_seq: self.highest_tx_seq,
                 has_tx_seq: self.has_tx_seq,
+                last_tx_gap_seq: self.last_tx_gap_seq,
+                has_tx_gap: self.has_tx_gap,
                 ul_rtt: self.ul_rtt(streamer_conn, now),
                 now,
             };
@@ -999,6 +1045,10 @@ impl RelayShareCache {
         let mut missing_on_relay = 0u32;
         let frame_past_head = nack.frame_id < self.highest_frame_id;
         let blk_idle_past_tail = now.saturating_duration_since(blk.last_symbol_at) >= Duration::from_millis(24);
+        let ul_m = blk.header.m as usize;
+        let ul_parity_done = ul_m == 0 || blk.highest_sym + 1 >= blk.k + ul_m;
+        let ul_rs_in_flight =
+            ul_m > 0 && !blk.is_unrecoverable_by_fec() && !ul_parity_done && !frame_past_head && !blk_idle_past_tail;
         for idx in 0..blk.k.min(32) {
             if ((nack.missing_bitmap >> idx) & 1) == 0 {
                 continue;
@@ -1014,9 +1064,9 @@ impl RelayShareCache {
                         now,
                     );
                 }
-            } else if frame_past_head || idx < blk.highest_sym || blk_idle_past_tail {
-                // Only forward upstream if this symbol has already been passed on the uplink
-                // (never forward premature viewer NACKs for unsent future symbols!).
+            } else if !ul_rs_in_flight && (frame_past_head || idx < blk.highest_sym || blk_idle_past_tail) {
+                // Only forward upstream if uplink RS parity is not already in flight to repair
+                // this block locally and the requested symbol has already passed on the uplink.
                 missing_on_relay |= 1u32 << idx;
             }
         }

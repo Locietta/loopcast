@@ -100,6 +100,7 @@ impl VideoSymbolHeader {
         f
     }
 
+    #[inline]
     pub fn encode(&self) -> [u8; VIDEO_SYMBOL_HEADER_LEN] {
         let mut out = [0u8; VIDEO_SYMBOL_HEADER_LEN];
         out[0] = VIDEO_DATAGRAM_MAGIC;
@@ -122,6 +123,7 @@ impl VideoSymbolHeader {
         out
     }
 
+    #[inline]
     pub fn decode(raw: &[u8]) -> Result<Self> {
         ensure!(
             raw.len() >= VIDEO_SYMBOL_HEADER_LEN,
@@ -305,6 +307,7 @@ impl NackDatagram {
         out.freeze()
     }
 
+    #[inline]
     pub fn decode(raw: &[u8]) -> Result<Self> {
         ensure!(
             raw.len() == NACK_DATAGRAM_LEN,
@@ -370,6 +373,7 @@ impl LinkFeedbackDatagram {
         out.freeze()
     }
 
+    #[inline]
     pub fn decode(raw: &[u8]) -> Result<Self> {
         ensure!(
             raw.len() == LINK_FB_DATAGRAM_LEN,
@@ -753,24 +757,26 @@ impl HopLossEstimator {
         let total = self.interval_received + self.interval_lost;
         if total >= 8 {
             let inst_loss = (self.interval_lost as f64 / total as f64).clamp(0.0, 1.0);
-            // React quickly upward on loss spikes; decay smoothly downward with hysteresis.
+            // React quickly upward on loss spikes; decay smoothly downward with faster
+            // clean recovery so transient shallow-buffer tail-drop spikes clear promptly.
             if inst_loss > self.fast_loss {
                 self.fast_loss = self.fast_loss * 0.40 + inst_loss * 0.60;
             } else {
-                self.fast_loss = self.fast_loss * 0.75 + inst_loss * 0.25;
+                self.fast_loss = self.fast_loss * 0.72 + inst_loss * 0.28;
             }
-            self.slow_loss = self.slow_loss * 0.85 + inst_loss * 0.15;
+            let slow_keep = if self.interval_lost == 0 { 0.78 } else { 0.85 };
+            self.slow_loss = self.slow_loss * slow_keep + inst_loss * (1.0 - slow_keep);
 
             if self.interval_bursts > 0 {
                 let inst_burst = (self.interval_burst_pkts as f64 / self.interval_bursts as f64).clamp(1.0, 16.0);
                 self.avg_burst = self.avg_burst * 0.60 + inst_burst * 0.40;
             } else if self.interval_lost == 0 {
-                self.avg_burst = (self.avg_burst * 0.85 + 1.0 * 0.15).max(1.0);
+                self.avg_burst = (self.avg_burst * 0.80 + 1.0 * 0.20).max(1.0);
             }
 
             if self.interval_lost == 0 {
                 let since = *self.last_clean_since.get_or_insert(now);
-                if now.saturating_duration_since(since) >= Duration::from_secs(2) {
+                if now.saturating_duration_since(since) >= Duration::from_millis(1200) {
                     self.fast_loss = 0.0;
                     self.slow_loss = 0.0;
                     self.avg_burst = 1.0;

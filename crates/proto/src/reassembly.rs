@@ -62,6 +62,7 @@ struct BlockAssembly {
     completed: bool,
     recovered_by_fec: bool,
     last_symbol_at: Instant,
+    first_tx_seq: u32,
     last_tx_seq: u32,
     highest_symbol_seen: usize,
     /// Source symbols already requested in an initial NACK pass.
@@ -83,6 +84,7 @@ impl BlockAssembly {
             completed: false,
             recovered_by_fec: false,
             last_symbol_at: now,
+            first_tx_seq: tx_seq,
             last_tx_seq: tx_seq,
             highest_symbol_seen: 0,
             nacked_mask: 0,
@@ -269,6 +271,9 @@ pub struct VideoReassembler {
     highest_seen_frame_id: u32,
     highest_tx_seq: u32,
     has_tx_seq: bool,
+    /// Latest `tx_seq` at which an actual downlink sequence jump (`delta > 1`) was observed.
+    last_tx_gap_seq: u32,
+    has_tx_gap: bool,
     last_datagram_at: Instant,
     chain_valid: bool,
     last_pli_at: Option<Instant>,
@@ -290,6 +295,8 @@ impl VideoReassembler {
             highest_seen_frame_id: 0,
             highest_tx_seq: 0,
             has_tx_seq: false,
+            last_tx_gap_seq: 0,
+            has_tx_gap: false,
             last_datagram_at: now,
             chain_valid: false,
             last_pli_at: None,
@@ -322,12 +329,21 @@ impl VideoReassembler {
         if h.streamer_id != self.streamer_id || h.share_id != self.share_id {
             return Vec::new();
         }
-        // Always track raw per-hop loss/burst on every valid datagram for this share.
+        // Always track raw per-hop loss/burst and downlink tx_seq gaps on every valid datagram.
         self.loss_estimator.on_seq(h.tx_seq);
         self.last_datagram_at = now;
-        if !self.has_tx_seq || (h.tx_seq.wrapping_sub(self.highest_tx_seq) as i32) > 0 {
+        if !self.has_tx_seq {
             self.highest_tx_seq = h.tx_seq;
             self.has_tx_seq = true;
+        } else {
+            let delta = h.tx_seq.wrapping_sub(self.highest_tx_seq) as i32;
+            if delta > 0 {
+                if delta > 1 {
+                    self.last_tx_gap_seq = h.tx_seq;
+                    self.has_tx_gap = true;
+                }
+                self.highest_tx_seq = h.tx_seq;
+            }
         }
 
         if h.frame_len == 0 || h.frame_len as usize > MAX_VIDEO_FRAME {
@@ -483,17 +499,34 @@ impl VideoReassembler {
             return Vec::new();
         }
         let rtt_ms = hop_rtt.as_millis().clamp(10, 120) as u64;
-        let p_deadline = Duration::from_millis((rtt_ms * 3 + 65).clamp(120, 220));
-        let idr_deadline = Duration::from_millis((rtt_ms * 4 + 120).clamp(220, 360));
+        let p_deadline = Duration::from_millis((rtt_ms * 3 + 75).clamp(160, 230));
+        let idr_deadline = Duration::from_millis((rtt_ms * 4 + 130).clamp(240, 380));
         let nack_min_margin = hop_rtt + Duration::from_millis(8);
         let nack_retry_gap = (hop_rtt + Duration::from_millis(6)).max(Duration::from_millis(12));
+
+        let link_idle = now.saturating_duration_since(self.last_datagram_at);
+        // Zero-cost hot-path short-circuit: when only one small in-flight frame is active,
+        // no downlink tx_seq gap has occurred, and the link is actively receiving packets,
+        // no NACK can be triggered.
+        if self.frames.len() == 1
+            && !self.has_tx_gap
+            && link_idle < Duration::from_millis(38)
+            && self
+                .frames
+                .values()
+                .next()
+                .is_some_and(|f| f.highest_group_seen == 0 && f.header.frame_id >= self.highest_seen_frame_id)
+        {
+            return Vec::new();
+        }
 
         let mut nacks = Vec::new();
         let next_needed = self.last_delivered_frame_id + 1;
         let highest_seen = self.highest_seen_frame_id;
         let highest_tx_seq = self.highest_tx_seq;
         let has_tx_seq = self.has_tx_seq;
-        let link_idle = now.saturating_duration_since(self.last_datagram_at);
+        let last_tx_gap_seq = self.last_tx_gap_seq;
+        let has_tx_gap = self.has_tx_gap;
 
         for (&fid, frame) in &mut self.frames {
             if frame.assembled.is_some() {
@@ -504,7 +537,8 @@ impl VideoReassembler {
             if frame.header.gop_id < self.highest_seen_gop_id {
                 continue;
             }
-            // Only NACK the next needed frame(s) or an active keyframe.
+            // Only NACK active keyframes and the next two frames (`next_needed ..= next_needed + 1`)
+            // so future frames still streaming in flight are never NACKed prematurely.
             if !frame.header.keyframe && (!self.chain_valid || fid > next_needed + 1) {
                 continue;
             }
@@ -542,11 +576,26 @@ impl VideoReassembler {
                     } else {
                         0
                     };
-                    let parity_done =
-                        block.m_announced == 0 || block.highest_symbol_seen + 1 >= block.k + block.m_announced;
+                    let all_symbols_reached = block.highest_symbol_seen + 1 >= block.k + block.m_announced;
+                    let parity_done = block.m_announced == 0 || all_symbols_reached;
                     let unrecoverable = block.is_unrecoverable_by_fec();
+                    // Distinguish true downlink packet loss (which creates a tx_seq jump at
+                    // this receiver) from an uplink drop currently being repaired locally on
+                    // the relay via uplink RS FEC (which arrives with consecutive tx_seq).
+                    let has_downlink_gap = has_tx_gap && (last_tx_gap_seq.wrapping_sub(block.first_tx_seq) as i32) >= 0;
 
-                    let candidate_missing = if unrecoverable {
+                    let candidate_missing = if !has_downlink_gap {
+                        // Zero downlink packet loss observed for this block: give relay uplink RS
+                        // repair (~1-2 ms) time to deliver missing symbols before sending a
+                        // fallback viewer NACK, and never treat `m_announced == 0` mid-block as tail-reached.
+                        if ((block_group_finished || all_symbols_reached) && idle >= Duration::from_millis(12))
+                            || link_idle >= Duration::from_millis(38)
+                        {
+                            block.missing_bitmap()
+                        } else {
+                            0
+                        }
+                    } else if unrecoverable {
                         if block_group_finished || parity_done || block.highest_symbol_seen + 1 >= block.k {
                             block.missing_bitmap()
                         } else if block.highest_symbol_seen >= 2 {
@@ -558,7 +607,7 @@ impl VideoReassembler {
                         }
                     } else if block.m_announced == 0 {
                         if (block_group_finished && (seq_advance > interleave_stride || idle >= NACK_REORDER_GRACE))
-                            || link_idle >= Duration::from_millis(24)
+                            || link_idle >= Duration::from_millis(38)
                         {
                             block.missing_bitmap()
                         } else if block.highest_symbol_seen >= 2 {
@@ -574,7 +623,7 @@ impl VideoReassembler {
                         }
                     } else if (parity_done && (seq_advance > interleave_stride || idle >= NACK_REORDER_GRACE))
                         || (block_group_finished && idle >= Duration::from_millis(6))
-                        || link_idle >= Duration::from_millis(30)
+                        || link_idle >= Duration::from_millis(42)
                     {
                         block.missing_bitmap()
                     } else {
@@ -658,11 +707,16 @@ impl VideoReassembler {
         // Scale frame deadlines realistically to path RTT so 2 NACK retries fit
         // while capping worst-case tail latency on truly dead frames.
         let rtt_ms = hop_rtt.as_millis().clamp(10, 120) as u64;
-        let p_deadline = Duration::from_millis((rtt_ms * 3 + 65).clamp(120, 220));
-        let idr_deadline = Duration::from_millis((rtt_ms * 4 + 120).clamp(220, 360));
+        let p_deadline = Duration::from_millis((rtt_ms * 3 + 75).clamp(160, 230));
+        let idr_deadline = Duration::from_millis((rtt_ms * 4 + 130).clamp(240, 380));
 
         // 1. Check expired frames (starting from oldest).
+        let newer_gop_kf_in_flight = self
+            .frames
+            .values()
+            .any(|f| f.header.keyframe && f.header.gop_id == self.highest_seen_gop_id && f.assembled.is_none());
         let mut expired_ids = Vec::new();
+        let mut superseded_ids = Vec::new();
         let mut broke_chain = false;
         for (&fid, frame) in &self.frames {
             if frame.assembled.is_some() {
@@ -674,6 +728,12 @@ impl VideoReassembler {
                 p_deadline
             };
             if now.saturating_duration_since(frame.created) >= deadline {
+                if newer_gop_kf_in_flight && frame.header.gop_id < self.highest_seen_gop_id {
+                    // This old-GOP frame's tail was intentionally evicted by the sender when
+                    // the newer GOP keyframe began; drop quietly without firing a spurious PLI.
+                    superseded_ids.push(fid);
+                    continue;
+                }
                 expired_ids.push(fid);
                 let incomplete_blocks = frame
                     .blocks
@@ -686,6 +746,9 @@ impl VideoReassembler {
                 }
             }
         }
+        for fid in superseded_ids {
+            self.frames.remove(&fid);
+        }
         for fid in expired_ids {
             self.frames.remove(&fid);
             actions.expired_frames += 1;
@@ -693,7 +756,7 @@ impl VideoReassembler {
         // Also detect an entire missing frame gap: if `last_delivered + 1` has
         // NEVER had a single packet arrive, while a later frame `>= last_delivered + 2`
         // has waited longer than `p_deadline`, the missing frame is lost!
-        if self.chain_valid && !broke_chain {
+        if self.chain_valid && !broke_chain && !newer_gop_kf_in_flight {
             let expected = self.last_delivered_frame_id + 1;
             if !self.frames.contains_key(&expected)
                 && let Some((_, next_present)) = self.frames.iter().find(|&(&fid, _)| fid > expected)
@@ -1061,14 +1124,123 @@ mod tests {
         assert_eq!(blocks.len(), 4);
         let pkts = interleave_frame_packets(&blocks, 5);
         let mut delivered = 0usize;
-        for (_, raw) in pkts {
+        for (i, (_, raw)) in pkts.into_iter().enumerate() {
             seq += 1;
-            now += Duration::from_millis(2);
+            // Include a 15 ms mid-IDR pacing pause to ensure `m=0` without downlink gaps
+            // never fires premature NACKs for unsent tail symbols.
+            now += if i == 40 {
+                Duration::from_millis(15)
+            } else {
+                Duration::from_millis(2)
+            };
             let pkt = VideoSymbolDatagram::decode(VideoSymbolDatagram::stamp_tx_seq(raw, seq)).unwrap();
             delivered += rx.on_datagram(pkt, now).len();
             assert!(rx.poll_nacks(now, Duration::from_millis(25), true).is_empty());
         }
         assert_eq!(delivered, 1);
         assert_eq!(rx.nacks_sent, 0);
+    }
+
+    #[test]
+    fn consecutive_tx_seq_uplink_drop_defers_viewer_nack_for_relay_rs_repair() {
+        let mut now = Instant::now();
+        let mut rx = VideoReassembler::new(5, 10, now);
+        let mut seq = 0u32;
+
+        // Establish valid chain with keyframe (frame 1).
+        let kf = vec![0x11u8; 2_000];
+        let kf_blocks = packetize_frame(
+            FramePacketizeMeta {
+                streamer_id: 5,
+                share_id: 10,
+                gop_id: 1,
+                frame_id: 1,
+                timestamp_us: 1_000,
+                codec: VideoCodec::Av1,
+                color_flags: crate::COLOR_BT709,
+                width: 1920,
+                height: 1080,
+                fps: 60,
+                keyframe: true,
+            },
+            &kf,
+            |_, _, _| 0,
+        )
+        .unwrap();
+        for (_, raw) in interleave_frame_packets(&kf_blocks, 5) {
+            seq += 1;
+            let pkt = VideoSymbolDatagram::decode(VideoSymbolDatagram::stamp_tx_seq(raw, seq)).unwrap();
+            rx.on_datagram(pkt, now);
+        }
+
+        // Frame 2: simulate an UPLINK drop of symbol 1 (relay never sent symbol 1 yet,
+        // so viewer sees strictly consecutive downlink tx_seq!). Must NOT fire 0 ms NACK!
+        let p2 = vec![0x22u8; 6_000];
+        let p2_blocks = packetize_frame(
+            FramePacketizeMeta {
+                streamer_id: 5,
+                share_id: 10,
+                gop_id: 1,
+                frame_id: 2,
+                timestamp_us: 17_666,
+                codec: VideoCodec::Av1,
+                color_flags: crate::COLOR_BT709,
+                width: 1920,
+                height: 1080,
+                fps: 60,
+                keyframe: false,
+            },
+            &p2,
+            |_, _, _| 0,
+        )
+        .unwrap();
+        let p2_pkts = interleave_frame_packets(&p2_blocks, 5);
+        for (i, (_, raw)) in p2_pkts.iter().enumerate() {
+            if i == 1 {
+                // Uplink drop: relay did NOT increment viewer's tx_seq!
+                continue;
+            }
+            seq += 1;
+            let pkt = VideoSymbolDatagram::decode(VideoSymbolDatagram::stamp_tx_seq(raw.clone(), seq)).unwrap();
+            rx.on_datagram(pkt, now);
+            assert!(
+                rx.poll_nacks(now, Duration::from_millis(25), true).is_empty(),
+                "must not fire premature 0 ms viewer NACK when downlink tx_seq has zero gaps"
+            );
+        }
+
+        // Next frame starts with consecutive tx_seq; still zero NACK at 2 ms,
+        // then fallback NACK fires at 12 ms if relay uplink RS never recovered symbol 1.
+        let p3 = vec![0x33u8; 2_000];
+        let p3_blocks = packetize_frame(
+            FramePacketizeMeta {
+                streamer_id: 5,
+                share_id: 10,
+                gop_id: 1,
+                frame_id: 3,
+                timestamp_us: 34_333,
+                codec: VideoCodec::Av1,
+                color_flags: crate::COLOR_BT709,
+                width: 1920,
+                height: 1080,
+                fps: 60,
+                keyframe: false,
+            },
+            &p3,
+            |_, _, _| 0,
+        )
+        .unwrap();
+        for (_, raw) in interleave_frame_packets(&p3_blocks, 5) {
+            seq += 1;
+            let pkt = VideoSymbolDatagram::decode(VideoSymbolDatagram::stamp_tx_seq(raw, seq)).unwrap();
+            rx.on_datagram(pkt, now);
+        }
+        now += Duration::from_millis(2);
+        assert!(rx.poll_nacks(now, Duration::from_millis(25), true).is_empty());
+        now += Duration::from_millis(12);
+        let fallback = rx.poll_nacks(now, Duration::from_millis(25), true);
+        assert_eq!(fallback.len(), 1);
+        assert_eq!(fallback[0].frame_id, 2);
+        assert_eq!(fallback[0].missing_bitmap, 1 << 1);
     }
 }
