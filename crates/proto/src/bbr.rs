@@ -19,7 +19,10 @@ use quinn_proto::RttEstimator;
 use quinn_proto::congestion::{Controller, ControllerFactory, ControllerMetrics};
 
 const BASE_DATAGRAM_SIZE: u64 = 1200;
-const DEFAULT_INITIAL_WINDOW: u64 = 200 * BASE_DATAGRAM_SIZE;
+/// 64 MTU (~76.8 KB) avoids blasting 7.7x BDP (240 KB) into shallow 10 Mbps
+/// router queues while keeping enough packets in flight on 40 ms / 5% GE loss
+/// paths so a 3–4 packet burst does not starve ACKs into persistent congestion.
+const DEFAULT_INITIAL_WINDOW: u64 = 64 * BASE_DATAGRAM_SIZE;
 const MAX_CWND: u64 = 4 * 1024 * 1024;
 const MIN_SAMPLE_INTERVAL: Duration = Duration::from_millis(4);
 const MIN_RTT_FLOOR: Duration = Duration::from_millis(2);
@@ -32,14 +35,15 @@ const BW_WINDOW_ROUNDS: u64 = 10;
 const STARTUP_GAIN: f32 = 2.885;
 const STARTUP_GROWTH_TARGET: f64 = 1.25;
 const STARTUP_FULL_BW_ROUNDS: u8 = 3;
-/// Quinn's pacer paces solely from `Controller::window()`, so Drain and
-/// ProbeBw's post-ProbeUp drain phase must actually lower `cwnd` near 1 BDP
-/// to flush queued packets instead of staying at `2.0 * BDP`.
-const DRAIN_CWND_GAIN: f32 = 0.95;
+/// Quinn's pacer paces solely from `1.25 * Controller::window() / SRTT`
+/// (ignoring `ControllerMetrics::pacing_rate`), so cwnd gains must account
+/// for Quinn's built-in 1.25x multiplier to avoid 2.3x+ bursts into shallow
+/// router queues.
+const DRAIN_CWND_GAIN: f32 = 0.90;
 const DRAIN_MAX_ROUNDS: u8 = 3;
-const PROBE_DOWN_CWND_GAIN: f32 = 1.15;
-const CRUISE_CWND_GAIN: f32 = 1.85;
-const PROBE_UP_CWND_GAIN: f32 = 2.10;
+const PROBE_DOWN_CWND_GAIN: f32 = 1.05;
+const CRUISE_CWND_GAIN: f32 = 1.65;
+const PROBE_UP_CWND_GAIN: f32 = 1.90;
 /// BBRv2-style headroom factor below `inflight_hi` during Cruise so shallow-buffer
 /// bottlenecks stay below the tail-drop cliff instead of hammering it every RTT.
 const INFLIGHT_HEADROOM: f64 = 0.85;
@@ -425,20 +429,20 @@ impl DeliveryBbr {
             let min_rtt = self.min_rtt();
             let queue_delay = self.smoothed_rtt.saturating_sub(min_rtt);
             // Keep queueing threshold safely above WAN jitter (±4 ms) + peer
-            // ACK delay (5 ms) so zero-queueing paths (S4/S5) never false-trigger
-            // while real 25+ ms router queues (S6, S4 slow) still back off cleanly.
+            // ACK delay (5 ms, ~14 ms / 1.44x max trough-to-SRTT on S4), while
+            // catching 25 ms shallow router queues (S6) before tail-drop hits.
             let rtt_inflated = min_rtt >= Duration::from_millis(5)
-                && queue_delay >= Duration::from_millis(22)
+                && queue_delay >= Duration::from_millis(18)
                 && self.smoothed_rtt.as_secs_f64() >= min_rtt.as_secs_f64() * 1.50;
             let severe_rtt = min_rtt >= Duration::from_millis(5)
-                && queue_delay >= Duration::from_millis(40)
-                && self.smoothed_rtt.as_secs_f64() >= min_rtt.as_secs_f64() * 1.80;
+                && queue_delay >= Duration::from_millis(35)
+                && self.smoothed_rtt.as_secs_f64() >= min_rtt.as_secs_f64() * 1.75;
             // Distinguish zero-queueing GE burst loss (flat RTT, ~5% mean) from
             // real shallow-buffer tail-drop: RTT inflation triggers immediately
-            // (and escalates with >=8% co-loss), while flat-RTT loss-only backoff
+            // (and escalates with >=5% co-loss), while flat-RTT loss-only backoff
             // requires unmistakable cliff loss (>=12 MSS & >=30%) or 3 consecutive
             // rounds of >=15% loss with >=15% packet-weighted EWMA.
-            let rtt_plus_loss = rtt_inflated && self.round_lost_bytes >= 3 * self.current_mtu && round_loss >= 0.08;
+            let rtt_plus_loss = rtt_inflated && self.round_lost_bytes >= 3 * self.current_mtu && round_loss >= 0.05;
             let severe_loss = rtt_plus_loss || (self.round_lost_bytes >= 12 * self.current_mtu && round_loss >= 0.30);
             let sustained_high_loss =
                 self.high_loss_rounds >= 3 && self.loss_ewma >= 0.15 && self.round_lost_bytes >= 4 * self.current_mtu;
@@ -490,7 +494,14 @@ impl DeliveryBbr {
                         && (flat_rtt_low_loss
                             || (self.mode == Mode::ProbeBw && self.cycle_idx == 0 && !round_app_limited));
                     if ready_to_probe {
-                        let grown = ((hi as f64 * 1.40) as u64).max(hi + 4 * self.current_mtu);
+                        let growth = if flat_rtt_low_loss && self.inflight_hi_from_loss {
+                            1.35
+                        } else {
+                            // Gentle probing after queueing-induced caps avoids
+                            // cyclic re-overflow on shallow-buffer links.
+                            1.15
+                        };
+                        let grown = ((hi as f64 * growth) as u64).max(hi + 2 * self.current_mtu);
                         if grown >= self.target_cwnd(CRUISE_CWND_GAIN) {
                             self.inflight_hi = None;
                             self.inflight_hi_from_loss = false;
@@ -653,11 +664,16 @@ impl DeliveryBbr {
     fn record_congestion(&mut self, is_persistent_congestion: bool, lost_bytes: u64) {
         if is_persistent_congestion {
             // Follow RFC 9002 by collapsing cwnd to min_cwnd immediately, but do
-            // not pin `inflight_hi = min_cwnd` or poison `loss_ewma = 0.25`, which
-            // would trap a 5% GE-loss path at ~0.3 Mbps after a single PTO burst.
+            // not pin `inflight_hi = min_cwnd` during Startup (when bdp == 0),
+            // which would trap a 5% GE-loss path at ~0.4 Mbps after an early PTO.
             self.cwnd = self.min_cwnd;
-            let half_bdp = (self.bdp() / 2).max(self.min_cwnd);
-            self.inflight_hi = Some(self.inflight_hi.map_or(half_bdp, |prev| prev.min(half_bdp)));
+            let base = if self.bdp() > 0 {
+                self.bdp() / 2
+            } else {
+                self.init_cwnd / 2
+            };
+            let cap = base.max(8 * self.current_mtu);
+            self.inflight_hi = Some(self.inflight_hi.map_or(cap, |prev| prev.min(cap)));
             self.inflight_hi_from_loss = true;
             return;
         }
@@ -791,7 +807,7 @@ mod tests {
             (65_000_000..=95_000_000).contains(&pacing),
             "expected ~80 Mbps delivery rate with 8-pkt ACK batching, got {pacing}"
         );
-        assert!(bbr.window() >= 350_000, "expected >=350 KB cwnd, got {}", bbr.window());
+        assert!(bbr.window() >= 300_000, "expected >=300 KB cwnd, got {}", bbr.window());
     }
 
     #[test]
@@ -820,7 +836,7 @@ mod tests {
             "expected >=60 Mbps under 5% random non-congestive loss, got {pacing}"
         );
         assert!(
-            bbr.window() >= 450_000,
+            bbr.window() >= 400_000,
             "cwnd collapsed under 5% random loss: {}",
             bbr.window()
         );

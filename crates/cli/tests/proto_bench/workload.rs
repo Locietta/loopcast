@@ -143,6 +143,8 @@ pub struct StreamerReport {
     pub keyframes_generated: u64,
     pub upload_queue_overflows: u64,
     pub upload_write_resets: u64,
+    pub app_queue_wait: LatencySummary,
+    pub quinn_write_wait: LatencySummary,
     pub uplink_budget: BudgetSummary,
     pub downlink_budget: BudgetSummary,
     pub effective_target: BudgetSummary,
@@ -162,6 +164,9 @@ pub struct ViewerReport {
     pub timely_goodput_mbps: f64,
     pub total_goodput_mbps: f64,
     pub late_frames_over_500ms: u64,
+    pub within_100ms_pct: f64,
+    pub within_150ms_pct: f64,
+    pub within_250ms_pct: f64,
     pub frame_drop_pct: f64,
     pub frame_latency: LatencySummary,
     pub gop_resets: u64,
@@ -181,6 +186,7 @@ pub struct WorkloadConfig {
     pub initial_bitrate_bps: u32,
     pub max_bitrate_bps: u32,
     pub min_bitrate_bps: u32,
+    pub fixed_bitrate_bps: Option<u32>,
     pub seed: u64,
 }
 
@@ -192,6 +198,7 @@ impl Default for WorkloadConfig {
             initial_bitrate_bps: 12_000_000,
             max_bitrate_bps: 100_000_000,
             min_bitrate_bps: 300_000,
+            fixed_bitrate_bps: None,
             seed: 2026_0301,
         }
     }
@@ -518,6 +525,8 @@ impl BenchStreamer {
         let downlink_samples = Arc::new(Mutex::new(Vec::<u32>::new()));
         let uplink_samples = Arc::new(Mutex::new(Vec::<u32>::new()));
         let effective_samples = Arc::new(Mutex::new(Vec::<u32>::new()));
+        let app_queue_waits_us = Arc::new(Mutex::new(Vec::<u64>::with_capacity(1024)));
+        let quinn_write_waits_us = Arc::new(Mutex::new(Vec::<u64>::with_capacity(1024)));
         let upload_write_resets = Arc::new(AtomicU64::new(0));
         let upload_queue_overflows = Arc::new(AtomicU64::new(0));
         let frames_generated = Arc::new(AtomicU64::new(0));
@@ -605,6 +614,8 @@ impl BenchStreamer {
             let keyframe_requested = keyframe_requested.clone();
             let upload_write_resets = upload_write_resets.clone();
             let audio_tx_bytes = audio_tx_bytes.clone();
+            let app_queue_waits_us = app_queue_waits_us.clone();
+            let quinn_write_waits_us = quinn_write_waits_us.clone();
             tokio::spawn(async move {
                 let mut current: Option<SendStream> = None;
                 let mut gop_started = Instant::now();
@@ -615,6 +626,12 @@ impl BenchStreamer {
                     audio_tx_bytes.load(Ordering::Relaxed),
                 );
                 while let Some(frame) = queue.pop().await {
+                    let t_dequeue = Instant::now();
+                    let in_measure_window = window.contains(frame.enqueued);
+                    if in_measure_window {
+                        let q_us = t_dequeue.saturating_duration_since(frame.enqueued).as_micros() as u64;
+                        app_queue_waits_us.lock().unwrap().push(q_us);
+                    }
                     if conn.close_reason().is_some() || queue.closed.load(Ordering::Acquire) {
                         break;
                     }
@@ -734,6 +751,10 @@ impl BenchStreamer {
                     };
                     queue.set_in_flight(None);
                     if written {
+                        if in_measure_window {
+                            let w_us = Instant::now().saturating_duration_since(t_dequeue).as_micros() as u64;
+                            quinn_write_waits_us.lock().unwrap().push(w_us);
+                        }
                         backlog.record_write(write_bytes);
                     } else {
                         let _ = stream.reset(GOP_RESET_CODE.into());
@@ -862,16 +883,20 @@ impl BenchStreamer {
             }
 
             // Closed-loop bitrate update matching QuicVideoSink::target_bitrate().
-            let dl = downlink_target_bps.load(Ordering::Relaxed);
-            let ul = uplink_target_bps.load(Ordering::Relaxed);
-            let combined = match (dl, ul) {
-                (0, 0) => None,
-                (d, 0) => Some(d),
-                (0, u) => Some(u),
-                (d, u) => Some(d.min(u)),
-            };
-            if let Some(target) = combined {
-                active_bps = target.clamp(cfg.min_bitrate_bps, cfg.max_bitrate_bps);
+            if let Some(fixed) = cfg.fixed_bitrate_bps {
+                active_bps = fixed;
+            } else {
+                let dl = downlink_target_bps.load(Ordering::Relaxed);
+                let ul = uplink_target_bps.load(Ordering::Relaxed);
+                let combined = match (dl, ul) {
+                    (0, 0) => None,
+                    (d, 0) => Some(d),
+                    (0, u) => Some(u),
+                    (d, u) => Some(d.min(u)),
+                };
+                if let Some(target) = combined {
+                    active_bps = target.clamp(cfg.min_bitrate_bps, cfg.max_bitrate_bps);
+                }
             }
             if window.contains(t_gen) && t_gen.duration_since(last_target_sample) >= Duration::from_millis(250) {
                 effective_samples.lock().unwrap().push(active_bps);
@@ -966,6 +991,8 @@ impl BenchStreamer {
         let dl_vec = downlink_samples.lock().unwrap().clone();
         let ul_vec = uplink_samples.lock().unwrap().clone();
         let eff_vec = effective_samples.lock().unwrap().clone();
+        let app_q_vec = app_queue_waits_us.lock().unwrap().clone();
+        let quinn_w_vec = quinn_write_waits_us.lock().unwrap().clone();
 
         Ok(StreamerReport {
             frames_generated: frames_generated.load(Ordering::Relaxed),
@@ -973,6 +1000,8 @@ impl BenchStreamer {
             keyframes_generated: keyframes_generated.load(Ordering::Relaxed),
             upload_queue_overflows: upload_queue_overflows.load(Ordering::Relaxed),
             upload_write_resets: upload_write_resets.load(Ordering::Relaxed),
+            app_queue_wait: LatencySummary::from_us(app_q_vec),
+            quinn_write_wait: LatencySummary::from_us(quinn_w_vec),
             uplink_budget: BudgetSummary::from_bps(&ul_vec),
             downlink_budget: BudgetSummary::from_bps(&dl_vec),
             effective_target: BudgetSummary::from_bps(&eff_vec),
@@ -1495,6 +1524,9 @@ impl ViewerRawResult {
         let dropped = gen_frames.saturating_sub(self.decodable_frames);
         let voice_sent = streamer.voice_sent.max(1);
         let screen_sent = streamer.screen_audio_sent.max(1);
+        let within_100 = self.frame_latencies_us.iter().filter(|&&u| u <= 100_000).count() as f64;
+        let within_150 = self.frame_latencies_us.iter().filter(|&&u| u <= 150_000).count() as f64;
+        let within_250 = self.frame_latencies_us.iter().filter(|&&u| u <= 250_000).count() as f64;
         ViewerReport {
             name: self.name,
             is_slow: self.is_slow,
@@ -1503,6 +1535,9 @@ impl ViewerRawResult {
             timely_goodput_mbps: (self.timely_goodput_bytes as f64 * 8.0) / 1_000_000.0 / secs,
             total_goodput_mbps: (self.total_goodput_bytes as f64 * 8.0) / 1_000_000.0 / secs,
             late_frames_over_500ms: self.late_frames,
+            within_100ms_pct: within_100 * 100.0 / (gen_frames as f64),
+            within_150ms_pct: within_150 * 100.0 / (gen_frames as f64),
+            within_250ms_pct: within_250 * 100.0 / (gen_frames as f64),
             frame_drop_pct: (dropped as f64) * 100.0 / (gen_frames as f64),
             frame_latency: LatencySummary::from_us(self.frame_latencies_us),
             gop_resets: self.gop_resets,

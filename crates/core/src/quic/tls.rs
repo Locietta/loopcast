@@ -188,9 +188,11 @@ pub fn transport_config() -> Result<Arc<TransportConfig>> {
     transport.enable_segmentation_offload(true);
     transport.max_idle_timeout(Some(Duration::from_secs(15).try_into()?));
     transport.keep_alive_interval(Some(Duration::from_secs(5)));
+    // EasyTier virtual interface MTU is 1360; cap QUIC payload to 1312
+    // (1360 - 40 B IPv6 - 8 B UDP) so neither IPv4 nor IPv6 fragments.
     transport.initial_mtu(1200);
     let mut discovery = quinn::MtuDiscoveryConfig::default();
-    discovery.upper_bound(1320);
+    discovery.upper_bound(1312);
     transport.mtu_discovery_config(Some(discovery));
     transport.max_concurrent_uni_streams(VarInt::from_u32(256));
     transport.max_concurrent_bidi_streams(VarInt::from_u32(16));

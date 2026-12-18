@@ -55,6 +55,7 @@ struct ScenarioResult {
     uplink_qdrops: u64,
     downlink_loss_pct: f64,
     downlink_qdrops: u64,
+    max_pacer_lag_ms: f64,
 }
 
 fn scenarios() -> Vec<ScenarioSpec> {
@@ -250,17 +251,22 @@ async fn run_scenario(spec: ScenarioSpec, cfg: WorkloadConfig) -> Result<Scenari
     }
     let cpu_ms_per_sec = cpu_handle.await?;
 
-    let (uplink_loss_pct, uplink_qdrops) = if let Some(net) = &streamer_netem {
-        let (c2r, _) = net.stats();
+    let (uplink_loss_pct, uplink_qdrops, mut max_lag_us) = if let Some(net) = &streamer_netem {
+        let (c2r, r2c) = net.stats();
         let total = c2r.in_packets.max(1);
-        ((c2r.dropped_loss as f64) * 100.0 / (total as f64), c2r.dropped_queue)
+        (
+            (c2r.dropped_loss as f64) * 100.0 / (total as f64),
+            c2r.dropped_queue,
+            c2r.max_pacer_lag_us.max(r2c.max_pacer_lag_us),
+        )
     } else {
-        (0.0, 0)
+        (0.0, 0, 0)
     };
     let (mut dl_in, mut dl_loss, mut dl_qdrops) = (0u64, 0u64, 0u64);
     for (is_slow, net) in &viewer_netems {
+        let (c2r, r2c) = net.stats();
+        max_lag_us = max_lag_us.max(c2r.max_pacer_lag_us).max(r2c.max_pacer_lag_us);
         if !*is_slow {
-            let (_, r2c) = net.stats();
             dl_in += r2c.in_packets;
             dl_loss += r2c.dropped_loss;
             dl_qdrops += r2c.dropped_queue;
@@ -285,6 +291,7 @@ async fn run_scenario(spec: ScenarioSpec, cfg: WorkloadConfig) -> Result<Scenari
         uplink_qdrops,
         downlink_loss_pct,
         downlink_qdrops: dl_qdrops,
+        max_pacer_lag_ms: max_lag_us as f64 / 1000.0,
     })
 }
 
@@ -331,7 +338,7 @@ fn print_report(results: &[ScenarioResult], cfg: WorkloadConfig) {
             .link_cap_mbps
             .map_or_else(|| "uncapped".into(), |c| format!("{c} Mbps"));
         println!(
-            "- {} ({}): {} | cap={} | relay_fanout={:.2} Mbps | ul_budget_p50={:.2} Mbps (n={}), dl_budget_p50={:.2} Mbps (n={}) | ul_ovf={}, ul_resets={}, kfs={}, aud_fail={} | netem ul_loss={:.2}% (qdrop={}), dl_loss={:.2}% (qdrop={}) | quic_ul_loss={}/{}",
+            "- {} ({}): {} | cap={} | relay_fanout={:.2} Mbps | ul_budget_p50={:.2} Mbps (n={}), dl_budget_p50={:.2} Mbps (n={}) | app_q={:.1}/{:.1}ms, quinn_w={:.1}/{:.1}ms, netem_lag={:.1}ms | ul_ovf={}, ul_resets={}, kfs={}, aud_fail={} | netem ul_loss={:.2}% (qdrop={}), dl_loss={:.2}% (qdrop={}) | quic_ul_loss={}/{}",
             r.spec.id,
             r.spec.label,
             r.spec.path_desc,
@@ -341,6 +348,11 @@ fn print_report(results: &[ScenarioResult], cfg: WorkloadConfig) {
             r.streamer.uplink_budget.samples,
             r.streamer.downlink_budget.p50_mbps,
             r.streamer.downlink_budget.samples,
+            r.streamer.app_queue_wait.p50_ms,
+            r.streamer.app_queue_wait.p99_ms,
+            r.streamer.quinn_write_wait.p50_ms,
+            r.streamer.quinn_write_wait.p99_ms,
+            r.max_pacer_lag_ms,
             r.streamer.upload_queue_overflows,
             r.streamer.upload_write_resets,
             r.streamer.keyframes_generated,
@@ -354,11 +366,14 @@ fn print_report(results: &[ScenarioResult], cfg: WorkloadConfig) {
         );
         for v in &r.viewers {
             println!(
-                "    viewer {}: timely={:.2} Mbps (total={:.2} Mbps, late={}), fps={:.1}, lat={:.1}/{:.1}/{:.1}ms, resets={}, dec_ovf={}, pli={}",
+                "    viewer {}: timely={:.2} Mbps (total={:.2} Mbps, late={}), <=100/150/250ms={:.1}/{:.1}/{:.1}%, fps={:.1}, lat={:.1}/{:.1}/{:.1}ms, resets={}, dec_ovf={}, pli={}",
                 v.name,
                 v.timely_goodput_mbps,
                 v.total_goodput_mbps,
                 v.late_frames_over_500ms,
+                v.within_100ms_pct,
+                v.within_150ms_pct,
+                v.within_250ms_pct,
                 v.delivered_fps,
                 v.frame_latency.p50_ms,
                 v.frame_latency.p95_ms,
@@ -480,6 +495,7 @@ async fn proto_bench_smoke_s1() -> Result<()> {
         initial_bitrate_bps: 4_000_000,
         max_bitrate_bps: 8_000_000,
         min_bitrate_bps: 300_000,
+        fixed_bitrate_bps: None,
         seed: 777,
     };
     let res = run_scenario(s1, cfg).await?;
@@ -518,9 +534,15 @@ async fn bench_suite() -> Result<()> {
         .and_then(|s| s.parse::<u64>().ok())
         .unwrap_or(2);
 
+    let fixed_bitrate_bps = std::env::var("BENCH_FIXED_MBPS")
+        .ok()
+        .and_then(|s| s.parse::<f64>().ok())
+        .map(|m| (m * 1_000_000.0).round() as u32);
+
     let cfg = WorkloadConfig {
         warmup: Duration::from_secs(warmup_secs),
         measure: Duration::from_secs(measure_secs),
+        fixed_bitrate_bps,
         ..WorkloadConfig::default()
     };
 

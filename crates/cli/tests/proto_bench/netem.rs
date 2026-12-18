@@ -265,6 +265,7 @@ pub struct DirectionCounters {
     pub out_bytes: AtomicU64,
     pub dropped_loss: AtomicU64,
     pub dropped_queue: AtomicU64,
+    pub max_pacer_lag_us: AtomicU64,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -273,6 +274,7 @@ pub struct DirectionSnapshot {
     pub out_packets: u64,
     pub dropped_loss: u64,
     pub dropped_queue: u64,
+    pub max_pacer_lag_us: u64,
 }
 
 impl DirectionCounters {
@@ -282,6 +284,7 @@ impl DirectionCounters {
             out_packets: self.out_packets.load(Ordering::Relaxed),
             dropped_loss: self.dropped_loss.load(Ordering::Relaxed),
             dropped_queue: self.dropped_queue.load(Ordering::Relaxed),
+            max_pacer_lag_us: self.max_pacer_lag_us.load(Ordering::Relaxed),
         }
     }
 }
@@ -526,15 +529,19 @@ impl NetemLink {
                     }
 
                     let client_addr = *peer_slot.lock().unwrap();
+                    let send_now = Instant::now();
                     for pkt in ready.drain(..) {
+                        let lag_us = send_now.saturating_duration_since(pkt.deliver_at).as_micros() as u64;
                         match pkt.dir {
                             Direction::ClientToRelay => {
+                                c2r.max_pacer_lag_us.fetch_max(lag_us, Ordering::Relaxed);
                                 if relay_sock.send(&pkt.data).is_ok() {
                                     c2r.out_packets.fetch_add(1, Ordering::Relaxed);
                                     c2r.out_bytes.fetch_add(pkt.data.len() as u64, Ordering::Relaxed);
                                 }
                             }
                             Direction::RelayToClient => {
+                                r2c.max_pacer_lag_us.fetch_max(lag_us, Ordering::Relaxed);
                                 if let Some(addr) = client_addr
                                     && client_sock.send_to(&pkt.data, addr).is_ok()
                                 {

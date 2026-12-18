@@ -4,9 +4,14 @@ use std::time::{Duration, Instant};
 /// Upper bound on reported link capacity budget (250 Mbps).
 const MAX_BUDGET_BPS: f64 = 250_000_000.0;
 
+/// Reserved wire headroom for voice + screen audio + reliable control channel.
+const AUDIO_CTRL_RESERVE_BPS: f64 = 250_000.0;
+/// Safety margin below bottleneck pacing rate to keep standing router queues empty.
+const CONSTRAINED_SAFETY_FACTOR: f64 = 0.88;
+
 /// Send-queue age thresholds indicating local or relay backpressure.
-const STALL_QUEUE_AGE: Duration = Duration::from_millis(80);
-const SEVERE_QUEUE_AGE: Duration = Duration::from_millis(160);
+const STALL_QUEUE_AGE: Duration = Duration::from_millis(60);
+const SEVERE_QUEUE_AGE: Duration = Duration::from_millis(120);
 
 /// Each min-RTT bucket spans 5 s, giving a 5–10 s sliding baseline so EasyTier
 /// route shifts expire cleanly instead of sticking for the connection lifetime.
@@ -15,11 +20,11 @@ const MIN_RTT_FLOOR: Duration = Duration::from_millis(2);
 
 /// Queueing-delay thresholds (both absolute and relative to baseline min-RTT)
 /// kept safely above WAN jitter (±4 ms) + peer ACK delay (5 ms) so zero-queueing
-/// WAN links never false-trigger while real router queues back off promptly.
-const QUEUE_DELAY_MODERATE: Duration = Duration::from_millis(22);
+/// WAN links never false-trigger while 25 ms shallow queues (S6) back off before drop.
+const QUEUE_DELAY_MODERATE: Duration = Duration::from_millis(18);
 const RTT_RATIO_MODERATE: f64 = 1.50;
-const QUEUE_DELAY_SEVERE: Duration = Duration::from_millis(45);
-const RTT_RATIO_SEVERE: f64 = 1.85;
+const QUEUE_DELAY_SEVERE: Duration = Duration::from_millis(35);
+const RTT_RATIO_SEVERE: f64 = 1.75;
 
 #[derive(Clone, Copy)]
 pub struct Counters {
@@ -37,6 +42,10 @@ pub struct LinkSample {
     rtt_prev_min: Option<Duration>,
     loss_ewma: f64,
     smooth_bps: Option<f64>,
+    /// Remaining 250 ms cooldown ticks after a queueing/stall backoff during
+    /// which probing stays strictly bounded below BBR pacing to prevent
+    /// cyclic overshoot on shallow-buffer links.
+    recent_congestion_ticks: u8,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -132,21 +141,26 @@ impl LinkSample {
         // Separate true queueing congestion (send-queue stall, RTT inflation,
         // or heavy sustained tail-drop loss) from isolated random UDP loss.
         let estimate = if severe_stall || severe_rtt || self.loss_ewma > 0.14 {
+            self.recent_congestion_ticks = 10;
             let target = (goodput * 0.70).max(1.0);
             self.smooth_bps.map_or(target, |prev_bps| prev_bps.min(target))
         } else if stalled {
+            self.recent_congestion_ticks = 10;
             let target = (goodput * 0.75).max(1.0);
             self.smooth_bps.map_or(target, |prev_bps| prev_bps.min(target))
         } else if moderate_rtt {
-            let target = (goodput * 0.85).max(1.0);
+            self.recent_congestion_ticks = 10;
+            let target = (goodput * 0.82).max(1.0);
             self.smooth_bps.map_or(target, |prev_bps| prev_bps.min(target))
         } else if self.loss_ewma > 0.10 {
+            self.recent_congestion_ticks = 8;
             // Sustained high loss without RTT inflation (e.g. shallow-buffer policer):
             // back off smoothly without a multiplicative death spiral to zero.
             let factor = (1.0 - self.loss_ewma).clamp(0.65, 0.90);
             let target = (goodput * factor).max(1.0);
             self.smooth_bps.map_or(target, |prev_bps| prev_bps.min(target))
         } else {
+            self.recent_congestion_ticks = self.recent_congestion_ticks.saturating_sub(1);
             // Discount gross wire-rate ceilings ONCE by smoothed loss; `goodput`
             // already excludes retransmissions and must not be double-discounted.
             let net_scale = (1.0 - self.loss_ewma).max(0.5);
@@ -155,19 +169,29 @@ impl LinkSample {
             let target = if self.loss_ewma > 0.075 {
                 // Elevated-loss hold band (7.5-10%): taper probing to 1.0x goodput
                 // so shallow-buffer bottlenecks stabilize without standing loss.
-                let probe = 1.0 + 0.05 * ((0.10 - self.loss_ewma) / 0.025).clamp(0.0, 1.0);
+                let probe = 1.0 + 0.04 * ((0.10 - self.loss_ewma) / 0.025).clamp(0.0, 1.0);
                 (goodput * probe).min(net_window).max(1.0)
+            } else if self.recent_congestion_ticks > 0 {
+                // Recently saw queueing/stall: keep total media demand safely below
+                // bottleneck delivery rate (minus audio/control reserve) so standing
+                // router queues stay empty instead of ramming the 100% cliff.
+                let cap = match net_pacing {
+                    Some(p) => (p * CONSTRAINED_SAFETY_FACTOR).min(net_window * 0.88),
+                    None => net_window * 0.88,
+                };
+                let video_cap = (cap - AUDIO_CTRL_RESERVE_BPS).max(cap * 0.75).max(1.0);
+                (goodput * 1.03).min(video_cap).max(1.0)
             } else {
                 // Uncongested path or isolated random UDP/GE loss (<=7.5%): keep
-                // probe >= 1.05 so 5% GE burst variance never spirals downward,
+                // probe >= 1.08 so 5-6% GE burst variance never spirals downward,
                 // while allowing app-limited VFR streams to probe up to net_window.
                 let probe = if self.loss_ewma <= 0.05 {
                     1.15
                 } else {
-                    1.05 + 0.10 * ((0.075 - self.loss_ewma) / 0.025).clamp(0.0, 1.0)
+                    1.08 + 0.07 * ((0.075 - self.loss_ewma) / 0.025).clamp(0.0, 1.0)
                 };
                 match net_pacing {
-                    Some(p) => p.max(goodput * probe).min(net_window),
+                    Some(p) => (p * 0.94).max(goodput * probe).min(net_window),
                     None => net_window.max(goodput),
                 }
                 .max(1.0)
@@ -175,7 +199,11 @@ impl LinkSample {
             match self.smooth_bps {
                 None => target,
                 Some(prev_bps) if target > prev_bps => {
-                    (prev_bps * 0.65 + target * 0.35).min(prev_bps * 1.35 + 250_000.0)
+                    if self.recent_congestion_ticks > 0 {
+                        (prev_bps * 0.85 + target * 0.15).min(prev_bps * 1.08 + 150_000.0)
+                    } else {
+                        (prev_bps * 0.65 + target * 0.35).min(prev_bps * 1.35 + 250_000.0)
+                    }
                 }
                 Some(prev_bps) => prev_bps * 0.70 + target * 0.30,
             }
@@ -213,7 +241,7 @@ mod tests {
         c.at += Duration::from_millis(250);
         c.sent = 10;
         c.bytes = 10_000;
-        assert_eq!(tick(c, Duration::ZERO).unwrap().bps, 10_000_000);
+        assert_eq!(tick(c, Duration::ZERO).unwrap().bps, 9_400_000);
         c.at += Duration::from_millis(250);
         c.sent += 10;
         c.bytes += 10_000;
