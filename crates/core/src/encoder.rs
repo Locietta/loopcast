@@ -1,6 +1,7 @@
-//! Hardware H.264 encoding through Media Foundation transforms (NVENC, AMF,
+//! Hardware video encoding through Media Foundation transforms (NVENC, AMF,
 //! Quick Sync all ship one), fed with NV12 D3D11 textures.
 
+mod nvenc;
 use std::mem::ManuallyDrop;
 use std::sync::{Arc, Once};
 
@@ -12,9 +13,92 @@ use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::Variant::VARIANT;
 use windows::core::{GUID, Interface, PWSTR};
 
+use crate::bitstream::BitstreamFixer;
 use crate::com::MtaUsage;
 use crate::gpu::Gpu;
-use crate::h264::AnnexBFixer;
+pub use loopcast_proto::VideoCodec;
+
+/// Balanced-high quality hint for low-latency hardware MFTs (0 = fastest, 100 = highest quality).
+const QUALITY_VS_SPEED: u32 = 70;
+
+pub(crate) fn mf_subtype(codec: VideoCodec) -> GUID {
+    match codec {
+        VideoCodec::H264 => MFVideoFormat_H264,
+        VideoCodec::Hevc => MFVideoFormat_HEVC,
+        VideoCodec::Av1 => MFVideoFormat_AV1,
+    }
+}
+
+/// Probes available hardware encoder codecs in preferred order (`AV1 > HEVC > H.264`).
+pub fn detect_hardware_encode_codecs() -> Vec<VideoCodec> {
+    static CODECS: std::sync::OnceLock<Vec<VideoCodec>> = std::sync::OnceLock::new();
+    CODECS
+        .get_or_init(|| {
+            VideoCodec::PREFERRED_ORDER
+                .into_iter()
+                .filter(|&codec| {
+                    let cfg = EncoderConfig {
+                        width: 1280,
+                        height: 720,
+                        fps: 30,
+                        bitrate_bps: 3_000_000,
+                    };
+                    encoder_candidates(codec).is_ok_and(|list| {
+                        list.iter().any(|info| {
+                            crate::gpu::candidate_adapter_luids(info.adapter_luid, &info.name)
+                                .into_iter()
+                                .any(|luid| {
+                                    Gpu::new(luid).is_ok_and(|gpu| HardwareEncoder::new(info, &gpu, cfg).is_ok())
+                                })
+                        })
+                    })
+                })
+                .collect()
+        })
+        .clone()
+}
+
+/// Rate-control parameters derived from a congestion-control target bitrate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RateControlTargets {
+    pub mean_bps: u32,
+    pub peak_bps: u32,
+    pub hrd_buffer_bytes: u32,
+}
+
+/// Relative bitrate efficiency factor compared to H.264 baseline (`1.0`).
+/// AV1 (~0.65x) and HEVC (~0.78x) deliver equal or better perceptual clarity
+/// at significantly lower bitrates, saving bandwidth and delaying quality
+/// ladder downgrades on constrained links.
+pub fn codec_bitrate_scale(codec: VideoCodec) -> f64 {
+    match codec {
+        VideoCodec::H264 => 1.0,
+        VideoCodec::Hevc => 0.78,
+        VideoCodec::Av1 => 0.65,
+    }
+}
+
+/// Scales an H.264-calibrated bitrate budget (`bps`) for `codec`.
+pub fn scale_bitrate_for_codec(bps: u32, codec: VideoCodec) -> u32 {
+    if bps == 0 {
+        return 0;
+    }
+    let scaled = (f64::from(bps) * codec_bitrate_scale(codec)).round() as u32;
+    scaled.max(250_000.min(bps))
+}
+
+/// Computes Peak-Constrained VBR targets from a mean bitrate budget:
+/// 1.25x peak ceiling and a 300 ms HRD buffer (`mean_bps * 3 / 80` bytes) so
+/// static scenes save bandwidth while complex motion and IDRs stay sharp with
+/// tighter frame-level latency for BBR/QUIC pacing.
+pub fn rate_control_targets(mean_bps: u32) -> RateControlTargets {
+    let mean = mean_bps.max(1);
+    RateControlTargets {
+        mean_bps: mean,
+        peak_bps: mean.saturating_add(mean / 4),
+        hrd_buffer_bytes: ((u64::from(mean) * 3) / 80).max(1) as u32,
+    }
+}
 
 pub fn mf_startup() {
     static ONCE: Once = Once::new();
@@ -27,8 +111,9 @@ pub fn mf_startup() {
 
 pub struct EncoderInfo {
     pub name: String,
+    pub codec: VideoCodec,
     pub adapter_luid: Option<u64>,
-    activate: IMFActivate,
+    activate: Option<IMFActivate>,
     // Drop the COM activation object before releasing the implicit MTA.
     _mta: Arc<MtaUsage>,
 }
@@ -36,8 +121,8 @@ pub struct EncoderInfo {
 // SAFETY: IMFActivate objects returned by MFTEnumEx are free-threaded.
 unsafe impl Send for EncoderInfo {}
 
-/// Hardware H.264 encoder MFTs taking NV12, best first.
-pub fn hardware_h264_encoders() -> Result<Vec<EncoderInfo>> {
+/// Hardware encoder MFTs for `codec` taking NV12, best first.
+pub fn hardware_encoders(codec: VideoCodec) -> Result<Vec<EncoderInfo>> {
     let mta = Arc::new(MtaUsage::acquire()?);
     mf_startup();
     let input = MFT_REGISTER_TYPE_INFO {
@@ -46,7 +131,7 @@ pub fn hardware_h264_encoders() -> Result<Vec<EncoderInfo>> {
     };
     let output = MFT_REGISTER_TYPE_INFO {
         guidMajorType: MFMediaType_Video,
-        guidSubtype: MFVideoFormat_H264,
+        guidSubtype: mf_subtype(codec),
     };
     let mut list: *mut Option<IMFActivate> = std::ptr::null_mut();
     let mut count = 0u32;
@@ -74,13 +159,14 @@ pub fn hardware_h264_encoders() -> Result<Vec<EncoderInfo>> {
                     CoTaskMemFree(Some(name.0 as _));
                     s
                 } else {
-                    "unknown H.264 encoder".into()
+                    format!("unknown {} encoder", codec.name())
                 };
                 let adapter_luid = activate.GetUINT64(&MFT_ENUM_ADAPTER_LUID).ok();
                 out.push(EncoderInfo {
                     name,
+                    codec,
                     adapter_luid,
-                    activate,
+                    activate: Some(activate),
                     _mta: mta.clone(),
                 });
             }
@@ -88,6 +174,35 @@ pub fn hardware_h264_encoders() -> Result<Vec<EncoderInfo>> {
         }
         Ok(out)
     }
+}
+
+/// Include NVIDIA devices even when the driver exposes no MFT for this codec.
+/// Keep the public MFT list (and stored Settings indices) stable.
+pub fn encoder_candidates(codec: VideoCodec) -> Result<Vec<EncoderInfo>> {
+    let mut list = hardware_encoders(codec)?;
+    for adapter in crate::gpu::hardware_adapters()? {
+        if adapter.vendor_id == 0x10de
+            && !list.iter().any(|e| {
+                e.adapter_luid == Some(adapter.luid)
+                    || (e.adapter_luid.is_none() && crate::gpu::vendor_id_from_name(&e.name) == Some(0x10de))
+            })
+        {
+            list.push(EncoderInfo {
+                name: format!("NVIDIA NVENC {}", codec.name()),
+                codec,
+                adapter_luid: Some(adapter.luid),
+                activate: None,
+                _mta: Arc::new(MtaUsage::acquire()?),
+            });
+        }
+    }
+    list.sort_by_key(|e| crate::gpu::vendor_id_from_name(&e.name) != Some(0x10de));
+    Ok(list)
+}
+
+/// Hardware H.264 encoder MFTs taking NV12, best first.
+pub fn hardware_h264_encoders() -> Result<Vec<EncoderInfo>> {
+    hardware_encoders(VideoCodec::H264)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -105,9 +220,106 @@ pub struct EncodedFrame {
     pub time_100ns: i64,
 }
 
-pub struct H264Encoder {
+pub struct HardwareEncoder {
     pub name: String,
+    pub codec_kind: VideoCodec,
     pub config: EncoderConfig,
+    backend: Backend,
+}
+
+enum Backend {
+    Native(Box<nvenc::Nvenc>),
+    Mf(MfEncoder),
+}
+
+impl HardwareEncoder {
+    pub fn new(info: &EncoderInfo, gpu: &Gpu, config: EncoderConfig) -> Result<Self> {
+        if gpu.vendor_id == 0x10de {
+            match nvenc::Nvenc::new(gpu, info.codec, config) {
+                Ok(enc) => {
+                    return Ok(Self {
+                        name: format!("NVIDIA NVENC (native) {}", info.codec.name()),
+                        codec_kind: info.codec,
+                        config,
+                        backend: Backend::Native(Box::new(enc)),
+                    });
+                }
+                Err(e) if info.activate.is_none() => return Err(e),
+                Err(e) => warn!(
+                    "native {} NVENC failed on {} ({e:#}), trying MF",
+                    info.codec.name(),
+                    gpu.name
+                ),
+            }
+        }
+        Self::new_mf(info, gpu, config)
+    }
+
+    pub(crate) fn new_mf(info: &EncoderInfo, gpu: &Gpu, config: EncoderConfig) -> Result<Self> {
+        let backend = Backend::Mf(MfEncoder::new(info, gpu, config)?);
+        Ok(Self {
+            name: info.name.clone(),
+            codec_kind: info.codec,
+            config,
+            backend,
+        })
+    }
+
+    pub fn poll(&mut self, out: &mut Vec<EncodedFrame>) -> Result<bool> {
+        match &mut self.backend {
+            Backend::Native(_) => Ok(true),
+            Backend::Mf(enc) => enc.poll(out),
+        }
+    }
+
+    pub fn encode(
+        &mut self,
+        texture: &ID3D11Texture2D,
+        time_100ns: i64,
+        keyframe: bool,
+        out: &mut Vec<EncodedFrame>,
+    ) -> Result<()> {
+        match &mut self.backend {
+            Backend::Native(enc) => enc.encode(texture, time_100ns, keyframe, out),
+            Backend::Mf(enc) => enc.encode(texture, time_100ns, keyframe, out),
+        }
+    }
+
+    pub(crate) fn in_use(&self, texture: &ID3D11Texture2D) -> bool {
+        matches!(&self.backend,Backend::Mf(enc) if enc.in_flight.iter().any(|(_,t)|t==texture))
+    }
+
+    pub fn set_bitrate(&mut self, bps: u32) {
+        match &mut self.backend {
+            Backend::Native(enc) => {
+                if let Err(e) = enc.set_bitrate(bps.max(1)) {
+                    warn!("native NVENC bitrate change failed: {e:#}")
+                }
+            }
+            Backend::Mf(enc) => enc.set_bitrate(bps),
+        }
+    }
+
+    pub fn bitrate(&self) -> u32 {
+        match &self.backend {
+            Backend::Native(enc) => enc.bitrate(),
+            Backend::Mf(enc) => enc.bitrate(),
+        }
+    }
+}
+
+pub(crate) fn set_bt709(t: &IMFMediaType) -> windows::core::Result<()> {
+    unsafe {
+        t.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32)?;
+        t.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32)?;
+        t.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32)?;
+        t.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32)
+    }
+}
+
+struct MfEncoder {
+    config: EncoderConfig,
+    in_flight: Vec<(i64, ID3D11Texture2D)>,
     transform: IMFTransform,
     events: Option<IMFMediaEventGenerator>,
     codec: Option<ICodecAPI>,
@@ -115,14 +327,19 @@ pub struct H264Encoder {
     need_input: u32,
     provides_samples: bool,
     output_size: u32,
-    fixer: AnnexBFixer,
+    fixer: BitstreamFixer,
     bitrate: u32,
+    peak_constrained_vbr: bool,
+    dynamic_max_bitrate: bool,
     dynamic_buffer_size: bool,
 }
 
+/// Convenience alias for H.264 callers.
+pub type H264Encoder = HardwareEncoder;
+
 // SAFETY: the encoder is created and used on a single dedicated thread; it is
 // only moved there once.
-unsafe impl Send for H264Encoder {}
+unsafe impl Send for HardwareEncoder {}
 
 fn set_u32(codec: &ICodecAPI, key: &GUID, value: u32) -> windows::core::Result<()> {
     let v = VARIANT::from(value);
@@ -138,11 +355,16 @@ fn pack(hi: u32, lo: u32) -> u64 {
     ((hi as u64) << 32) | lo as u64
 }
 
-impl H264Encoder {
-    pub fn new(info: &EncoderInfo, gpu: &Gpu, config: EncoderConfig) -> Result<Self> {
+impl MfEncoder {
+    fn new(info: &EncoderInfo, gpu: &Gpu, config: EncoderConfig) -> Result<Self> {
         mf_startup();
         unsafe {
-            let transform: IMFTransform = info.activate.ActivateObject().context("ActivateObject")?;
+            let activate = info.activate.as_ref().context("no matching MF encoder")?;
+            let transform: IMFTransform = activate.ActivateObject().context("ActivateObject")?;
+            // Detach immediately so `info.activate` neither retains the old MFT
+            // across `Drop` (holding an NVENC session open) nor hands back a
+            // shut-down transform when recreating the encoder on a resolution change.
+            let _ = activate.DetachObject();
             let attrs = transform.GetAttributes()?;
             let is_async = attrs.GetUINT32(&MF_TRANSFORM_ASYNC).unwrap_or(0) != 0;
             if is_async {
@@ -160,53 +382,93 @@ impl H264Encoder {
                 .context("encoder rejected our D3D11 device (different GPU?)")?;
 
             let codec: Option<ICodecAPI> = transform.cast().ok();
+            let targets = rate_control_targets(config.bitrate_bps);
+            let mut peak_constrained_vbr = false;
+            let mut dynamic_max_bitrate = false;
             let mut dynamic_buffer_size = false;
             if let Some(c) = &codec {
                 // Rate control mode must be set before the output type.
-                if let Err(e) = set_u32(
+                // Prefer Peak-Constrained VBR so static/low-motion screens use less
+                // bandwidth while complex scenes and IDRs can burst cleanly up to
+                // 1.25x within a 300 ms HRD buffer; fall back to CBR if rejected.
+                match set_u32(
                     c,
                     &CODECAPI_AVEncCommonRateControlMode,
-                    eAVEncCommonRateControlMode_CBR.0 as u32,
+                    eAVEncCommonRateControlMode_PeakConstrainedVBR.0 as u32,
                 ) {
-                    debug!("CBR not accepted: {e}");
-                }
-                let _ = set_u32(c, &CODECAPI_AVEncCommonMeanBitRate, config.bitrate_bps);
-                // For H.264 the HRD buffer is expressed in bytes. Budget
-                // 100 ms at the target rate; support varies by MFT and mode.
-                let buffer_bytes = (config.bitrate_bps / 80).max(1);
-                match set_u32(c, &CODECAPI_AVEncCommonBufferSize, buffer_bytes) {
                     Ok(()) => {
-                        info!("encoder accepted HRD buffer {buffer_bytes} bytes");
+                        peak_constrained_vbr = true;
+                        info!("encoder accepted PeakConstrainedVBR");
+                    }
+                    Err(e) => {
+                        debug!("PeakConstrainedVBR not accepted ({e}); falling back to CBR");
+                        if let Err(e2) = set_u32(
+                            c,
+                            &CODECAPI_AVEncCommonRateControlMode,
+                            eAVEncCommonRateControlMode_CBR.0 as u32,
+                        ) {
+                            debug!("CBR not accepted: {e2}");
+                        }
+                    }
+                }
+                let _ = set_u32(c, &CODECAPI_AVEncCommonMeanBitRate, targets.mean_bps);
+                // For H.264 the HRD buffer is expressed in bytes. Budget 300 ms at
+                // the mean rate; support varies by MFT and mode.
+                match set_u32(c, &CODECAPI_AVEncCommonBufferSize, targets.hrd_buffer_bytes) {
+                    Ok(()) => {
+                        info!("encoder accepted HRD buffer {} bytes", targets.hrd_buffer_bytes);
                         dynamic_buffer_size = true;
                     }
                     Err(e) => info!("encoder rejected HRD buffer: {e}"),
                 }
-                match set_u32(c, &CODECAPI_AVEncCommonMaxBitRate, config.bitrate_bps) {
-                    Ok(()) => info!("encoder accepted peak bitrate {} bps", config.bitrate_bps),
+                let peak = if peak_constrained_vbr {
+                    targets.peak_bps
+                } else {
+                    targets.mean_bps
+                };
+                match set_u32(c, &CODECAPI_AVEncCommonMaxBitRate, peak) {
+                    Ok(()) => {
+                        info!("encoder accepted peak bitrate {peak} bps");
+                        dynamic_max_bitrate = true;
+                    }
                     Err(e) => info!("encoder rejected peak bitrate: {e}"),
+                }
+                match set_u32(c, &CODECAPI_AVEncCommonQualityVsSpeed, QUALITY_VS_SPEED) {
+                    Ok(()) => info!("encoder accepted QualityVsSpeed={QUALITY_VS_SPEED}"),
+                    Err(e) => debug!("encoder rejected QualityVsSpeed: {e}"),
                 }
                 let _ = set_bool(c, &CODECAPI_AVLowLatencyMode, true);
                 let _ = set_u32(c, &CODECAPI_AVEncMPVDefaultBPictureCount, 0);
-                // Long GOP: receivers ask for keyframes (PLI) when they need one.
-                let _ = set_u32(c, &CODECAPI_AVEncMPVGOPSize, config.fps * 60);
+                // Bound recovery time even if a PLI is lost.
+                let _ = set_u32(c, &CODECAPI_AVEncMPVGOPSize, config.fps * 4);
             }
 
             let out = MFCreateMediaType()?;
+            set_bt709(&out)?;
             out.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
-            out.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)?;
-            out.SetUINT32(&MF_MT_AVG_BITRATE, config.bitrate_bps)?;
+            out.SetGUID(&MF_MT_SUBTYPE, &mf_subtype(info.codec))?;
+            out.SetUINT32(&MF_MT_AVG_BITRATE, targets.mean_bps)?;
             out.SetUINT64(&MF_MT_FRAME_SIZE, pack(config.width, config.height))?;
             out.SetUINT64(&MF_MT_FRAME_RATE, pack(config.fps, 1))?;
             out.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack(1, 1))?;
             out.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
-            // The passthrough offer advertises 42e01f. The desktop decoder accepts
-            // High. On the RTX 4070 Laptop MFT, High gained 0.9 / 1.1 dB PSNR
-            // over Constrained Baseline on 720p60 testsrc2 at 1.1 / 6 Mbps
-            // (2026-12-12). Strict Baseline-only receivers need a compatible stream.
-            out.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High.0 as u32)?;
-            transform.SetOutputType(0, &out, 0).context("SetOutputType(H.264)")?;
+            match info.codec {
+                VideoCodec::H264 => {
+                    out.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High.0 as u32)?;
+                }
+                VideoCodec::Hevc => {
+                    let _ = out.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH265VProfile_Main_420_8.0 as u32);
+                }
+                VideoCodec::Av1 => {
+                    let _ = out.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncAV1VProfile_Main_420_8.0 as u32);
+                }
+            }
+            transform
+                .SetOutputType(0, &out, 0)
+                .with_context(|| format!("SetOutputType({})", info.codec.name()))?;
 
             let inp = MFCreateMediaType()?;
+            set_bt709(&inp)?;
             inp.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
             inp.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)?;
             inp.SetUINT64(&MF_MT_FRAME_SIZE, pack(config.width, config.height))?;
@@ -220,7 +482,7 @@ impl H264Encoder {
                 & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32 | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0 as u32)
                 != 0;
 
-            let mut fixer = AnnexBFixer::default();
+            let mut fixer = BitstreamFixer::new(info.codec);
             if let Ok(cur) = transform.GetOutputCurrentType(0) {
                 fixer_from_type(&mut fixer, &cur);
             }
@@ -244,7 +506,7 @@ impl H264Encoder {
                 if is_async { "async" } else { "sync" }
             );
             Ok(Self {
-                name: info.name.clone(),
+                in_flight: Vec::new(),
                 config,
                 transform,
                 events,
@@ -254,7 +516,9 @@ impl H264Encoder {
                 provides_samples,
                 output_size: stream_info.cbSize.max(config.width * config.height),
                 fixer,
-                bitrate: config.bitrate_bps,
+                bitrate: targets.mean_bps,
+                peak_constrained_vbr,
+                dynamic_max_bitrate,
                 dynamic_buffer_size,
             })
         }
@@ -292,8 +556,14 @@ impl H264Encoder {
         keyframe: bool,
         out: &mut Vec<EncodedFrame>,
     ) -> Result<()> {
-        if keyframe && let Some(c) = &self.codec {
-            let _ = set_u32(c, &CODECAPI_AVEncVideoForceKeyFrame, 1);
+        if keyframe {
+            if let Some(c) = &self.codec {
+                if let Err(e) = set_u32(c, &CODECAPI_AVEncVideoForceKeyFrame, 1) {
+                    warn!("ForceKeyFrame failed: {e}")
+                }
+            } else {
+                warn!("ForceKeyFrame unavailable: encoder has no ICodecAPI")
+            }
         }
         unsafe {
             let buffer = MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, texture, 0, false)?;
@@ -308,6 +578,7 @@ impl H264Encoder {
             sample.SetSampleDuration(10_000_000 / self.config.fps as i64)?;
             self.transform.ProcessInput(0, &sample, 0).context("ProcessInput")?;
         }
+        self.in_flight.push((time_100ns, texture.clone()));
         if self.events.is_some() {
             self.need_input = self.need_input.saturating_sub(1);
         } else {
@@ -319,18 +590,30 @@ impl H264Encoder {
 
     /// Target bitrate from congestion control; applied without restarting.
     pub fn set_bitrate(&mut self, bps: u32) {
+        let targets = rate_control_targets(bps);
         // Small fluctuations in the bandwidth estimate do not warrant a
         // driver reconfiguration. Compare against the last accepted rate.
-        if bps == self.bitrate || bps.abs_diff(self.bitrate) < self.bitrate / 10 {
+        if targets.mean_bps == self.bitrate || targets.mean_bps.abs_diff(self.bitrate) < self.bitrate / 10 {
             return;
         }
         if let Some(c) = &self.codec {
-            match set_u32(c, &CODECAPI_AVEncCommonMeanBitRate, bps) {
+            match set_u32(c, &CODECAPI_AVEncCommonMeanBitRate, targets.mean_bps) {
                 Ok(()) => {
-                    debug!("bitrate {} -> {} kbps", self.bitrate / 1000, bps / 1000);
-                    self.bitrate = bps;
+                    debug!("bitrate {} -> {} kbps", self.bitrate / 1000, targets.mean_bps / 1000);
+                    self.bitrate = targets.mean_bps;
+                    if self.dynamic_max_bitrate {
+                        let peak = if self.peak_constrained_vbr {
+                            targets.peak_bps
+                        } else {
+                            targets.mean_bps
+                        };
+                        if let Err(e) = set_u32(c, &CODECAPI_AVEncCommonMaxBitRate, peak) {
+                            info!("encoder rejected runtime peak bitrate update: {e}");
+                            self.dynamic_max_bitrate = false;
+                        }
+                    }
                     if self.dynamic_buffer_size
-                        && let Err(e) = set_u32(c, &CODECAPI_AVEncCommonBufferSize, (bps / 80).max(1))
+                        && let Err(e) = set_u32(c, &CODECAPI_AVEncCommonBufferSize, targets.hrd_buffer_bytes)
                     {
                         info!("encoder rejected runtime HRD buffer update: {e}");
                         self.dynamic_buffer_size = false;
@@ -379,13 +662,19 @@ impl H264Encoder {
             let Some(sample) = sample else {
                 bail!("encoder returned no sample")
             };
-            let time = sample.GetSampleTime().unwrap_or(0);
+            // No B frames: output completion also retires any earlier inputs
+            // silently dropped by the transform.
+            let time = sample
+                .GetSampleTime()
+                .unwrap_or_else(|_| self.in_flight.first().map_or(0, |p| p.0));
+            self.in_flight.retain(|(pts, _)| *pts > time);
+            let clean_point = sample.GetUINT32(&MFSampleExtension_CleanPoint).unwrap_or(0) != 0;
             let buffer = sample.ConvertToContiguousBuffer()?;
             let mut ptr = std::ptr::null_mut();
             let mut len = 0u32;
             buffer.Lock(&mut ptr, None, Some(&mut len))?;
             let au = std::slice::from_raw_parts(ptr, len as usize);
-            let fixed = self.fixer.fix(au);
+            let fixed = self.fixer.fix(au, clean_point);
             buffer.Unlock()?;
             if !fixed.data.is_empty() {
                 out.push(EncodedFrame {
@@ -399,7 +688,7 @@ impl H264Encoder {
     }
 }
 
-fn fixer_from_type(fixer: &mut AnnexBFixer, t: &IMFMediaType) {
+fn fixer_from_type(fixer: &mut BitstreamFixer, t: &IMFMediaType) {
     unsafe {
         let Ok(size) = t.GetBlobSize(&MF_MT_MPEG_SEQUENCE_HEADER) else {
             return;
@@ -411,7 +700,7 @@ fn fixer_from_type(fixer: &mut AnnexBFixer, t: &IMFMediaType) {
     }
 }
 
-impl Drop for H264Encoder {
+impl Drop for MfEncoder {
     fn drop(&mut self) {
         unsafe {
             let _ = self.transform.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
@@ -421,5 +710,81 @@ impl Drop for H264Encoder {
             }
             let _ = self.transform.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, 0);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn peak_constrained_vbr_targets_scale_and_saturate() {
+        let t = rate_control_targets(8_000_000);
+        assert_eq!(t.mean_bps, 8_000_000);
+        assert_eq!(t.peak_bps, 10_000_000); // 1.25x peak ceiling
+        assert_eq!(t.hrd_buffer_bytes, 300_000); // 300 ms at 8 Mbps
+
+        let zero = rate_control_targets(0);
+        assert_eq!(zero.mean_bps, 1);
+        assert_eq!(zero.peak_bps, 1);
+        assert_eq!(zero.hrd_buffer_bytes, 1);
+
+        let max = rate_control_targets(u32::MAX);
+        assert_eq!(max.mean_bps, u32::MAX);
+        assert_eq!(max.peak_bps, u32::MAX);
+        assert_eq!(max.hrd_buffer_bytes, ((u64::from(u32::MAX) * 3) / 80) as u32);
+    }
+
+    #[test]
+    fn codec_bitrate_scaling_reflects_av1_and_hevc_efficiency() {
+        assert_eq!(scale_bitrate_for_codec(8_000_000, VideoCodec::H264), 8_000_000);
+        assert_eq!(scale_bitrate_for_codec(8_000_000, VideoCodec::Hevc), 6_240_000);
+        assert_eq!(scale_bitrate_for_codec(8_000_000, VideoCodec::Av1), 5_200_000);
+        assert_eq!(scale_bitrate_for_codec(0, VideoCodec::Av1), 0);
+    }
+
+    #[test]
+    fn video_codec_metadata_and_preference_order() {
+        assert_eq!(
+            VideoCodec::PREFERRED_ORDER,
+            [VideoCodec::Av1, VideoCodec::Hevc, VideoCodec::H264]
+        );
+        assert_eq!(mf_subtype(VideoCodec::H264), MFVideoFormat_H264);
+        assert_eq!(mf_subtype(VideoCodec::Hevc), MFVideoFormat_HEVC);
+        assert_eq!(mf_subtype(VideoCodec::Av1), MFVideoFormat_AV1);
+        assert_eq!(VideoCodec::H264.name(), "H.264");
+        assert_eq!(VideoCodec::Hevc.name(), "HEVC");
+        assert_eq!(VideoCodec::Av1.name(), "AV1");
+    }
+
+    /// `cargo test -p loopcast-core -- --ignored --nocapture hardware_encoder_probe`
+    #[test]
+    #[ignore = "requires GPU hardware encoder"]
+    fn hardware_encoder_probe() {
+        for codec in VideoCodec::PREFERRED_ORDER {
+            let list = hardware_encoders(codec).expect("MFTEnumEx");
+            println!("{}: {} hardware MFT(s)", codec.name(), list.len());
+            for enc in &list {
+                println!("  - {} (luid={:?})", enc.name, enc.adapter_luid);
+            }
+        }
+        let h264 = hardware_h264_encoders().expect("h264 encoders");
+        let info = h264.first().expect("at least one hardware H.264 MFT");
+        let gpu = Gpu::new(info.adapter_luid).expect("D3D11 device");
+        let mut enc = H264Encoder::new(
+            info,
+            &gpu,
+            EncoderConfig {
+                width: 1920,
+                height: 1080,
+                fps: 60,
+                bitrate_bps: 8_000_000,
+            },
+        )
+        .expect("init H264Encoder");
+        println!("H264 init ok: {}", enc.name);
+        enc.set_bitrate(4_000_000);
+        assert_eq!(enc.bitrate(), 4_000_000);
+        println!("H264 after set_bitrate: {}", enc.bitrate());
     }
 }

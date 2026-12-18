@@ -1,21 +1,12 @@
-//! Decoded video for display: a latest-frame mailbox shared between producers
-//! (remote LiveKit tracks, local share preview, source thumbnails) and the UI.
-//!
-//! CONTRACT (see docs/DESIGN.md): `VideoFrame` and `FrameMailbox` are fixed;
-//! `RemoteVideo` signatures are owned by the "view" work package.
+//! Latest-frame mailbox for hardware video, local preview and source thumbnails.
 
-use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
 
-use futures_util::StreamExt;
-use livekit::track::RemoteVideoTrack;
-use livekit::webrtc::native::yuv_helper;
-use livekit::webrtc::prelude::{BoxVideoFrame, RtcTrackState, VideoFormatType};
-use livekit::webrtc::video_stream::native::NativeVideoStream;
-use std::sync::OnceLock;
-use std::task::{Context, Poll, Wake, Waker as TaskWaker};
+use windows::Win32::Graphics::DirectComposition::IDCompositionVisual;
+use windows::Win32::Graphics::Dxgi::IDXGISwapChain1;
+
+use crate::decoder::HardwareVideoPlayer;
 
 /// One decoded frame, tightly packed BGRA8 (stride = width * 4).
 #[derive(Debug, Clone)]
@@ -32,11 +23,124 @@ type Waker = Arc<dyn Fn() + Send + Sync>;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct WakerId(u64);
 
+/// Thread-safe wrapper around a Windows DirectComposition visual.
+///
+/// SAFETY: `IDCompositionVisual` is a free-threaded COM interface whose
+/// `SetContent` method is safe to call from the hardware decode thread.
+#[derive(Clone)]
+struct SendVisual {
+    visual: IDCompositionVisual,
+    source: (u32, u32),
+    applied: Option<(u32, u32, u32, u32)>,
+}
+
+fn packed_size(w: u32, h: u32) -> u64 {
+    (u64::from(w) << 32) | u64::from(h)
+}
+unsafe impl Send for SendVisual {}
+unsafe impl Sync for SendVisual {}
+
+/// Metadata for a frame presented directly to a GPU DirectComposition swap chain
+/// without CPU readback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GpuFrameMeta {
+    pub width: u32,
+    pub height: u32,
+    pub timestamp_us: i64,
+}
+
+/// Active DirectComposition surface attached to a [`FrameMailbox`] for zero-copy
+/// GPU presentation from the hardware video decoder.
+#[derive(Clone)]
+pub struct DirectSurface {
+    id: u64,
+    visual: Arc<Mutex<SendVisual>>,
+    visual_epoch: Arc<AtomicU64>,
+    display_size: Arc<AtomicU64>,
+    on_bind: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl DirectSurface {
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    pub fn visual_epoch(&self) -> u64 {
+        self.visual_epoch.load(Ordering::Acquire)
+    }
+
+    pub fn set_display_size(&self, w: u32, h: u32) {
+        self.display_size.store(packed_size(w, h), Ordering::Release);
+        // Reapply immediately during a resize, even if the stream is static.
+        if let Err(e) = self.update_transform(None) {
+            log::warn!("DirectComposition scale: {e:#}");
+        }
+    }
+
+    pub(crate) fn set_source_size(&self, size: (u32, u32)) -> anyhow::Result<()> {
+        self.update_transform(Some(size))
+    }
+
+    fn update_transform(&self, source: Option<(u32, u32)>) -> anyhow::Result<()> {
+        let mut visual = self.visual.lock().unwrap();
+        if let Some(size) = source {
+            visual.source = size;
+        }
+        let (sw, sh) = visual.source;
+        if sw == 0 || sh == 0 {
+            return Ok(());
+        }
+        let display = self.display_size.load(Ordering::Acquire);
+        let (dw, dh) = ((display >> 32) as u32, display as u32);
+        let (dw, dh) = if dw == 0 || dh == 0 { (sw, sh) } else { (dw, dh) };
+        let key = (sw, sh, dw, dh);
+        if visual.applied != Some(key) {
+            Self::apply_scale_transform(&visual.visual, sw, sh, dw, dh)?;
+            visual.applied = Some(key);
+            drop(visual);
+            (self.on_bind)();
+        }
+        Ok(())
+    }
+
+    fn apply_scale_transform(
+        visual: &IDCompositionVisual,
+        src_w: u32,
+        src_h: u32,
+        dst_w: u32,
+        dst_h: u32,
+    ) -> windows::core::Result<()> {
+        // windows-rs projects D2D_MATRIX_3X2_F as windows_numerics::Matrix3x2.
+        // Both have the C layout [M11, M12, M21, M22, M31, M32].
+        let matrix = [dst_w as f32 / src_w as f32, 0., 0., dst_h as f32 / src_h as f32, 0., 0.];
+        unsafe { visual.SetTransform2(matrix.as_ptr().cast()) }
+    }
+
+    /// Binds a composition swap chain to GPUI's DirectComposition visual and
+    /// notifies the UI window to commit the visual tree.
+    pub fn bind_swap_chain(&self, swap_chain: &IDXGISwapChain1) -> anyhow::Result<()> {
+        let visual = self.visual.lock().unwrap();
+        unsafe { visual.visual.SetContent(swap_chain) }.map_err(anyhow::Error::from)?;
+        drop(visual);
+        (self.on_bind)();
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 struct MailboxInner {
-    /// Generation and frame live under one lock so readers never see a
+    /// Generation and CPU BGRA frame live under one lock so readers never see a
     /// generation that is newer than the frame returned with it.
     latest: Mutex<(u64, Option<Arc<VideoFrame>>)>,
+    /// Generation and metadata for zero-copy GPU-presented frames.
+    gpu_latest: Mutex<(u64, Option<GpuFrameMeta>)>,
+    /// True for decoders and local previews with DirectComposition support.
+    gpu_capable: AtomicBool,
+    /// Currently attached DirectComposition surface (if any).
+    direct_surface: Mutex<Option<DirectSurface>>,
+    next_surface_id: AtomicU64,
+    display_size: Arc<AtomicU64>,
+    direct_hidden: AtomicBool,
     wakers: Mutex<Vec<(WakerId, Waker)>>,
     next_waker: AtomicU64,
 }
@@ -54,20 +158,143 @@ impl FrameMailbox {
         Self::default()
     }
 
-    /// Replaces the current frame and wakes all consumers.
+    /// Creates a mailbox whose producer can present directly to an attached
+    /// DirectComposition visual without CPU readback.
+    pub fn new_gpu_capable() -> Self {
+        let mb = Self::default();
+        mb.inner.gpu_capable.store(true, Ordering::Relaxed);
+        mb
+    }
+
+    pub fn enable_gpu_capable(&self) {
+        self.inner.gpu_capable.store(true, Ordering::Release);
+    }
+
+    pub fn set_display_size(&self, w: u32, h: u32) {
+        self.inner.display_size.store(packed_size(w, h), Ordering::Release);
+        if let Some(surface) = self.active_direct_surface() {
+            surface.set_display_size(w, h);
+        }
+    }
+
+    pub fn set_direct_hidden(&self, hidden: bool) {
+        self.inner.direct_hidden.store(hidden, Ordering::Release);
+    }
+
+    pub fn is_direct_hidden(&self) -> bool {
+        self.inner.direct_hidden.load(Ordering::Acquire)
+    }
+
+    pub fn supports_direct_surface(&self) -> bool {
+        self.inner.gpu_capable.load(Ordering::Relaxed)
+    }
+
+    /// Attaches a DirectComposition visual as the active zero-copy presentation
+    /// target for this mailbox. Returns a stable surface ID for rebinding/detaching.
+    pub fn attach_direct_surface(
+        &self,
+        visual: IDCompositionVisual,
+        on_bind: impl Fn() + Send + Sync + 'static,
+    ) -> u64 {
+        let id = self.inner.next_surface_id.fetch_add(1, Ordering::Relaxed) + 1;
+        let handle = DirectSurface {
+            id,
+            visual: Arc::new(Mutex::new(SendVisual {
+                visual,
+                source: (0, 0),
+                applied: None,
+            })),
+            display_size: self.inner.display_size.clone(),
+            visual_epoch: Arc::new(AtomicU64::new(1)),
+            on_bind: Arc::new(on_bind),
+        };
+        *self.inner.direct_surface.lock().unwrap() = Some(handle);
+        id
+    }
+
+    /// Replaces the underlying `IDCompositionVisual` after a GPU device/compositor
+    /// reset while keeping the same logical surface attachment.
+    pub fn rebind_direct_surface(&self, id: u64, visual: IDCompositionVisual) {
+        let guard = self.inner.direct_surface.lock().unwrap();
+        if let Some(surface) = guard.as_ref()
+            && surface.id == id
+        {
+            *surface.visual.lock().unwrap() = SendVisual {
+                visual,
+                source: (0, 0),
+                applied: None,
+            };
+            surface.visual_epoch.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    /// Detaches the direct surface if `id` is still the active owner.
+    pub fn detach_direct_surface(&self, id: u64) {
+        let mut guard = self.inner.direct_surface.lock().unwrap();
+        if guard.as_ref().is_some_and(|s| s.id == id) {
+            *guard = None;
+        }
+    }
+
+    /// Returns the currently attached zero-copy presentation surface, if any.
+    pub fn active_direct_surface(&self) -> Option<DirectSurface> {
+        self.inner.direct_surface.lock().unwrap().clone()
+    }
+
+    /// Replaces the current CPU frame and wakes all consumers.
     pub fn push(&self, frame: VideoFrame) {
         {
             let mut latest = self.inner.latest.lock().unwrap();
             latest.0 += 1;
             latest.1 = Some(Arc::new(frame));
         }
+        {
+            let mut gpu = self.inner.gpu_latest.lock().unwrap();
+            gpu.1 = None;
+        }
         self.wake();
     }
 
-    /// The newest frame and its generation (increments on every push/clear).
+    /// Records a frame that was presented directly to the GPU DirectComposition
+    /// swap chain (zero CPU pixel copy) and wakes consumers for stats/size updates.
+    pub fn push_gpu_frame(&self, width: u32, height: u32, timestamp_us: i64) {
+        let generation = {
+            let mut latest = self.inner.latest.lock().unwrap();
+            latest.0 += 1;
+            latest.1 = None;
+            latest.0
+        };
+        {
+            let mut gpu = self.inner.gpu_latest.lock().unwrap();
+            gpu.0 = generation;
+            gpu.1 = Some(GpuFrameMeta {
+                width,
+                height,
+                timestamp_us,
+            });
+        }
+        self.wake();
+    }
+
+    /// The newest CPU frame and its generation (increments on every push/clear).
     pub fn latest(&self) -> Option<(u64, Arc<VideoFrame>)> {
         let latest = self.inner.latest.lock().unwrap();
         latest.1.clone().map(|f| (latest.0, f))
+    }
+
+    /// The newest zero-copy GPU frame metadata and its generation, if the latest
+    /// frame was presented directly to the DirectComposition swap chain.
+    pub fn latest_gpu(&self) -> Option<(u64, GpuFrameMeta)> {
+        let gpu = self.inner.gpu_latest.lock().unwrap();
+        gpu.1.map(|m| (gpu.0, m))
+    }
+
+    /// Dimensions of the newest frame (whether CPU-copied or GPU-presented).
+    pub fn frame_size(&self) -> Option<(u32, u32)> {
+        if let Some((_, meta)) = self.latest_gpu() {
+            return Some((meta.width, meta.height));
+        }
+        self.latest().map(|(_, f)| (f.width, f.height))
     }
 
     pub fn generation(&self) -> u64 {
@@ -91,6 +318,11 @@ impl FrameMailbox {
             let mut latest = self.inner.latest.lock().unwrap();
             latest.0 += 1;
             latest.1 = None;
+        }
+        {
+            let mut gpu = self.inner.gpu_latest.lock().unwrap();
+            gpu.0 += 1;
+            gpu.1 = None;
         }
         self.wake();
     }
@@ -117,432 +349,49 @@ pub struct RemoteVideoStats {
     pub height: u32,
     /// Frames per second delivered to the mailbox (stale frames are skipped).
     pub fps: f64,
-    /// Frames per second received from the WebRTC decoder.
+    /// Frames per second received from the hardware decoder.
     pub decoded_fps: f64,
 }
 
-/// How often the decode thread checks whether the WebRTC track has ended.
-const END_POLL: Duration = Duration::from_millis(500);
-/// Minimum interval over which [`RemoteVideo::stats`] measures rates.
-const RATE_WINDOW: Duration = Duration::from_millis(500);
-/// Recently pushed frames kept around so their pixel buffers can be reused.
-const BUFFER_POOL: usize = 3;
-
-struct RateSample {
-    at: Instant,
-    decoded: u64,
-    shown: u64,
-    fps: f64,
-    decoded_fps: f64,
-}
-
-struct Shared {
-    /// The decode thread, unparked to stop it.
-    thread: OnceLock<std::thread::Thread>,
-    stopping: AtomicBool,
-    ended: AtomicBool,
-    decoded: AtomicU64,
-    shown: AtomicU64,
-    /// Decoded size, `width << 32 | height`.
-    size: AtomicU64,
-    /// Downscale limit, `width << 32 | height`; 0 = none.
-    max_size: AtomicU64,
-    rate: Mutex<RateSample>,
-}
-
-impl Shared {
-    fn request_stop(&self) {
-        self.stopping.store(true, Ordering::Release);
-        if let Some(t) = self.thread.get() {
-            t.unpark();
-        }
-    }
-}
-
-/// Stops the decode thread when the last [`RemoteVideo`] clone goes away.
-struct StopOnDrop(Arc<Shared>);
-
-impl Drop for StopOnDrop {
-    fn drop(&mut self) {
-        self.0.request_stop();
-    }
-}
-
-/// A subscribed remote video track being decoded into a [`FrameMailbox`].
-/// Dropping the last clone stops decoding.
-///
-/// WebRTC decodes on its own thread; one dedicated OS thread per `RemoteVideo`
-/// drives the [`NativeVideoStream`] and converts only the newest decoded frame
-/// from I420 to BGRA, so a slow consumer never builds a backlog and nothing runs
-/// on the tokio workers.
 #[derive(Clone)]
-pub struct RemoteVideo {
-    pub mailbox: FrameMailbox,
-    shared: Arc<Shared>,
-    _stop: Arc<StopOnDrop>,
-}
+pub struct RemoteVideo(Arc<HardwareVideoPlayer>);
 
 impl RemoteVideo {
-    /// Spawns the decode/convert work (YUV->BGRA conversion must run off
-    /// the async workers, e.g. via `spawn_blocking` or a dedicated thread).
-    ///
-    /// The work runs on a dedicated OS thread and needs no runtime: the stream is
-    /// waker-driven, and avoiding tokio timers means a runtime shutting down
-    /// before the last `RemoteVideo` is dropped cannot panic the thread. `_rt`
-    /// is kept for the contract.
-    pub fn start(track: RemoteVideoTrack, _rt: &tokio::runtime::Handle) -> Self {
-        Self::start_rtc(track.rtc_track())
+    pub fn from_hardware(player: Arc<HardwareVideoPlayer>) -> Self {
+        Self(player)
     }
-
-    pub(crate) fn start_rtc(track: livekit::webrtc::prelude::RtcVideoTrack) -> Self {
-        let mailbox = FrameMailbox::new();
-        let shared = Arc::new(Shared {
-            thread: OnceLock::new(),
-            stopping: AtomicBool::new(false),
-            ended: AtomicBool::new(false),
-            decoded: AtomicU64::new(0),
-            shown: AtomicU64::new(0),
-            size: AtomicU64::new(0),
-            max_size: AtomicU64::new(0),
-            rate: Mutex::new(RateSample {
-                at: Instant::now(),
-                decoded: 0,
-                shown: 0,
-                fps: 0.0,
-                decoded_fps: 0.0,
-            }),
-        });
-        let (mb, sh) = (mailbox.clone(), shared.clone());
-        let spawned = std::thread::Builder::new()
-            .name(format!("loopcast-video-{}", track.id()))
-            .spawn(move || {
-                decode_loop(track, mb, &sh);
-                sh.ended.store(true, Ordering::Release);
-            });
-        match spawned {
-            Ok(handle) => {
-                let _ = shared.thread.set(handle.thread().clone());
-                // A stop requested before `thread` was set must not be lost.
-                if shared.stopping.load(Ordering::Acquire) {
-                    handle.thread().unpark();
-                }
-            }
-            Err(e) => {
-                log::error!("cannot start video decode thread: {e}");
-                shared.ended.store(true, Ordering::Release);
-            }
-        }
-        Self {
-            mailbox,
-            _stop: Arc::new(StopOnDrop(shared.clone())),
-            shared,
-        }
+    pub fn mailbox(&self) -> FrameMailbox {
+        self.0.mailbox.clone()
     }
-
-    /// True once the track ended (unpublished/unsubscribed) and no more frames will come.
-    ///
-    /// The WebRTC track itself rarely reports the end of a LiveKit subscription,
-    /// so the room layer should call [`RemoteVideo::end`] on `TrackUnsubscribed` /
-    /// `TrackUnpublished`.
     pub fn is_ended(&self) -> bool {
-        self.shared.ended.load(Ordering::Acquire)
+        self.0.is_ended()
     }
-
-    /// Stops decoding now (e.g. on `TrackUnsubscribed`); [`Self::is_ended`] turns
-    /// true shortly after. The last frame stays in the mailbox.
     pub fn end(&self) {
-        self.shared.request_stop();
+        self.0.end();
     }
-
-    /// Downscale hint: frames larger than `max` (physical pixels) are scaled down,
-    /// keeping the aspect ratio, before BGRA conversion. Use it for small grid
-    /// tiles; `None` restores full size.
-    ///
-    /// Screen shares are published without simulcast (see docs/DESIGN.md), so the
-    /// SFU cannot send a smaller layer (`set_video_quality` is ignored for
-    /// non-simulcast tracks); WebRTC still decodes the full stream and only
-    /// conversion, copies and GPU upload get cheaper.
     pub fn set_max_size(&self, max: Option<(u32, u32)>) {
-        let v = max.map_or(0, |(w, h)| pack(w.max(2), h.max(2)));
-        self.shared.max_size.store(v, Ordering::Relaxed);
+        self.0.set_max_size(max);
     }
-
     pub fn stats(&self) -> RemoteVideoStats {
-        let s = &self.shared;
-        let mut r = s.rate.lock().unwrap();
-        let now = Instant::now();
-        let dt = now.duration_since(r.at);
-        if dt >= RATE_WINDOW {
-            let (decoded, shown) = (s.decoded.load(Ordering::Relaxed), s.shown.load(Ordering::Relaxed));
-            let secs = dt.as_secs_f64();
-            r.fps = (shown - r.shown) as f64 / secs;
-            r.decoded_fps = (decoded - r.decoded) as f64 / secs;
-            (r.at, r.decoded, r.shown) = (now, decoded, shown);
-        }
-        let (width, height) = unpack(s.size.load(Ordering::Relaxed));
-        RemoteVideoStats {
-            width,
-            height,
-            fps: r.fps,
-            decoded_fps: r.decoded_fps,
-        }
-    }
-}
-
-fn pack(w: u32, h: u32) -> u64 {
-    (w as u64) << 32 | h as u64
-}
-
-fn unpack(v: u64) -> (u32, u32) {
-    ((v >> 32) as u32, v as u32)
-}
-
-/// Wakes the decode thread when the stream has a frame.
-struct Unpark(std::thread::Thread);
-
-impl Wake for Unpark {
-    fn wake(self: Arc<Self>) {
-        self.0.unpark();
-    }
-
-    fn wake_by_ref(self: &Arc<Self>) {
-        self.0.unpark();
-    }
-}
-
-fn decode_loop(rtc: livekit::webrtc::prelude::RtcVideoTrack, mailbox: FrameMailbox, shared: &Shared) {
-    // The default queue keeps only the newest decoded frame, so frames that
-    // arrive while we convert replace each other instead of piling up.
-    let mut stream = NativeVideoStream::new(rtc.clone());
-    let waker = TaskWaker::from(Arc::new(Unpark(std::thread::current())));
-    let mut cx = Context::from_waker(&waker);
-    let mut checked = Instant::now();
-    let mut converter = Converter::default();
-    while !shared.stopping.load(Ordering::Acquire) {
-        if checked.elapsed() >= END_POLL {
-            checked = Instant::now();
-            if rtc.state() == RtcTrackState::Ended {
-                break;
-            }
-        }
-        match stream.poll_next_unpin(&mut cx) {
-            Poll::Ready(Some(frame)) => {
-                shared.decoded.fetch_add(1, Ordering::Relaxed);
-                let (w, h) = (frame.buffer.width(), frame.buffer.height());
-                shared.size.store(pack(w, h), Ordering::Relaxed);
-                let max = unpack(shared.max_size.load(Ordering::Relaxed));
-                let max = (max.0 > 0).then_some(max);
-                converter.convert_and_push(&frame, max, &mailbox);
-                shared.shown.fetch_add(1, Ordering::Relaxed);
-            }
-            Poll::Ready(None) => break,
-            // Woken by a new frame or by `request_stop`; the timeout drives the
-            // end-of-track check.
-            Poll::Pending => std::thread::park_timeout(END_POLL),
-        }
-    }
-    log::debug!("video decode for track {} stopped", rtc.id());
-}
-
-/// Converts decoded frames to BGRA, recycling pixel buffers of earlier frames
-/// once no consumer holds them any more.
-#[derive(Default)]
-struct Converter {
-    pool: VecDeque<Arc<VideoFrame>>,
-    /// Downscaled I420 planes.
-    small: [Vec<u8>; 3],
-}
-
-impl Converter {
-    fn convert_and_push(&mut self, frame: &BoxVideoFrame, max: Option<(u32, u32)>, mailbox: &FrameMailbox) {
-        let buffer = &frame.buffer;
-        let (sw, sh) = (buffer.width(), buffer.height());
-        if sw == 0 || sh == 0 {
-            return;
-        }
-        let k = downscale_factor(sw, sh, max);
-        let (dw, dh) = if k == 1 {
-            (sw, sh)
-        } else {
-            ((sw / k) & !1, (sh / k) & !1)
-        };
-        let mut bgra = self.take_buffer(dw as usize * dh as usize * 4);
-        // libyuv "ARGB" is little-endian 0xAARRGGBB, i.e. bytes [B, G, R, A].
-        if k == 1 {
-            buffer.to_argb(VideoFormatType::ARGB, &mut bgra, dw * 4, dw as i32, dh as i32);
-        } else {
-            // libwebrtc's `scale` copies the frame and runs libyuv's box filter,
-            // which costs more than converting at full size; decimating straight
-            // from the decoder's planes is much cheaper.
-            let copied;
-            let i420 = match buffer.as_i420() {
-                Some(b) => b,
-                None => {
-                    copied = buffer.to_i420();
-                    &copied
-                }
-            };
-            let (y, u, v) = i420.data();
-            let (sy, su, sv) = i420.strides();
-            let (k, dw, dh) = (k as usize, dw as usize, dh as usize);
-            let [py, pu, pv] = &mut self.small;
-            decimate(y, sy as usize, k, dw, dh, py);
-            decimate(u, su as usize, k, dw / 2, dh / 2, pu);
-            decimate(v, sv as usize, k, dw / 2, dh / 2, pv);
-            yuv_helper::i420_to_argb(
-                py,
-                dw as u32,
-                pu,
-                (dw / 2) as u32,
-                pv,
-                (dw / 2) as u32,
-                &mut bgra,
-                dw as u32 * 4,
-                dw as i32,
-                dh as i32,
-            );
-        }
-        mailbox.push(VideoFrame {
-            width: dw,
-            height: dh,
-            bgra,
-            timestamp_us: frame.timestamp_us,
-        });
-        if let Some((_, pushed)) = mailbox.latest() {
-            self.pool.push_back(pushed);
-            if self.pool.len() > BUFFER_POOL {
-                self.pool.pop_front();
-            }
-        }
-    }
-
-    fn take_buffer(&mut self, len: usize) -> Vec<u8> {
-        while let Some(i) = self.pool.iter().position(|f| Arc::strong_count(f) == 1) {
-            let Some(frame) = self.pool.remove(i) else { break };
-            if let Ok(frame) = Arc::try_unwrap(frame) {
-                let mut v = frame.bgra;
-                if v.len() != len {
-                    v.clear();
-                    v.resize(len, 0);
-                }
-                return v;
-            }
-        }
-        vec![0; len]
-    }
-}
-
-/// Largest integer factor that keeps `w`x`h` at least as large as the hint in
-/// both dimensions (the GPU does the remaining, fractional scaling).
-fn downscale_factor(w: u32, h: u32, max: Option<(u32, u32)>) -> u32 {
-    let Some((mw, mh)) = max else { return 1 };
-    (w / mw.max(1)).min(h / mh.max(1)).clamp(1, (w / 2).min(h / 2).max(1))
-}
-
-/// Downscales an 8-bit plane by the integer factor `k` into a tightly packed
-/// `dw`×`dh` plane. Each output pixel is the average of the 2×2 block at the
-/// centre of its `k`×`k` cell: an exact box filter for `k == 2` (the common
-/// grid case) and a cheap, slightly aliased one beyond, which is fine for tiles.
-fn decimate(src: &[u8], stride: usize, k: usize, dw: usize, dh: usize, dst: &mut Vec<u8>) {
-    dst.resize(dw * dh, 0);
-    let off = (k - 2) / 2;
-    for (dy, out) in dst.chunks_exact_mut(dw).enumerate() {
-        let y0 = dy * k + off;
-        let r0 = &src[y0 * stride..][..dw * k];
-        let r1 = &src[(y0 + 1) * stride..][..dw * k];
-        if k == 2 {
-            for ((o, a), b) in out.iter_mut().zip(r0.as_chunks::<2>().0).zip(r1.as_chunks::<2>().0) {
-                *o = ((a[0] as u16 + a[1] as u16 + b[0] as u16 + b[1] as u16 + 2) >> 2) as u8;
-            }
-        } else {
-            for (dx, o) in out.iter_mut().enumerate() {
-                let x = dx * k + off;
-                *o = ((r0[x] as u16 + r0[x + 1] as u16 + r1[x] as u16 + r1[x + 1] as u16 + 2) >> 2) as u8;
-            }
-        }
+        self.0.stats()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use livekit::webrtc::prelude::I420Buffer;
-    use livekit::webrtc::video_frame::native::VideoFrameBufferExt;
 
     #[test]
-    fn downscale_factor_never_goes_below_the_hint() {
-        assert_eq!(downscale_factor(1920, 1080, None), 1);
-        assert_eq!(downscale_factor(1280, 720, Some((1920, 1080))), 1);
-        assert_eq!(downscale_factor(1920, 1080, Some((950, 530))), 2);
-        assert_eq!(downscale_factor(1920, 1080, Some((640, 360))), 3);
-        assert_eq!(downscale_factor(1920, 1080, Some((640, 1080))), 1);
-        assert_eq!(downscale_factor(4, 4, Some((1, 1))), 2);
-    }
-
-    #[test]
-    fn decimate_averages_blocks() {
-        // 4x2 plane with stride 5 -> 2x1.
-        let src = [10, 20, 30, 40, 0, 30, 40, 50, 60, 0];
-        let mut dst = Vec::new();
-        decimate(&src, 5, 2, 2, 1, &mut dst);
-        assert_eq!(dst, [25, 45]);
-        // 6x3 -> 2x1 with k = 3 samples the 2x2 block at the cell origin.
-        let src = [1, 3, 0, 5, 7, 0, 5, 7, 0, 9, 11, 0, 0, 0, 0, 0, 0, 0];
-        decimate(&src, 6, 3, 2, 1, &mut dst);
-        assert_eq!(dst, [4, 8]);
-    }
-
-    /// Verifies that libwebrtc's `VideoFormatType::ARGB` yields `[B, G, R, A]` bytes,
-    /// which is what gpui's BGRA textures expect.
-    #[test]
-    fn argb_format_is_bgra_bytes() {
-        let (w, h) = (16u32, 16u32);
-        let mut buf = I420Buffer::new(w, h);
-        // BT.601 limited-range pure red.
-        let (y, u, v) = buf.data_mut();
-        y.fill(81);
-        u.fill(90);
-        v.fill(240);
-        let mut out = vec![0u8; (w * h * 4) as usize];
-        buf.to_argb(VideoFormatType::ARGB, &mut out, w * 4, w as i32, h as i32);
-        let px = &out[..4];
-        assert!(px[2] > 230 && px[1] < 30 && px[0] < 30 && px[3] == 255, "{px:?}");
-    }
-
-    /// `cargo test -p loopcast-core --release -- --ignored --nocapture convert_cost`
-    #[test]
-    #[ignore = "benchmark"]
-    fn convert_cost() {
-        use livekit::webrtc::prelude::{VideoFrame as RtcFrame, VideoRotation};
-        for (w, h, max) in [
-            (1920, 1080, None),
-            (1280, 720, None),
-            (1920, 1080, Some((950, 530))),
-            (1920, 1080, Some((640, 360))),
-            (1920, 1080, Some((400, 225))),
-        ] {
-            let mut buf = I420Buffer::new(w, h);
-            let (y, u, v) = buf.data_mut();
-            y.iter_mut().enumerate().for_each(|(i, p)| *p = (i % 251) as u8);
-            u.fill(100);
-            v.fill(150);
-            let frame: BoxVideoFrame = RtcFrame {
-                rotation: VideoRotation::VideoRotation0,
-                timestamp_us: 0,
-                frame_metadata: None,
-                buffer: Box::new(buf),
-            };
-            let mailbox = FrameMailbox::new();
-            let mut conv = Converter::default();
-            let n = 200;
-            let t = Instant::now();
-            for _ in 0..n {
-                conv.convert_and_push(&frame, max, &mailbox);
-            }
-            let per = t.elapsed().as_secs_f64() * 1000.0 / n as f64;
-            let out = mailbox.latest().unwrap().1;
-            println!("{w}x{h} -> {}x{}: {per:.2} ms/frame", out.width, out.height);
-        }
+    fn preview_capability_and_visibility_are_shared() {
+        let mb = FrameMailbox::new();
+        let other = mb.clone();
+        mb.enable_gpu_capable();
+        mb.set_display_size(832, 468);
+        mb.set_direct_hidden(true);
+        assert!(other.supports_direct_surface() && other.is_direct_hidden());
+        assert_eq!(other.inner.display_size.load(Ordering::Acquire), packed_size(832, 468));
+        other.set_direct_hidden(false);
+        assert!(!mb.is_direct_hidden());
     }
 
     #[test]

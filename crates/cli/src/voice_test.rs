@@ -1,12 +1,14 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, bail, ensure};
 use clap::Args;
-use loopcast_core::livekit::options::TrackPublishOptions;
-use loopcast_core::livekit::prelude::*;
+use loopcast_core::quic::{DEFAULT_RELAY_SERVER, QuicEvent, QuicSession};
 use loopcast_core::voice::{InputMode, PlaybackKey, StreamKind, VoiceConfig, VoiceEngine};
+use loopcast_proto::{ClientMsg, PeerSnapshot};
 use tokio::time::{Instant, MissedTickBehavior, interval_at};
+
+use super::{RoomArgs, next_event};
 
 #[derive(Args)]
 #[command(group(clap::ArgGroup::new("mode").required(true).args(["local", "room"])))]
@@ -17,6 +19,12 @@ pub(super) struct VoiceTest {
     /// 加入 loopcast-dev-voice-* 测试房间
     #[arg(long)]
     room: Option<String>,
+    /// 中继服务器地址，可附端口
+    #[arg(long, requires = "room", default_value = DEFAULT_RELAY_SERVER)]
+    server: String,
+    /// 可选房间密钥
+    #[arg(long, requires = "room", default_value = "")]
+    secret: String,
     /// 运行秒数
     #[arg(long, default_value_t = 5, value_parser = clap::value_parser!(u64).range(1..=86400))]
     seconds: u64,
@@ -24,7 +32,6 @@ pub(super) struct VoiceTest {
 
 impl VoiceTest {
     pub async fn run(self) -> Result<()> {
-        let rt = tokio::runtime::Handle::current();
         if let Some(name) = &self.room {
             ensure!(
                 name.strip_prefix("loopcast-dev-voice-").is_some_and(|s| !s.is_empty()),
@@ -35,17 +42,23 @@ impl VoiceTest {
             mode: InputMode::AlwaysOn,
             ..VoiceConfig::default()
         };
-        let engine = tokio::task::spawn_blocking(move || VoiceEngine::start(config, rt)).await??;
-        if let Some(name) = self.room {
-            return room_test(&engine, &name, self.seconds).await;
-        }
-        engine.set_loopback_test(true);
-        eprintln!("本机回听已开启");
-        let mut last = (engine.captured_blocks(), engine.rendered_blocks());
-        let empty = HashMap::new();
-        for _ in 0..self.seconds {
-            tokio::time::sleep(Duration::from_secs(1)).await;
-            levels(&engine, &mut last, &empty)?;
+        let engine = tokio::task::spawn_blocking(move || VoiceEngine::start(config)).await??;
+        if let Some(room) = self.room {
+            let args = RoomArgs {
+                server: self.server,
+                room,
+                secret: self.secret,
+            };
+            room_test(&engine, args, self.seconds).await?;
+        } else {
+            engine.set_loopback_test(true);
+            eprintln!("本机回听已开启");
+            let mut last = (engine.captured_blocks(), engine.rendered_blocks());
+            let empty = HashMap::new();
+            for _ in 0..self.seconds {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                levels(&engine, &mut last, &empty)?;
+            }
         }
         ensure!(engine.captured_blocks() > 0, "未收到麦克风音频帧");
         ensure!(engine.rendered_blocks() > 0, "扬声器未播放音频帧");
@@ -53,7 +66,7 @@ impl VoiceTest {
     }
 }
 
-fn levels(engine: &VoiceEngine, last: &mut (u64, u64), playing: &HashMap<PlaybackKey, TrackSid>) -> Result<()> {
+fn levels(engine: &VoiceEngine, last: &mut (u64, u64), playing: &HashMap<u32, PlaybackKey>) -> Result<()> {
     if let Some(err) = engine.take_error() {
         bail!(err);
     }
@@ -66,81 +79,67 @@ fn levels(engine: &VoiceEngine, last: &mut (u64, u64), playing: &HashMap<Playbac
         total.1 - last.1,
         playing.len()
     );
-    for key in playing.keys() {
+    for key in playing.values() {
         eprintln!("  {} {:.5}", key.identity, engine.remote_level(key));
     }
     *last = total;
     Ok(())
 }
 
-fn subscribe(publication: &RemoteTrackPublication) {
-    if publication.source() == TrackSource::Microphone {
-        publication.set_subscribed(true);
+fn update_peer(session: &QuicSession, playing: &mut HashMap<u32, PlaybackKey>, peer: PeerSnapshot) {
+    session.update_peer(&peer);
+    if peer.mic {
+        playing.insert(
+            peer.peer_id,
+            PlaybackKey {
+                identity: peer.peer_id.to_string(),
+                kind: StreamKind::Voice,
+            },
+        );
+    } else {
+        playing.remove(&peer.peer_id);
     }
 }
 
-async fn room_test(engine: &VoiceEngine, name: &str, seconds: u64) -> Result<()> {
-    let meet = std::env::var("LOOPCAST_MEET_URL").context("缺少 LOOPCAST_MEET_URL")?;
+async fn room_test(engine: &VoiceEngine, room: RoomArgs, seconds: u64) -> Result<()> {
     let nickname = format!("loopcast-voice-{}", std::process::id());
-    let details = loopcast_core::token::fetch(&meet, name, &nickname).await?;
-    ensure!(details.room_name == name, "Meet 返回了不同的房间名");
-    let mut options = RoomOptions::default();
-    options.auto_subscribe = false;
-    let (room, mut events) = Room::connect(&details.server_url, &details.participant_token, options).await?;
-    let track = LocalAudioTrack::create_audio_track("microphone", RtcAudioSource::Native(engine.mic_source()));
-    room.local_participant()
-        .publish_track(
-            LocalTrack::Audio(track),
-            TrackPublishOptions {
-                source: TrackSource::Microphone,
-                ..Default::default()
-            },
-        )
-        .await
-        .context("发布麦克风")?;
-    eprintln!("已在 {name} 发布麦克风");
+    let (mut session, peers) = room.connect(nickname, Some(engine.clone())).await?;
     let mut playing = HashMap::new();
+    for peer in peers {
+        update_peer(&session, &mut playing, peer);
+    }
+    session.attach_mic_sink()?;
+    session.send(ClientMsg::Presence {
+        mic: true,
+        muted: false,
+        deafened: false,
+        sharing: false,
+        share_id: 0,
+        stream_audio: false,
+        active_codec: None,
+        encode_codecs: None,
+    });
+    eprintln!("已在 QUIC 测试房间发布麦克风");
     let second = Duration::from_secs(1);
     let mut tick = interval_at(Instant::now() + second, second);
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut last = (engine.captured_blocks(), engine.rendered_blocks());
     let mut ticks = 0;
-    let result = loop {
+    loop {
         tokio::select! {
             _ = tick.tick() => {
-                if let Err(e) = levels(engine, &mut last, &playing) { break Err(e); }
+                levels(engine, &mut last, &playing)?;
                 ticks += 1;
-                if ticks >= seconds { break Ok(()); }
+                if ticks >= seconds { return Ok(()); }
             }
-            event = events.recv() => match event {
-                Some(RoomEvent::Connected { participants_with_tracks }) => {
-                    for (_, tracks) in participants_with_tracks { for publication in tracks { subscribe(&publication); } }
+            event = next_event(&mut session) => match event? {
+                QuicEvent::PeerJoined(p) | QuicEvent::PeerUpdated(p) => update_peer(&session, &mut playing, p),
+                QuicEvent::PeerLeft(id) => {
+                    session.peer_left(id);
+                    playing.remove(&id);
                 }
-                Some(RoomEvent::TrackPublished { publication, .. }) => subscribe(&publication),
-                Some(RoomEvent::TrackSubscribed { track: RemoteTrack::Audio(track), publication, participant })
-                    if publication.source() == TrackSource::Microphone => {
-                    let key = PlaybackKey { identity: participant.identity().to_string(), kind: StreamKind::Voice };
-                    playing.insert(key.clone(), publication.sid());
-                    engine.add_remote(key, track);
-                }
-                Some(RoomEvent::TrackUnsubscribed { publication, participant, .. }) => {
-                    let key = PlaybackKey { identity: participant.identity().to_string(), kind: StreamKind::Voice };
-                    if playing.get(&key) == Some(&publication.sid()) {
-                        playing.remove(&key);
-                        engine.remove_remote(&key);
-                    }
-                }
-                Some(RoomEvent::TrackSubscriptionFailed { error, .. }) => break Err(anyhow::anyhow!("订阅失败：{error}")),
-                Some(RoomEvent::Disconnected { reason }) => break Err(anyhow::anyhow!("连接已断开：{reason:?}")),
-                None => break Err(anyhow::anyhow!("房间事件流已关闭")),
                 _ => {}
             }
         }
-    };
-    engine.clear_remotes();
-    room.close().await?;
-    result?;
-    ensure!(engine.captured_blocks() > 0, "未收到麦克风音频帧");
-    ensure!(engine.rendered_blocks() > 0, "扬声器未播放音频帧");
-    Ok(())
+    }
 }

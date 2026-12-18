@@ -12,7 +12,7 @@ use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::{ActiveTheme, Icon, IconName, Sizable, h_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use loopcast_core::room::{Connection, Quality};
+use loopcast_core::room::Connection;
 
 use super::LoopcastApp;
 use super::widgets::{brand_mark, small_icon};
@@ -67,14 +67,9 @@ impl LoopcastApp {
         let maximized = window.is_maximized();
 
         let status = in_room.then(|| {
-            let local_quality = s.participant(&s.local_identity).map(|p| p.quality);
-            let (dot, text): (Hsla, &str) = match (s.connection, local_quality) {
-                (Connection::Reconnecting { .. }, _) => (t.warning, "正在重新连接…"),
-                (_, Some(Quality::Poor)) => (t.warning, "语音已连接 · 网络较差"),
-                (_, Some(Quality::Lost)) => (t.danger, "语音已连接 · 网络中断"),
-                _ if s.p2p_invite.is_some() && s.participants.len() == 1 => (t.muted_foreground, "P2P · 等待好友"),
-                _ if s.p2p_invite.is_some() => (t.success, "P2P 房间"),
-                _ => (t.success, "语音已连接"),
+            let (dot, text) = match s.connection {
+                Connection::Reconnecting { .. } => (t.warning, "正在重新连接…"),
+                _ => (t.success, "QUIC 中继"),
             };
             h_flex()
                 .flex_none()
@@ -84,10 +79,6 @@ impl LoopcastApp {
                 .text_color(dot)
                 .child(div().size(px(7.)).rounded_full().bg(dot))
                 .child(text)
-                .when_some(
-                    local_quality.and_then(|q| super::widgets::quality_icon(q, cx)),
-                    |d, i| d.child(i.xsmall()),
-                )
         });
         let sharing = !s.share.is_off();
         let ready = self

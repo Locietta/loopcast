@@ -1,25 +1,34 @@
 [workspace]
 resolver = "3"
-members = ["crates/core", "crates/cli", "crates/app"]
+members = ["crates/proto", "crates/relay", "crates/core", "crates/cli", "crates/app"]
 
 [workspace.package]
 version = "0.3.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
-rust-version = "1.90"
+rust-version = "1.91"
 
 [workspace.dependencies]
+loopcast-proto = { path = "crates/proto" }
 loopcast-core = { path = "crates/core" }
 anyhow = "1"
+bytes = "1"
 log = "0.4"
 env_logger = "0.11"
 clap = { version = "4.6", features = ["derive", "env"] }
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+parking_lot = "0.12"
+ring = "0.17"
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rustls-native-certs = "0.8"
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring", "pem"] }
+rusty-opus = "1.2"
+sonora = "0.3"
+sonora-common-audio = "0.3"
 tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "sync", "time", "signal"] }
-# No system proxy: friends often run Clash in system-proxy mode, and the
-# intranet Meet host names must not be sent to a proxy.
 reqwest = { version = "0.13", default-features = false, features = ["native-tls", "json", "query", "http2"] }
-livekit = { version = "0.13.0", features = ["native-tls"] }
 wasapi = "0.28.0"
 windows = { version = "0.62.2", features = [
     "Foundation",
@@ -28,8 +37,10 @@ windows = { version = "0.62.2", features = [
     "Graphics_DirectX",
     "Graphics_DirectX_Direct3D11",
     "Win32_Foundation",
+    "Win32_Graphics_Direct2D_Common",
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_DirectComposition",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
@@ -47,6 +58,10 @@ windows = { version = "0.62.2", features = [
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+[profile.dev.package."*"]
+# Avoid MSVC link.exe 4 GB PDB limit (LNK1140) when linking GPUI in debug builds.
+debug = 0
 
 [profile.release]
 debug = "line-tables-only"

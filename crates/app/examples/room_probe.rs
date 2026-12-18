@@ -1,31 +1,31 @@
 //! Headless RoomClient probe: joins a room, logs participants/chat/events,
-//! sends a chat message, optionally watches every stream, then leaves.
+//! sends a chat message, watches every stream, then leaves.
 //!
 //! `cargo run -p loopcast --example room_probe -- <room> [seconds] [name]`
-//! (Meet URL from `LOOPCAST_MEET_URL`; use `loopcast-dev-room-*` rooms.)
+//! (Relay address from `LOOPCAST_RELAY_ADDR`; use `loopcast-dev-room-*` rooms.)
 
 use std::time::Duration;
 
-use loopcast_core::room::{ClientConfig, Command, Event, JoinRequest, RoomClient};
+use loopcast_core::room::{ClientConfig, Command, Event, RoomClient};
 
 fn main() -> anyhow::Result<()> {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info,libwebrtc=off,livekit=warn"))
-        .init();
-    // SAFETY: no other threads yet.
-    unsafe { loopcast_core::clear_proxy_env() };
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     let mut args = std::env::args().skip(1);
     let room = args.next().unwrap_or_else(|| "loopcast-dev-room-1".into());
     let seconds: u64 = args.next().and_then(|s| s.parse().ok()).unwrap_or(30);
     let name = args.next().unwrap_or_else(|| "probe".into());
-    let meet = std::env::var("LOOPCAST_MEET_URL")?;
+    let server = std::env::var("LOOPCAST_RELAY_ADDR")?;
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     rt.block_on(async move {
         let (client, mut events) = RoomClient::spawn(&tokio::runtime::Handle::current(), ClientConfig::default());
-        client.send(Command::Join(JoinRequest {
-            meet_url: meet,
+        client.send(Command::SetMuted(true));
+        client.send(Command::Join {
+            server,
+            cert_sha256: std::env::var("LOOPCAST_RELAY_CERT_SHA256").ok(),
+            secret: std::env::var("LOOPCAST_ROOM_SECRET").unwrap_or_default(),
             room,
             name,
-        }));
+        });
         let deadline = tokio::time::sleep(Duration::from_secs(seconds));
         tokio::pin!(deadline);
         let mut last = String::new();
@@ -39,7 +39,7 @@ fn main() -> anyhow::Result<()> {
                         let s = client.state();
                         let line = format!(
                             "{:?} room={} muted={} deafened={} | {}",
-                            s.connection, s.room, s.muted, s.deafened,
+                            s.connection, s.room, s.mic_muted, s.deafened,
                             s.participants.iter().map(|p| format!(
                                 "{}{}{}{}{}",
                                 p.name,
@@ -72,8 +72,7 @@ fn main() -> anyhow::Result<()> {
                 }
             }
         }
-        client.send(Command::Leave);
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        client.shutdown().await;
     });
     Ok(())
 }

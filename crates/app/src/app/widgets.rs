@@ -4,7 +4,7 @@ use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::{ActiveTheme, Icon, Sizable, h_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use loopcast_core::room::{ParticipantInfo, Quality};
+use loopcast_core::room::ParticipantInfo;
 
 /// Discord's "speaking" green.
 pub const SPEAKING: u32 = 0x23a55a;
@@ -90,27 +90,6 @@ pub fn avatar(p: &ParticipantInfo, size: Pixels, cx: &App) -> Div {
 
 pub fn small_icon(name: impl Into<Icon>, color: Hsla) -> Icon {
     name.into().small().text_color(color)
-}
-
-pub fn quality_icon(q: Quality, cx: &App) -> Option<Icon> {
-    let t = cx.theme();
-    match q {
-        Quality::Excellent => Some(small_icon(Lucide::SignalHigh, t.success)),
-        Quality::Good => Some(small_icon(Lucide::SignalMedium, t.success)),
-        Quality::Poor => Some(small_icon(Lucide::SignalLow, t.warning)),
-        Quality::Lost => Some(small_icon(Lucide::SignalZero, t.danger)),
-        Quality::Unknown => None,
-    }
-}
-
-pub fn quality_text(q: Quality) -> &'static str {
-    match q {
-        Quality::Excellent => "连接质量：极佳",
-        Quality::Good => "连接质量：良好",
-        Quality::Poor => "连接质量：较差",
-        Quality::Lost => "连接质量：中断",
-        Quality::Unknown => "连接质量：未知",
-    }
 }
 
 /// Red "直播中" pill.

@@ -19,7 +19,10 @@ use loopcast_core::share::{ShareOptions, Thumbnailer};
 use loopcast_core::sources::{self, CaptureTarget};
 use loopcast_core::view::VideoFrame;
 
-use crate::presets::{AUDIO_CHOICES, PRESETS, PickedSource, audio_index, preset_index, share_options};
+use crate::presets::{
+    AUDIO_CHOICES, FRAME_RATES, PickedSource, Preset, RESOLUTIONS, audio_index, bitrate_summary, preset_for,
+    preset_index, share_options,
+};
 use crate::video_adapter::frame_to_image;
 
 const THUMB_W: u32 = 320;
@@ -38,7 +41,6 @@ enum Msg {
     Sources {
         generation: u64,
         list: Vec<SourceEntry>,
-        encoder: Option<usize>,
     },
     Thumb {
         generation: u64,
@@ -50,12 +52,12 @@ enum Msg {
     },
 }
 
-type ScanSources = dyn Fn(u64, Option<String>, futures::channel::mpsc::UnboundedSender<Msg>) + Send + Sync;
+type ScanSources = dyn Fn(u64, futures::channel::mpsc::UnboundedSender<Msg>) + Send + Sync;
 
 pub enum PickerEvent {
     Start {
         options: ShareOptions,
-        profile: String,
+        preset: String,
         audio: ShareAudio,
     },
 }
@@ -72,10 +74,10 @@ pub struct SharePicker {
     focus: FocusHandle,
     focus_on_open: bool,
     scanning: bool,
-    encoder: Option<usize>,
     loading: bool,
     generation: u64,
-    quality: Entity<SelectState<Vec<SharedString>>>,
+    frame_rate: usize,
+    resolution: Entity<SelectState<Vec<SharedString>>>,
     audio: Entity<SelectState<Vec<SharedString>>>,
     screen_audio: Entity<SelectState<Vec<SharedString>>>,
     _subscriptions: Vec<Subscription>,
@@ -93,21 +95,16 @@ impl SharePicker {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let quality_labels = PRESETS
-            .iter()
-            .map(|p| {
-                let description = match p.key {
-                    "720p30" => "节省带宽",
-                    "720p60" => "适合游戏",
-                    "1080p30" => "文字清晰",
-                    "1080p60" => "高清游戏",
-                    _ => "保留更多细节",
-                };
-                format!("{} · {description}", p.title).into()
-            })
-            .collect::<Vec<SharedString>>();
-        let quality_ix = preset_index(&settings.profile);
-        let quality = cx.new(|cx| SelectState::new(quality_labels, Some(IndexPath::new(quality_ix)), window, cx));
+        let index = preset_index(&settings.preset);
+        let frame_rate = index % FRAME_RATES.len();
+        let resolution = cx.new(|cx| {
+            SelectState::new(
+                RESOLUTIONS.into_iter().map(SharedString::from).collect::<Vec<_>>(),
+                Some(IndexPath::new(index / FRAME_RATES.len())),
+                window,
+                cx,
+            )
+        });
         let audio_labels: Vec<SharedString> = AUDIO_CHOICES.iter().map(|(_, l)| (*l).into()).collect();
         let audio_ix = audio_index(settings.audio);
         let audio = cx.new(|cx| SelectState::new(audio_labels, Some(IndexPath::new(audio_ix)), window, cx));
@@ -119,7 +116,7 @@ impl SharePicker {
                 cx,
             )
         });
-        let subscriptions = [&audio, &screen_audio]
+        let subscriptions = [&resolution, &audio, &screen_audio]
             .into_iter()
             .map(|select| cx.subscribe(select, |_, _, _: &SelectEvent<Vec<SharedString>>, cx| cx.notify()))
             .collect();
@@ -141,10 +138,10 @@ impl SharePicker {
             focus: cx.focus_handle(),
             focus_on_open: true,
             scanning: true,
-            encoder: None,
             loading: false,
             generation: 0,
-            quality,
+            frame_rate,
+            resolution,
             audio,
             screen_audio,
             _subscriptions: subscriptions,
@@ -167,12 +164,11 @@ impl SharePicker {
         self.loading = true;
         self.scanning = true;
         let generation = self.generation;
-        let encoder_name = self.settings.encoder.clone();
         let (tx, mut rx) = futures::channel::mpsc::unbounded::<Msg>();
         let scan = self.scan.clone();
         if let Err(error) = std::thread::Builder::new()
             .name("loopcast-thumbs".into())
-            .spawn(move || scan(generation, encoder_name, tx))
+            .spawn(move || scan(generation, tx))
         {
             warn!("source scan: {error}");
             self.loading = false;
@@ -192,11 +188,7 @@ impl SharePicker {
 
     fn on_msg(&mut self, msg: Msg, cx: &mut Context<Self>) {
         match msg {
-            Msg::Sources {
-                generation,
-                list,
-                encoder,
-            } if generation == self.generation => {
+            Msg::Sources { generation, list } if generation == self.generation => {
                 for selection in &mut self.selected {
                     *selection = selection.filter(|p| list.iter().any(|s| s.picked == *p));
                 }
@@ -209,7 +201,6 @@ impl SharePicker {
                 }
                 self.sources = list;
                 self.scanning = false;
-                self.encoder = encoder;
             }
             Msg::Thumb {
                 generation,
@@ -253,27 +244,27 @@ impl SharePicker {
         }
     }
 
+    fn preset(&self, cx: &App) -> &'static Preset {
+        let row = self.resolution.read(cx).selected_index(cx).map_or(1, |i| i.row);
+        preset_for(row, self.frame_rate)
+    }
+
     pub fn try_start(&mut self, cx: &mut Context<Self>) {
         let Some(source) = self.current() else {
             return;
         };
-        let q = self.quality.read(cx).selected_index(cx).map(|i| i.row).unwrap_or(2);
-        let preset = &PRESETS[q.min(PRESETS.len() - 1)];
+        let preset = self.preset(cx);
         let audio = self.audio_choice(cx);
-        let mut options = share_options(
+        let options = share_options(
             &source.picked,
             preset,
             self.settings.bitrate_mbps,
-            self.encoder,
             self.settings.cursor,
             audio,
         );
-        if let Some(mbps) = self.settings.p2p_upload_mbps.filter(|v| v.is_finite()) {
-            options.p2p_upload_bps = (mbps.clamp(2., 200.) * 1_000_000.) as u32;
-        }
         cx.emit(PickerEvent::Start {
             options,
-            profile: preset.key.to_string(),
+            preset: preset.key.to_string(),
             audio,
         });
     }
@@ -359,7 +350,16 @@ impl Render for SharePicker {
             .enumerate()
             .filter(|(_, s)| s.screen == screens)
             .collect();
-        let cols = if window.viewport_size().width < px(700.) { 2 } else { 3 };
+        let viewport = window.viewport_size();
+        // A fourth column keeps a full row of thumbnails and both captions
+        // visible even at 760 × 520.
+        let cols = if viewport.width < px(700.) {
+            2
+        } else if viewport.height < px(560.) {
+            4
+        } else {
+            3
+        };
         let grid = div()
             .grid()
             .grid_cols(cols)
@@ -369,15 +369,21 @@ impl Render for SharePicker {
         let audio_hint = match (screens, self.audio_choice(cx)) {
             (_, ShareAudio::None) => "仅共享画面",
             (false, ShareAudio::App) if source.is_some_and(|entry| entry.picked.pid.unwrap_or(0) == 0) => {
-                "无法单独采集此应用，将只分享画面"
+                "应用声音不可用，仅共享画面"
             }
-            (false, ShareAudio::App) => "仅分享所选应用的声音",
+            (false, ShareAudio::App) => "仅共享此应用声音",
             _ => "自动排除 loopcast 的语音和直播声音",
         };
+        let mut summary = bitrate_summary(self.preset(cx), self.settings.bitrate_mbps);
+        if let Some(source) = source
+            && crate::presets::audio_target(self.audio_choice(cx), &source.picked, std::process::id()).is_some()
+        {
+            summary.push_str(" · 设备声音 Opus 96 kbps");
+        }
         let preview = source.map(|s| format!("{} · {}", s.title, s.subtitle));
         v_flex()
             .w_full()
-            .gap_3()
+            .gap_2()
             .track_focus(&self.focus)
             // Enter starts the share only from the source grid (clicking a
             // card focuses the picker itself). On 刷新, a tab or a select it
@@ -431,7 +437,8 @@ impl Render for SharePicker {
                     d.child(
                         div()
                             .id("source-grid")
-                            .max_h(px((f32::from(window.viewport_size().height) - 316.).clamp(152., 410.)))
+                            // Only the source grid scrolls. Reserve room for the dialog, controls and start button.
+                            .max_h(px((f32::from(viewport.height) - 354.).clamp(116., 410.)))
                             .overflow_y_scroll()
                             .child(grid),
                     )
@@ -446,8 +453,26 @@ impl Render for SharePicker {
                             .flex_1()
                             .min_w_0()
                             .gap_1()
-                            .child(div().text_xs().text_color(t.muted_foreground).child("画质"))
-                            .child(Select::new(&self.quality)),
+                            .child(div().text_xs().text_color(t.muted_foreground).child("分辨率"))
+                            .child(Select::new(&self.resolution)),
+                    )
+                    .child(
+                        v_flex()
+                            .gap_1()
+                            .child(div().text_xs().text_color(t.muted_foreground).child("帧率"))
+                            .child(
+                                TabBar::new("share-fps")
+                                    .segmented()
+                                    .selected_index(self.frame_rate)
+                                    .children(FRAME_RATES.into_iter().map(|fps| {
+                                        let label = format!("{fps} 帧");
+                                        Tab::new().aria_label(label.clone()).child(label)
+                                    }))
+                                    .on_click(cx.listener(|this, ix: &usize, _, cx| {
+                                        this.frame_rate = *ix;
+                                        cx.notify();
+                                    })),
+                            ),
                     )
                     .child(
                         v_flex()
@@ -458,11 +483,12 @@ impl Render for SharePicker {
                             .child(Select::new(if screens { &self.screen_audio } else { &self.audio })),
                     ),
             )
+            .child(div().text_xs().text_color(t.muted_foreground).child(summary))
             .child(
                 h_flex()
                     .justify_between()
                     .gap_3()
-                    .p_3()
+                    .p_2()
                     .rounded_md()
                     .bg(t.secondary)
                     .child(
@@ -510,8 +536,8 @@ fn playback_ancestors(mut pid: u32, parents: &HashMap<u32, u32>) -> HashSet<u32>
     tree
 }
 
-/// Worker thread: list sources, resolve the encoder, then thumbnails.
-fn enumerate(generation: u64, encoder_name: Option<String>, tx: futures::channel::mpsc::UnboundedSender<Msg>) {
+/// Worker thread: list sources, then capture thumbnails.
+fn enumerate(generation: u64, tx: futures::channel::mpsc::UnboundedSender<Msg>) {
     let own = std::process::id();
     let mut list = Vec::new();
     for (i, m) in sources::monitors().into_iter().enumerate() {
@@ -543,21 +569,8 @@ fn enumerate(generation: u64, encoder_name: Option<String>, tx: futures::channel
             },
         });
     }
-    let encoder = encoder_name.and_then(|name| {
-        loopcast_core::encoder::hardware_h264_encoders()
-            .ok()?
-            .iter()
-            .position(|e| e.name == name)
-    });
     let targets: Vec<CaptureTarget> = list.iter().map(|s| s.picked.target).collect();
-    if tx
-        .unbounded_send(Msg::Sources {
-            generation,
-            list,
-            encoder,
-        })
-        .is_err()
-    {
+    if tx.unbounded_send(Msg::Sources { generation, list }).is_err() {
         return;
     }
     match Thumbnailer::new() {

@@ -1,66 +1,59 @@
 use std::collections::{HashMap, VecDeque};
-use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, ensure};
-use futures_util::StreamExt;
-use livekit::webrtc::audio_stream::native::NativeAudioStream;
-use livekit::webrtc::native::audio_resampler::AudioResampler;
-use livekit::webrtc::prelude::RtcAudioTrack;
-use parking_lot::Mutex;
 use rtrb::Producer;
-use tokio::runtime::Handle;
-use tokio::task::JoinHandle;
 
 use super::devices::Endpoint;
-use super::dsp::{self, FRAMES, JitterBuffer, Mono, RATE, Stereo};
-use super::{PlaybackKey, Shared};
+use super::dsp::{self, FRAMES, JitterBuffer, Mono, OutputPcm, Stereo};
+use super::{PlaybackKey, Shared, StreamKind};
 
 struct Remote {
-    buffer: Arc<Mutex<JitterBuffer>>,
-    task: JoinHandle<()>,
+    buffer: JitterBuffer,
     level: f32,
-}
-
-impl Drop for Remote {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
 }
 
 #[derive(Default)]
 pub(super) struct Mixer {
     remotes: HashMap<PlaybackKey, Remote>,
     pub gains: HashMap<PlaybackKey, f32>,
-    #[cfg(test)]
-    pub peak: u16,
     pub monitor: VecDeque<Mono>,
     pub cues: VecDeque<f32>,
 }
 
 impl Mixer {
-    pub fn add(&mut self, key: PlaybackKey, track: RtcAudioTrack, rt: &Handle) {
-        let buffer = Arc::new(Mutex::new(JitterBuffer::default()));
-        let writer = buffer.clone();
-        let task = rt.spawn(async move {
-            let mut stream = NativeAudioStream::new(track, RATE as i32, 2);
-            while let Some(frame) = stream.next().await {
-                writer.lock().push(&frame.data);
-            }
+    pub fn new() -> Self {
+        Self {
+            monitor: VecDeque::with_capacity(3),
+            ..Self::default()
+        }
+    }
+
+    pub fn add_pcm(&mut self, key: PlaybackKey) {
+        self.remotes.entry(key).or_insert_with(|| Remote {
+            buffer: JitterBuffer::default(),
+            level: 0.,
         });
-        self.remotes.insert(
-            key,
-            Remote {
-                buffer,
-                task,
-                level: 0.,
-            },
-        );
+    }
+
+    pub fn push_pcm(&mut self, key: &PlaybackKey, interleaved_stereo: &[i16]) {
+        if let Some(remote) = self.remotes.get_mut(key) {
+            remote.buffer.push(interleaved_stereo);
+        }
     }
 
     pub fn remove(&mut self, key: &PlaybackKey) {
         self.remotes.remove(key);
+    }
+    pub fn remove_peer(&mut self, identity: &str) {
+        self.remotes.retain(|key, _| key.identity != identity);
+    }
+    pub fn screen_audio_buffered_us(&self, identity: &str, now: Instant) -> Option<i64> {
+        self.remotes
+            .iter()
+            .find(|(key, _)| key.kind == StreamKind::ScreenAudio && key.identity == identity)
+            .map(|(_, remote)| remote.buffer.buffered_us(now))
     }
     pub fn clear(&mut self) {
         self.remotes.clear();
@@ -72,11 +65,11 @@ impl Mixer {
         self.monitor.clear();
         for stream in self.remotes.values_mut() {
             stream.level = 0.;
-            *stream.buffer.lock() = JitterBuffer::default();
+            stream.buffer = JitterBuffer::default();
         }
     }
 
-    fn block(&mut self, deafened: bool, monitor: bool) -> Stereo {
+    fn block(&mut self, deafened: bool, monitor: bool, playout_at: Instant) -> Stereo {
         let mut sum = [0.; FRAMES * 2];
         for (key, remote) in &mut self.remotes {
             let gain = if deafened {
@@ -84,7 +77,7 @@ impl Mixer {
             } else {
                 self.gains.get(key).copied().unwrap_or(1.)
             };
-            remote.level = remote.buffer.lock().mix(&mut sum, gain);
+            remote.level = remote.buffer.mix(&mut sum, gain, playout_at);
         }
         let mic = self.monitor.pop_front().filter(|_| monitor && !deafened);
         let mut block = [0; FRAMES * 2];
@@ -95,10 +88,6 @@ impl Mixer {
             for (out, remote) in dst.iter_mut().zip(src) {
                 *out = dsp::pcm(dsp::limit(remote + local));
             }
-        }
-        #[cfg(test)]
-        {
-            self.peak = self.peak.max(block.iter().map(|v| v.unsigned_abs()).max().unwrap_or(0));
         }
         block
     }
@@ -112,7 +101,7 @@ pub(super) struct Reference {
 
 impl Reference {
     pub(super) fn delay_at(&self, analysis: Instant) -> i64 {
-        // WebRTC measures render delay from reverse analysis, which happens on the mic thread.
+        // Reverse analysis happens on the mic thread, after the padding query.
         i64::from(self.delay_ms) - analysis.duration_since(self.padding_at).as_millis() as i64
     }
 }
@@ -123,7 +112,8 @@ pub(super) fn render(state: &Shared, device: &mut Endpoint, reverse: &mut Produc
     let stride = device.channels as usize * 2;
     let mut bytes = Vec::with_capacity(FRAMES * stride);
     let mut offset = 0;
-    let mut resampler = AudioResampler::default();
+    let mut output = OutputPcm::new(device.channels, device.rate);
+    let output_delay = Duration::from_millis(u64::from(device.latency_ms)) + output.delay();
     client.write_to_device(&vec![0; capacity as usize * stride], None)?;
     device.client.start_stream()?;
     let mut last_event = Instant::now();
@@ -138,27 +128,23 @@ pub(super) fn render(state: &Shared, device: &mut Endpoint, reverse: &mut Produc
         let mut queued = device.client.get_current_padding()?;
         while queued < capacity {
             let reference = if offset == bytes.len() {
-                let mut samples = state
-                    .mixer
-                    .lock()
-                    .block(state.deafened.load(Relaxed), state.monitor.load(Relaxed));
+                // queued counts device frames ahead of the block's first sample.
+                let delay =
+                    output_delay + Duration::from_micros(u64::from(queued) * 1_000_000 / u64::from(device.rate));
+                let mut samples = state.mixer.lock().block(
+                    state.deafened.load(Relaxed),
+                    state.monitor.load(Relaxed),
+                    last_event + delay,
+                );
                 bytes.clear();
-                for sample in dsp::output_pcm(&mut resampler, &samples, device.channels, device.rate) {
+                for sample in output.convert(&mut samples) {
                     bytes.extend_from_slice(&sample.to_le_bytes());
                 }
-                // On a mono speaker AEC must see the same downmix as the physical output.
-                if device.channels == 1 {
-                    for frame in samples.as_chunks_mut::<2>().0 {
-                        let mono = ((i32::from(frame[0]) + i32::from(frame[1])) / 2) as i16;
-                        *frame = [mono; 2];
-                    }
-                }
                 offset = 0;
-                // queued counts device frames ahead of the block's first sample.
                 Some(Reference {
                     samples,
                     padding_at: last_event,
-                    delay_ms: device.latency_ms + queued * 1000 / device.rate,
+                    delay_ms: delay.as_millis() as u32,
                 })
             } else {
                 None
@@ -199,9 +185,47 @@ mod tests {
     }
 
     #[test]
+    fn screen_clock_tracks_jitter_and_device_until_reset_or_departure() {
+        let mut mixer = Mixer::new();
+        let now = Instant::now();
+        let voice = PlaybackKey {
+            identity: "a".into(),
+            kind: StreamKind::Voice,
+        };
+        let screen = PlaybackKey {
+            kind: StreamKind::ScreenAudio,
+            ..voice.clone()
+        };
+        let other = PlaybackKey {
+            identity: "b".into(),
+            ..screen.clone()
+        };
+        mixer.add_pcm(voice.clone());
+        assert_eq!(mixer.screen_audio_buffered_us("a", now), None);
+        mixer.add_pcm(screen.clone());
+        mixer.add_pcm(other.clone());
+        mixer.push_pcm(&screen, &[1; FRAMES * 4]);
+        assert_eq!(mixer.screen_audio_buffered_us("a", now), Some(20_000));
+        let first = now + Duration::from_micros(12_500);
+        mixer.block(false, false, first);
+        assert_eq!(mixer.screen_audio_buffered_us("a", now), Some(32_500));
+        assert_eq!(mixer.screen_audio_buffered_us("b", now), Some(0));
+        mixer.block(false, false, first + Duration::from_millis(10));
+        assert_eq!(mixer.screen_audio_buffered_us("a", first), Some(20_000));
+        assert_eq!(
+            mixer.screen_audio_buffered_us("a", first + Duration::from_millis(21)),
+            Some(0)
+        );
+        mixer.reset_playout();
+        assert_eq!(mixer.screen_audio_buffered_us("a", now), Some(0));
+        mixer.remove_peer("a");
+        assert_eq!(mixer.screen_audio_buffered_us("a", now), None);
+        assert!(!mixer.remotes.contains_key(&voice));
+        assert!(mixer.remotes.contains_key(&other));
+    }
+
+    #[test]
     fn voice_and_stream_gains_are_independent_during_simultaneous_playback() {
-        use super::super::StreamKind;
-        let rt = tokio::runtime::Runtime::new().unwrap();
         let mut mixer = Mixer::default();
         let voice = PlaybackKey {
             identity: "friend".into(),
@@ -216,23 +240,16 @@ mod tests {
             for _ in 0..6 {
                 buffer.push(&[value; FRAMES * 2]);
             }
-            mixer.remotes.insert(
-                key,
-                Remote {
-                    buffer: Arc::new(Mutex::new(buffer)),
-                    task: rt.spawn(std::future::pending()),
-                    level: 0.,
-                },
-            );
+            mixer.remotes.insert(key, Remote { buffer, level: 0. });
         }
-        assert_eq!(mixer.block(false, false), [4200; FRAMES * 2]);
+        assert_eq!(mixer.block(false, false, Instant::now()), [4200; FRAMES * 2]);
         mixer.gains.insert(stream.clone(), 0.);
-        assert_eq!(mixer.block(false, false), [1200; FRAMES * 2]);
+        assert_eq!(mixer.block(false, false, Instant::now()), [1200; FRAMES * 2]);
         mixer.gains.insert(voice, 0.);
         mixer.gains.insert(stream, 0.5);
-        assert_eq!(mixer.block(false, false), [1500; FRAMES * 2]);
-        assert_eq!(mixer.block(true, false), [0; FRAMES * 2]);
-        assert_eq!(mixer.block(false, false), [1500; FRAMES * 2]);
+        assert_eq!(mixer.block(false, false, Instant::now()), [1500; FRAMES * 2]);
+        assert_eq!(mixer.block(true, false, Instant::now()), [0; FRAMES * 2]);
+        assert_eq!(mixer.block(false, false, Instant::now()), [1500; FRAMES * 2]);
     }
 
     #[test]
@@ -240,9 +257,9 @@ mod tests {
         let mut mixer = Mixer::default();
         mixer.monitor.push_back([1000; FRAMES]);
         mixer.cues.extend([0.25; FRAMES]);
-        assert_eq!(mixer.block(true, true), [8192; FRAMES * 2]);
-        assert_eq!(mixer.block(false, true), [0; FRAMES * 2]);
+        assert_eq!(mixer.block(true, true, Instant::now()), [8192; FRAMES * 2]);
+        assert_eq!(mixer.block(false, true, Instant::now()), [0; FRAMES * 2]);
         mixer.monitor.push_back([1000; FRAMES]);
-        assert_eq!(mixer.block(false, true), [1000; FRAMES * 2]);
+        assert_eq!(mixer.block(false, true, Instant::now()), [1000; FRAMES * 2]);
     }
 }

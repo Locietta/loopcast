@@ -21,11 +21,12 @@ if ($Mode -eq 'Check') { return }
 $name = "loopcast-$Tag-windows-x64.zip"
 $archive = Join-Path $Directory $name
 if ($Mode -eq 'Package') {
-    $license = @(Get-ChildItem target/release/build -Filter LICENSE.md -File -Recurse |
-        Where-Object { $_.Directory.Name -eq 'win-x64-release' })
-    if ($license.Count -ne 1) { throw 'Expected exactly one WebRTC prebuilt license' }
+    # v0.3.0 portable updaters accept only these six non-empty root entries,
+    # so keep this exact layout (including scripts/LICENSE.md) until v0.3.0
+    # clients have updated. Later updaters accept any flat layout that
+    # contains loopcast.exe, so files can then be added or removed freely.
     $files = 'target/release/loopcast.exe', 'target/release/loopcast-cli.exe',
-        'README.md', 'LICENSE-MIT', 'LICENSE-APACHE', $license[0].FullName
+        'README.md', 'LICENSE-MIT', 'LICENSE-APACHE', 'scripts/LICENSE.md'
     New-Item -ItemType Directory -Force -Path $Directory | Out-Null
     Compress-Archive -LiteralPath $files -DestinationPath $archive -Force
     $hash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()

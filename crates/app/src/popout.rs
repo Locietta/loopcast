@@ -55,8 +55,9 @@ impl Render for Popout {
             .when(!window.is_fullscreen(), |d| {
                 d.window_control_area(WindowControlArea::Drag)
             })
-            .child(self.video.clone().cached(layer.clone()))
-            .child(self.controls.clone().cached(layer))
+            // Recompute the physical video rectangle on DPI-only changes too.
+            .child(div().absolute().size_full().child(self.video.clone()))
+            .child(deferred(self.controls.clone().cached(layer)).with_priority(0))
     }
 }
 
@@ -72,10 +73,9 @@ fn fitted_size(frame: (u32, u32), width: f32, limit: Size<Pixels>) -> Size<Pixel
     size(px(w), px(w / ratio))
 }
 
-pub fn open(name: String, mailbox: FrameMailbox, cx: &mut App) -> Task<anyhow::Result<PopoutWindow>> {
+pub fn open(name: String, mailbox: FrameMailbox, local: bool, cx: &mut App) -> Task<anyhow::Result<PopoutWindow>> {
     let frame = mailbox
-        .latest()
-        .map(|(_, f)| (f.width, f.height))
+        .frame_size()
         .filter(|(w, h)| *w > 0 && *h > 0)
         .unwrap_or((16, 9));
     let display = cx.active_display().or_else(|| cx.primary_display());
@@ -100,7 +100,7 @@ pub fn open(name: String, mailbox: FrameMailbox, cx: &mut App) -> Task<anyhow::R
     };
     let opened = gpui_kit::open_window(options, cx, move |window, cx| {
         let video = cx.new(|cx| VideoView::new(mailbox, window, cx));
-        let controls = cx.new(|cx| Controls::new(name.into(), frame, video.clone(), window, cx));
+        let controls = cx.new(|cx| Controls::new(name.into(), local, frame, video.clone(), window, cx));
         cx.new(|_| Popout { video, controls })
     });
     cx.spawn(async move |_| {
@@ -111,6 +111,7 @@ pub fn open(name: String, mailbox: FrameMailbox, cx: &mut App) -> Task<anyhow::R
 
 struct Controls {
     name: SharedString,
+    local: bool,
     video: Entity<VideoView>,
     aspect: Option<StreamAspect>,
     focus: FocusHandle,
@@ -130,6 +131,7 @@ struct Controls {
 impl Controls {
     fn new(
         name: SharedString,
+        local: bool,
         frame: (u32, u32),
         video: Entity<VideoView>,
         window: &mut Window,
@@ -186,6 +188,7 @@ impl Controls {
         }
         let mut this = Self {
             name,
+            local,
             video,
             aspect,
             focus,
@@ -349,11 +352,11 @@ impl Controls {
                     .small()
                     .selected(self.stats)
                     .icon(Lucide::ChartNoAxesColumn)
-                    .tooltip(if self.stats {
-                        "隐藏播放统计"
-                    } else {
-                        "显示播放统计"
-                    })
+                    .tooltip(format!(
+                        "{}{}",
+                        if self.stats { "隐藏" } else { "显示" },
+                        if self.local { "预览统计" } else { "播放统计" }
+                    ))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.stats = !this.stats;
                         this.video.update(cx, |v, cx| v.set_show_stats(this.stats, cx));
@@ -381,7 +384,7 @@ impl Controls {
                     .ghost()
                     .small()
                     .icon(IconName::Close)
-                    .tooltip("关闭独立窗口")
+                    .tooltip("返回主窗口")
                     .on_click(|_, window, _| window.remove_window()),
             )
     }
@@ -525,7 +528,7 @@ mod tests {
             .run(move |cx| {
                 gpui_kit::init(cx);
                 let mailbox = FrameMailbox::new();
-                let opened = open("画面尺寸测试".into(), mailbox.clone(), cx);
+                let opened = open("画面尺寸测试".into(), mailbox.clone(), false, cx);
                 cx.spawn(async move |cx| {
                     let outcome: anyhow::Result<()> = async {
                         let popout = opened.await?;

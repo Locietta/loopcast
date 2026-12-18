@@ -2,10 +2,17 @@
 //! Incoming links only populate the form. Never join, switch rooms or enable audio here.
 use anyhow::{Result, ensure};
 use futures::channel::mpsc;
-use loopcast_core::room::Invitation;
 use std::{io::Write, time::Duration};
 use tokio::{io::AsyncReadExt, net::windows::named_pipe::ServerOptions, runtime::Handle};
 use windows_registry::CURRENT_USER;
+
+pub struct Invitation(pub String);
+
+impl std::fmt::Debug for Invitation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Invitation([redacted])")
+    }
+}
 
 const CLASS: &str = r"Software\Classes\loopcast";
 const OPEN: &str = r"shell\open\command";
@@ -52,12 +59,27 @@ fn pipe_name() -> String {
     format!(r"\\.\pipe\loopcast-invites-{}-{profile}", hasher.finish())
 }
 
+// Up to 256 room bytes, each escaped as three ASCII characters, plus the address.
+const MAX_LINK_BYTES: usize = 1100;
+
+// The core parser validates hosts (rustls DNS names or IP literals).
+pub(crate) fn relay_server(raw: &str) -> Option<String> {
+    loopcast_core::quic::normalize_relay_server(raw)
+}
+
+pub(crate) fn relay_invite(raw: &str) -> Option<(String, String)> {
+    loopcast_core::quic::parse_relay_invite(raw)
+}
+
+fn parse_link(value: String) -> Option<Invitation> {
+    if value.len() > MAX_LINK_BYTES {
+        return None;
+    }
+    relay_invite(&value).map(|_| Invitation(value))
+}
+
 fn launch_link() -> Option<Invitation> {
-    std::env::args_os()
-        .nth(1)?
-        .into_string()
-        .ok()
-        .and_then(Invitation::parse)
+    std::env::args_os().nth(1)?.into_string().ok().and_then(parse_link)
 }
 
 /// Forward a second launch to the UI already running in the tray.
@@ -100,10 +122,11 @@ fn receive(rt: &Handle, name: String, tx: mpsc::UnboundedSender<Invitation>) {
         };
         while pipe.connect().await.is_ok() {
             let mut value = String::new();
-            let mut read = (&mut pipe).take(128);
-            let _ = tokio::time::timeout(Duration::from_secs(2), read.read_to_string(&mut value)).await;
+            let mut read = (&mut pipe).take(MAX_LINK_BYTES as u64 + 1);
+            let result = tokio::time::timeout(Duration::from_secs(2), read.read_to_string(&mut value)).await;
             let _ = pipe.disconnect();
-            if let Some(link) = Invitation::parse(value)
+            if let Ok(Ok(_)) = result
+                && let Some(link) = parse_link(value)
                 && tx.unbounded_send(link).is_err()
             {
                 break;
@@ -117,21 +140,42 @@ mod tests {
     use super::*;
     use futures::StreamExt;
 
+    #[test]
+    fn invitation_debug_redacts_room_and_server() {
+        let link = parse_link("loopcast://relay.example.org/private".into()).unwrap();
+        assert_eq!(format!("{link:?}"), "Invitation([redacted])");
+    }
+
+    #[test]
+    fn rejects_incomplete_or_oversized_links() {
+        for link in [
+            "loopcast://relay/127.0.0.1:7885/周末",
+            "loopcast://127.0.0.1:7885/%E6%",
+            "loopcast://bad host/test",
+            "loopcast://127.0.0.1:1234/",
+            "loopcast://非法服务器地址/room",
+            "https://example.org/rooms/old",
+        ] {
+            assert!(parse_link(link.into()).is_none(), "{link}");
+        }
+        assert!(parse_link("x".repeat(MAX_LINK_BYTES + 1)).is_none());
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn forwards_invites_without_registering_a_protocol() {
         let name = format!("{}-test-{}", pipe_name(), std::process::id());
         let (tx, mut rx) = mpsc::unbounded();
         receive(&Handle::current(), name.clone(), tx);
-        let link = Invitation::parse(format!("loopcast://10.0.0.2:12345/{}", "a".repeat(64))).unwrap();
-        for _ in 0..2 {
-            tokio::time::timeout(Duration::from_secs(4), async {
-                while send_to(&name, &link).is_err() {
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
-                assert!(rx.next().await.is_some_and(|i| i.0 == link.0));
-            })
-            .await
-            .unwrap();
-        }
+        let relay = loopcast_core::quic::format_relay_invite("relay.example.org", &"星".repeat(85));
+        assert!(relay.len() > 128);
+        let link = parse_link(relay).unwrap();
+        tokio::time::timeout(Duration::from_secs(4), async {
+            while send_to(&name, &link).is_err() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert!(rx.next().await.is_some_and(|i| i.0 == link.0));
+        })
+        .await
+        .unwrap();
     }
 }

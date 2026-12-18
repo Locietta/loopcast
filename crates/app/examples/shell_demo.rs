@@ -56,8 +56,6 @@ fn receive<T>(rx: &mut futures::channel::mpsc::UnboundedReceiver<T>) -> Result<T
 }
 
 fn main() -> Result<()> {
-    // SAFETY: no threads have been started yet.
-    unsafe { loopcast_core::clear_proxy_env() };
     loopcast_core::sources::enable_dpi_awareness();
     let mode = std::env::args().nth(1).unwrap_or_default();
     let Instance::Primary { mut activations } = shell::single_instance()? else {

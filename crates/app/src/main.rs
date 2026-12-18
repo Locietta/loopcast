@@ -3,7 +3,6 @@
 mod app;
 mod assets;
 mod chat;
-mod meet_url;
 mod popout;
 mod presets;
 mod settings_view;
@@ -28,9 +27,6 @@ fn main() {
     shell::init_logging();
     let failed_update = update::wait_for_previous();
     info!("starting Loopcast {}", update::VERSION);
-    // SAFETY: logging has not spawned threads that read the environment; no
-    // other threads exist yet.
-    unsafe { loopcast_core::clear_proxy_env() };
     loopcast_core::sources::enable_dpi_awareness();
 
     let activations = match shell::single_instance() {

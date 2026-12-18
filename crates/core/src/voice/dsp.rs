@@ -1,7 +1,9 @@
 use std::collections::VecDeque;
 use std::f32::consts::TAU;
+use std::time::{Duration, Instant};
 
-use livekit::webrtc::native::audio_resampler::AudioResampler;
+use sonora_common_audio::push_resampler::PushResampler;
+use sonora_common_audio::push_sinc_resampler::PushSincResampler;
 
 use super::{Cue, InputMode};
 
@@ -60,6 +62,7 @@ pub(super) fn limit(x: f32) -> f32 {
 pub(super) struct JitterBuffer {
     samples: VecDeque<i16>,
     playing: bool,
+    playout_until: Option<Instant>,
 }
 
 impl JitterBuffer {
@@ -71,12 +74,20 @@ impl JitterBuffer {
         self.samples.extend(samples);
     }
 
-    pub(super) fn mix(&mut self, sum: &mut [f32; FRAMES * 2], gain: f32) -> f32 {
+    pub(super) fn buffered_us(&self, now: Instant) -> i64 {
+        let device = self
+            .playout_until
+            .map_or(0, |end| end.saturating_duration_since(now).as_micros() as i64);
+        device + (self.samples.len() / 2) as i64 * 1_000_000 / i64::from(RATE)
+    }
+
+    pub(super) fn mix(&mut self, sum: &mut [f32; FRAMES * 2], gain: f32, playout_at: Instant) -> f32 {
         if self.samples.len() < if self.playing { sum.len() } else { sum.len() * 2 } {
             self.playing = false;
             return 0.0;
         }
         self.playing = true;
+        self.playout_until = Some(playout_at + Duration::from_millis(10));
         let mut power = 0.0;
         for (dst, src) in sum.iter_mut().zip(self.samples.drain(..FRAMES * 2)) {
             let sample = src as f32 * gain / 32768.0;
@@ -111,18 +122,56 @@ pub(super) fn cue(cue: Cue) -> Vec<f32> {
         .collect()
 }
 
-// Only feed WebRTC 10 ms blocks at rates with an integral number of frames.
-// WASAPI shared-mode conversion handles other endpoint rates and speaker layouts.
-pub(super) fn output_pcm<'a>(
-    resampler: &'a mut AudioResampler,
-    block: &'a Stereo,
-    channels: u32,
-    rate: u32,
-) -> &'a [i16] {
-    if channels == 2 && rate == RATE {
-        block
-    } else {
-        resampler.remix_and_resample(block, FRAMES as u32, 2, RATE, channels, rate)
+// WASAPI uses 48 or 44.1 kHz, mono or stereo. Keep the sinc history across blocks.
+pub(super) struct OutputPcm {
+    mono: Option<Mono>,
+    resampler: Option<PushResampler<i16>>,
+    output: Vec<i16>,
+}
+
+impl OutputPcm {
+    pub(super) fn new(channels: u32, rate: u32) -> Self {
+        let frames = (rate / 100) as usize;
+        let mut output = Vec::new();
+        let resampler = (rate != RATE).then(|| {
+            let mut resampler = PushResampler::new(FRAMES, frames, channels as usize);
+            output.resize(frames * channels as usize, 0);
+            // Prime the per-channel conversion buffers before starting WASAPI.
+            resampler.resample(&[0; FRAMES * 2][..FRAMES * channels as usize], &mut output);
+            resampler
+        });
+        Self {
+            mono: (channels == 1).then_some([0; FRAMES]),
+            resampler,
+            output,
+        }
+    }
+
+    pub(super) fn delay(&self) -> Duration {
+        if self.resampler.is_some() {
+            Duration::from_secs_f32(PushSincResampler::algorithmic_delay_seconds(RATE))
+        } else {
+            Duration::ZERO
+        }
+    }
+
+    pub(super) fn convert<'a>(&'a mut self, reference: &'a mut Stereo) -> &'a [i16] {
+        let input: &[i16] = if let Some(mono) = &mut self.mono {
+            for (dst, frame) in mono.iter_mut().zip(reference.as_chunks_mut::<2>().0) {
+                *dst = ((i32::from(frame[0]) + i32::from(frame[1])) / 2) as i16;
+                // AEC must see the same downmix as the mono speaker.
+                *frame = [*dst; 2];
+            }
+            mono
+        } else {
+            reference
+        };
+        if let Some(resampler) = &mut self.resampler {
+            resampler.resample(input, &mut self.output);
+            &self.output
+        } else {
+            input
+        }
     }
 }
 
@@ -152,11 +201,12 @@ mod tests {
         let mut queue = JitterBuffer::default();
         let mut sum = [0.0; FRAMES * 2];
         queue.push(&[16384; FRAMES * 2]);
-        assert_eq!(queue.mix(&mut sum, 1.0), 0.0);
+        let now = Instant::now();
+        assert_eq!(queue.mix(&mut sum, 1.0, now), 0.0);
         queue.push(&[16384; FRAMES * 2]);
-        assert_eq!(queue.mix(&mut sum, 1.0), 0.5);
+        assert_eq!(queue.mix(&mut sum, 1.0, now), 0.5);
         assert_eq!(limit(sum[0]), 0.5);
-        assert_eq!(queue.mix(&mut sum, 2.0), 1.0);
+        assert_eq!(queue.mix(&mut sum, 2.0, now), 1.0);
         assert_eq!(sum[0], 1.5);
         assert!((0.8..1.0).contains(&limit(sum[0])));
         assert_eq!(limit(-sum[0]), -limit(sum[0]));
@@ -166,16 +216,33 @@ mod tests {
 
     #[test]
     fn resamples_ten_ms_stereo_to_441_mono_frames() {
-        let mut resampler = AudioResampler::default();
+        let mut resampler = OutputPcm::new(1, 44100);
         let mut block = [0; FRAMES * 2];
         for frame in block.as_chunks_mut::<2>().0 {
             frame.copy_from_slice(&[8000, 4000]);
         }
         for _ in 0..3 {
-            let result = output_pcm(&mut resampler, &block, 1, 44100);
+            let result = resampler.convert(&mut block);
             assert_eq!(result.len(), 441);
             assert!((result[400] as i32 - 6000).abs() < 80);
+            assert_eq!(block, [6000; FRAMES * 2]);
         }
+    }
+
+    #[test]
+    fn stereo_output_preserves_channels_and_reference() {
+        let mut block: Stereo = std::array::from_fn(|i| if i % 2 == 0 { 8000 } else { -4000 });
+        let original = block;
+        let mut native = OutputPcm::new(2, RATE);
+        assert_eq!(native.delay(), Duration::ZERO);
+        assert_eq!(native.convert(&mut block), original);
+        let mut resampler = OutputPcm::new(2, 44100);
+        assert!(resampler.delay() > Duration::ZERO);
+        let output = resampler.convert(&mut block);
+        assert_eq!(output.len(), 882);
+        assert!((i32::from(output[800]) - 8000).abs() < 80);
+        assert!((i32::from(output[801]) + 4000).abs() < 80);
+        assert_eq!(block, original);
     }
 
     #[test]

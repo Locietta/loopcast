@@ -1,5 +1,12 @@
 #requires -Version 7.4
-# Run the same checks locally and in Windows CI. No global toolchain changes.
+<#
+.SYNOPSIS
+运行与 Windows CI 相同的检查，或通过固定开发槽位启动程序。
+.EXAMPLE
+pwsh -NoProfile -File scripts/dev.ps1 cli relay-check
+.EXAMPLE
+pwsh -NoProfile -File scripts/dev.ps1 net-test core hardware_codec_roundtrip
+#>
 param(
     [ValidateSet('format', 'format-check', 'lint', 'build', 'test', 'verify', 'run', 'cli', 'example', 'net-test', 'staged')]
     [string] $Task = 'verify'

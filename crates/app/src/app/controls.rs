@@ -1,13 +1,16 @@
 //! In-room layout: status banners, sidebar / stage / chat, and the bottom
 //! control bar (self panel, voice controls, room actions).
 
+use crate::settings_view::SettingsTab;
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::badge::Badge;
 use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::popover::Popover;
 use gpui_kit::component::{ActiveTheme, Disableable, Icon, IconName, Selectable, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use loopcast_core::room::{Command, Connection, ShareState};
+use loopcast_core::audio::AudioTarget;
+use loopcast_core::room::{Command, Connection, RoomState, ShareState};
 use loopcast_core::settings::VoiceMode;
 
 use super::LoopcastApp;
@@ -19,6 +22,15 @@ const BAR_H: f32 = 64.;
 const COMPACT_W: f32 = 1000.;
 /// Smallest stage before the sidebar collapses to an avatar rail.
 const MIN_STAGE_W: f32 = 440.;
+
+pub(super) fn viewer_label(state: &RoomState) -> String {
+    let count = state.watchers;
+    if count == 0 {
+        "暂无观众".to_owned()
+    } else {
+        format!("{count} 人观看")
+    }
+}
 
 fn banner(icon: impl Into<Icon>, text: String, bg: Hsla, fg: Hsla) -> Div {
     h_flex()
@@ -111,11 +123,11 @@ impl LoopcastApp {
         let me = s.participant(&s.local_identity).cloned();
         let (status, color) = if s.deafened {
             ("耳机和麦克风已静音", t.danger)
-        } else if s.muted {
+        } else if s.mic_muted {
             ("麦克风已静音", t.danger)
         } else if !s.input_ok || !s.voice_ok {
             ("麦克风不可用", t.warning)
-        } else if self.settings.voice.mode == VoiceMode::AlwaysOn {
+        } else if self.settings.audio.mode == VoiceMode::AlwaysOn {
             ("麦克风常开", speaking_color())
         } else if self.transmitting {
             ("正在说话", speaking_color())
@@ -160,6 +172,132 @@ impl LoopcastApp {
             )
     }
 
+    fn share_status(&self, cx: &mut Context<Self>) -> Popover {
+        let app = cx.entity().downgrade();
+        Popover::new("share-status")
+            .trigger(
+                Button::new("share-status-toggle")
+                    .ghost()
+                    .icon(Lucide::ChartNoAxesColumn)
+                    .tooltip("直播状态"),
+            )
+            .on_open_change(cx.listener(|this, open: &bool, _, cx| {
+                if !open {
+                    this.share_details = false;
+                    cx.notify();
+                }
+            }))
+            .content(move |_, _, cx| {
+                let Some(app) = app.upgrade() else {
+                    return div();
+                };
+                let this = app.read(cx);
+                let state = &this.state;
+                let ShareState::Live { info, stats } = &state.share else {
+                    return div().child("直播已结束");
+                };
+                let details = this.share_details;
+                let (w, h) = super::stage::live_resolution(info.width, info.height, stats.width, stats.height);
+                let target = if stats.target_fps > 0 {
+                    stats.target_fps
+                } else {
+                    info.fps
+                };
+                let audio = if state.participant(&state.local_identity).is_some_and(|p| p.stream_audio) || stats.audio {
+                    match this.share_audio_target {
+                        Some(AudioTarget::IncludeTree(_)) => "仅所选应用",
+                        Some(AudioTarget::ExcludeTree(_)) => "系统声音（排除 loopcast）",
+                        None => "已开启",
+                    }
+                } else {
+                    "未共享"
+                };
+                let t = cx.theme().clone();
+                let row = |label: &'static str, value: String| {
+                    h_flex()
+                        .gap_3()
+                        .items_start()
+                        .justify_between()
+                        .child(div().flex_none().text_color(t.muted_foreground).child(label))
+                        .child(div().min_w_0().child(value))
+                };
+                let toggle = app.downgrade();
+                let settings = app.downgrade();
+                v_flex()
+                    .w(px(316.))
+                    .gap_2()
+                    .text_sm()
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .justify_between()
+                            .child(div().font_weight(FontWeight::SEMIBOLD).child("直播状态"))
+                            .child(viewer_label(state)),
+                    )
+                    .when(state.degraded, |d| {
+                        d.child(
+                            div()
+                                .text_xs()
+                                .rounded_md()
+                                .px_2()
+                                .py_1()
+                                .bg(t.warning.opacity(0.12))
+                                .text_color(t.warning)
+                                .child("已自动降低画质"),
+                        )
+                    })
+                    .child(row(
+                        "初始画质",
+                        format!("{}×{} · {} 帧/秒", info.width, info.height, info.fps),
+                    ))
+                    .child(row("当前目标", format!("{w}×{h} · {target} 帧/秒")))
+                    .child(row(
+                        "实际发送",
+                        format!("{:.1} 帧/秒 · {:.1} Mbps", stats.fps, stats.video_kbps / 1000.),
+                    ))
+                    .child(row("设备声音", audio.to_owned()))
+                    .child(
+                        Button::new("encoding-details")
+                            .ghost()
+                            .small()
+                            .icon(if details {
+                                Lucide::ChevronDown
+                            } else {
+                                Lucide::ChevronRight
+                            })
+                            .label("编码详情")
+                            .on_click(move |_, _, cx| {
+                                let _ = toggle.update(cx, |this, cx| {
+                                    this.share_details = !this.share_details;
+                                    cx.notify();
+                                });
+                            }),
+                    )
+                    .when(details, |d| {
+                        d.child(row(
+                            "视频编码",
+                            stats.codec.map_or_else(
+                                || "等待编码数据".to_owned(),
+                                |codec| format!("{} · 硬件编码", codec.name()),
+                            ),
+                        ))
+                        .child(row("显卡", info.gpu.clone()))
+                        .child(row("编码器", info.encoder.clone()))
+                    })
+                    .child(
+                        Button::new("next-share-settings")
+                            .small()
+                            .icon(IconName::Settings)
+                            .label("下次直播设置")
+                            .on_click(cx.listener(move |popover, _, window, cx| {
+                                popover.dismiss(window, cx);
+                                let _ = settings
+                                    .update(cx, |this, cx| this.open_settings_tab(SettingsTab::Share, window, cx));
+                            })),
+                    )
+            })
+    }
+
     fn render_bottom_bar(&mut self, compact: bool, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let t = cx.theme().clone();
         let s = self.state.clone();
@@ -169,7 +307,11 @@ impl LoopcastApp {
         let chat_open = self.settings.ui.chat_open;
 
         // The meter shows what others hear: green only while the gate is open.
-        let level = if s.muted { 0.0 } else { self.input_level.clamp(0.0, 1.0) };
+        let level = if s.mic_muted {
+            0.0
+        } else {
+            self.input_level.clamp(0.0, 1.0)
+        };
         let meter_color = if self.transmitting {
             speaking_color()
         } else {
@@ -177,7 +319,7 @@ impl LoopcastApp {
         };
         let mic_tip = if s.deafened {
             with_hotkey("打开麦克风和耳机", hk.toggle_mute.as_ref())
-        } else if s.muted {
+        } else if s.mic_muted {
             with_hotkey("打开麦克风", hk.toggle_mute.as_ref())
         } else {
             with_hotkey("关闭麦克风", hk.toggle_mute.as_ref())
@@ -187,8 +329,8 @@ impl LoopcastApp {
             .gap_0p5()
             .child(
                 Button::new("mic")
-                    .when(s.muted, |b| b.danger())
-                    .icon(if s.muted {
+                    .when(s.mic_muted, |b| b.danger())
+                    .icon(if s.mic_muted {
                         Icon::from(Lucide::MicOff)
                     } else {
                         Icon::from(IconName::Mic)
@@ -290,7 +432,10 @@ impl LoopcastApp {
                     .child(mic)
                     .child(deafen)
                     .child(div().w(px(1.)).h(px(22.)).mx_1().bg(t.border))
-                    .child(share),
+                    .child(share)
+                    .when(matches!(s.share, ShareState::Live { .. }), |d| {
+                        d.child(self.share_status(cx))
+                    }),
             )
             .child(
                 h_flex()
@@ -303,5 +448,18 @@ impl LoopcastApp {
                     .child(div().w(px(1.)).h(px(22.)).mx_1().bg(t.border))
                     .child(leave),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{RoomState, viewer_label};
+
+    #[test]
+    fn viewer_count_uses_relay_snapshot() {
+        let mut state = RoomState::default();
+        assert_eq!(viewer_label(&state), "暂无观众");
+        state.watchers = 3;
+        assert_eq!(viewer_label(&state), "3 人观看");
     }
 }

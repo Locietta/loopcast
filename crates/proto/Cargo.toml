@@ -1,0 +1,13 @@
+[package]
+name = "loopcast-proto"
+description = "Cross-platform QUIC wire protocol and media framing shared by loopcast clients and loopcast-relay"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+bytes.workspace = true
+serde.workspace = true
+serde_json.workspace = true

@@ -42,6 +42,17 @@ pub fn grid_layout(n: usize, w: f32, h: f32, gap: f32) -> (usize, f32, f32) {
     (cols, tile_w.max(0.0), (tile_w * 9.0 / 16.0).floor().max(0.0))
 }
 
+/// Prefer live encoded dimensions reported in `ShareStats` (reflecting dynamic
+/// quality scaling), falling back to initial `ShareInfo` dimensions before the
+/// first stats report arrives.
+pub(super) fn live_resolution(info_w: u32, info_h: u32, stats_w: u32, stats_h: u32) -> (u32, u32) {
+    if stats_w > 0 && stats_h > 0 {
+        (stats_w, stats_h)
+    } else {
+        (info_w, info_h)
+    }
+}
+
 impl LoopcastApp {
     /// Stage tiles in display order: streams first, then everyone else.
     fn stage_tiles(&self) -> Vec<ParticipantInfo> {
@@ -53,6 +64,10 @@ impl LoopcastApp {
             .partition(|p| self.is_stream_tile(&p.identity));
         streams.append(&mut people);
         streams
+    }
+
+    pub(super) fn stage_reconnecting(&self) -> bool {
+        matches!(self.state.connection, Connection::Reconnecting { attempt } if attempt > 0 || self.state.participants.is_empty())
     }
 
     pub(super) fn render_stage(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -73,11 +88,7 @@ impl LoopcastApp {
         .absolute()
         .size_full();
 
-        let lost = match s.connection {
-            Connection::Reconnecting { attempt } => attempt > 0 || s.participants.is_empty(),
-            _ => false,
-        };
-        let content = if lost {
+        let content = if self.stage_reconnecting() {
             self.render_reconnecting(cx).into_any_element()
         } else if s.participants.len() <= 1 && s.share.is_off() {
             self.render_alone(cx).into_any_element()
@@ -193,18 +204,26 @@ impl LoopcastApp {
             p.name.clone()
         };
         if !focused || self.video_controls_until.is_some() {
-            el = el.child(self.caption(p, name, h, focused, cx));
+            let caption = self.caption(p, name, h, focused, cx);
+            el = el.child(if self.is_stream_tile(&p.identity) {
+                deferred(caption).with_priority(0).into_any_element()
+            } else {
+                caption.into_any_element()
+            });
         }
         // Discord-style ring, drawn over the content so video does not hide it.
         if p.speaking && !focused {
-            el = el.child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .rounded_lg()
-                    .border(px(if h < 130. { 2. } else { 3. }))
-                    .border_color(speaking_color()),
-            );
+            let ring = div()
+                .absolute()
+                .inset_0()
+                .rounded_lg()
+                .border(px(if h < 130. { 2. } else { 3. }))
+                .border_color(speaking_color());
+            el = el.child(if self.is_stream_tile(&p.identity) {
+                deferred(ring).with_priority(0).into_any_element()
+            } else {
+                ring.into_any_element()
+            });
         }
         el
     }
@@ -218,10 +237,9 @@ impl LoopcastApp {
         if stream && (focused || h >= 240.) && self.hovered_stream.as_ref() == Some(&p.identity) {
             if p.is_local {
                 if let ShareState::Live { info, stats: st } = &self.state.share {
+                    let (w, h) = live_resolution(info.width, info.height, st.width, st.height);
                     stats = Some(format!(
-                        "{}×{} · {:.0} 帧/秒 · {:.1} Mbps",
-                        info.width,
-                        info.height,
+                        "{w}×{h} · {:.0} 帧/秒 · {:.1} Mbps",
                         st.fps,
                         st.video_kbps / 1000.0
                     ));
@@ -256,19 +274,16 @@ impl LoopcastApp {
                     .whitespace_nowrap()
                     .child(name),
             )
-            .when(stream && p.is_local && self.state.p2p_invite.is_some(), |d| {
-                let count = self
-                    .state
-                    .participants
-                    .iter()
-                    .filter(|member| member.watching_me)
-                    .count();
-                let label = if count == 0 {
-                    "暂无观众".to_owned()
-                } else {
-                    format!("{count} 人观看")
-                };
-                d.child(div().flex_none().text_xs().child(label))
+            .when(stream && p.is_local, |d| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .text_xs()
+                        .child(super::controls::viewer_label(&self.state)),
+                )
+                .when(self.state.degraded, |d| {
+                    d.child(div().flex_none().text_xs().opacity(0.85).child("已降画质"))
+                })
             })
             .when(stream && p.is_local && !compact, |d| {
                 d.child(div().flex_none().text_xs().child(if p.stream_audio {
@@ -468,7 +483,7 @@ impl LoopcastApp {
                 )),
             );
         }
-        el.child(actions)
+        el.child(deferred(actions).with_priority(0))
     }
 
     /// Alone in the room: invite people instead of an empty stage.
@@ -545,7 +560,14 @@ impl LoopcastApp {
 
 #[cfg(test)]
 mod tests {
-    use super::grid_layout;
+    use super::{grid_layout, live_resolution};
+
+    #[test]
+    fn local_hud_prefers_live_encoded_resolution() {
+        assert_eq!(live_resolution(2560, 1440, 1920, 1080), (1920, 1080));
+        assert_eq!(live_resolution(2560, 1440, 0, 0), (2560, 1440));
+        assert_eq!(live_resolution(2560, 1440, 1920, 0), (2560, 1440));
+    }
 
     #[test]
     fn grid_fills_the_area() {

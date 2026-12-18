@@ -7,7 +7,8 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use windows::Foundation::{TimeSpan, TypedEventHandler};
 use windows::Graphics::Capture::{
-    Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
+    Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureDirtyRegionMode, GraphicsCaptureItem,
+    GraphicsCaptureSession,
 };
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
@@ -32,6 +33,9 @@ pub struct Frame {
     pub content_width: u32,
     pub content_height: u32,
     pub arrived: Instant,
+    /// QPC-relative WGC timestamp in 100 ns units.
+    pub system_relative_time: Option<i64>,
+    pub dirty_regions_empty: bool,
     // Keeps the pool buffer alive until the frame is dropped.
     _frame: Direct3D11CaptureFrame,
 }
@@ -50,9 +54,16 @@ pub struct FrameSlot {
 }
 
 impl FrameSlot {
-    fn put(&self, f: Frame) {
+    fn put(&self, mut f: Frame) {
         // Replacing an unconsumed frame drops it and returns its buffer to the pool.
-        *self.frame.lock().unwrap() = Some(f);
+        let mut slot = self.frame.lock().unwrap();
+        // WGC reports changes since the previous capture, which may have
+        // been overwritten here before the encoder sampled it.
+        if let Some(old) = slot.as_ref() {
+            f.dirty_regions_empty &= old.dirty_regions_empty;
+        }
+        *slot = Some(f);
+        drop(slot);
         self.cv.notify_one();
     }
 
@@ -68,6 +79,24 @@ impl FrameSlot {
 
     pub(crate) fn take_latest(&self) -> Option<Frame> {
         self.frame.lock().unwrap().take()
+    }
+
+    pub(crate) fn has_frame(&self) -> bool {
+        self.frame.lock().unwrap().is_some()
+    }
+
+    /// Waits up to `timeout` for a new frame to arrive (without consuming it) or
+    /// for the capture source to close.
+    pub(crate) fn wait_ready(&self, timeout: Duration) -> bool {
+        if timeout.is_zero() {
+            return self.has_frame() || self.is_closed();
+        }
+        let guard = self.frame.lock().unwrap();
+        let (guard, _) = self
+            .cv
+            .wait_timeout_while(guard, timeout, |f| f.is_none() && !self.closed.load(Ordering::Relaxed))
+            .unwrap();
+        guard.is_some() || self.closed.load(Ordering::Relaxed)
     }
 
     pub(crate) fn check_error(&self) -> Result<()> {
@@ -135,6 +164,34 @@ pub fn target_size(target: CaptureTarget) -> Result<(u32, u32)> {
     Ok((s.Width as u32, s.Height as u32))
 }
 
+fn is_hdr_monitor(target: CaptureTarget) -> windows::core::Result<bool> {
+    use windows::Win32::Graphics::Dxgi::{
+        Common::DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, CreateDXGIFactory1, IDXGIFactory1, IDXGIOutput6,
+    };
+    let CaptureTarget::Monitor(handle) = target else {
+        return Ok(false);
+    };
+    // Hybrid laptops may drive the captured output from a different GPU.
+    unsafe {
+        let factory: IDXGIFactory1 = CreateDXGIFactory1()?;
+        for i in 0.. {
+            let Ok(adapter) = factory.EnumAdapters1(i) else { break };
+            for j in 0.. {
+                let Ok(output) = adapter.EnumOutputs(j) else { break };
+                let Ok(output) = output.cast::<IDXGIOutput6>() else {
+                    continue;
+                };
+                if let Ok(desc) = output.GetDesc1()
+                    && desc.Monitor == HMONITOR(handle as *mut _)
+                {
+                    return Ok(desc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
 impl Capture {
     pub fn start(gpu: &Gpu, target: CaptureTarget, cursor: bool, max_fps: u32) -> Result<Self> {
         let item = create_item(target)?;
@@ -143,14 +200,28 @@ impl Capture {
         let device: IDirect3DDevice = inspectable.cast()?;
 
         let size = pool_size(item.Size()?);
-        let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&device, PIXEL_FORMAT, POOL_BUFFERS, size)?;
+        let create = |format| {
+            Direct3D11CaptureFramePool::CreateFreeThreaded(&device, format, POOL_BUFFERS, size)
+                .map(|pool| (pool, format))
+        };
+        let (pool, format) = if is_hdr_monitor(target).unwrap_or(false) {
+            create(DirectXPixelFormat::R16G16B16A16Float).or_else(|e| {
+                log::warn!("WGC FP16 pool unavailable ({e}), using BGRA8");
+                create(PIXEL_FORMAT)
+            })?
+        } else {
+            create(PIXEL_FORMAT)?
+        };
         let session = pool.CreateCaptureSession(&item)?;
         let _ = session.SetIsCursorCaptureEnabled(cursor);
         // Both are optional: borderless needs Windows 11, the interval 24H2.
         let _ = session.SetIsBorderRequired(false);
-        // A zero interval lets the encoder clock sample the latest compositor frame.
+        let report_dirty = session
+            .SetDirtyRegionMode(GraphicsCaptureDirtyRegionMode::ReportOnly)
+            .is_ok();
+        // Sample at twice the target cadence to avoid phase-locking to WGC.
         let _ = session.SetMinUpdateInterval(TimeSpan {
-            Duration: 10_000_000i64.checked_div(max_fps as i64).unwrap_or(0),
+            Duration: 5_000_000i64.checked_div(max_fps as i64).unwrap_or(0),
         });
 
         let slot = Arc::new(FrameSlot::default());
@@ -175,12 +246,15 @@ impl Capture {
                             return Ok(());
                         };
                         let content = pool_size(frame.ContentSize()?);
+                        let mut dirty_regions_empty =
+                            report_dirty && frame.DirtyRegions().and_then(|r| r.Size()).is_ok_and(|n| n == 0);
                         {
                             let mut last = last_size.lock().unwrap();
                             if content.Width != last.Width || content.Height != last.Height {
                                 // Resize: rebuild the buffers; this frame is still usable.
-                                pool.Recreate(device.get(), PIXEL_FORMAT, POOL_BUFFERS, content)?;
+                                pool.Recreate(device.get(), format, POOL_BUFFERS, content)?;
                                 *last = content;
+                                dirty_regions_empty = false;
                             }
                         }
                         let access: IDirect3DDxgiInterfaceAccess = frame.Surface()?.cast()?;
@@ -190,6 +264,8 @@ impl Capture {
                             content_width: content.Width as u32,
                             content_height: content.Height as u32,
                             arrived: Instant::now(),
+                            system_relative_time: frame.SystemRelativeTime().ok().map(|t| t.Duration),
+                            dirty_regions_empty,
                             _frame: frame,
                         });
                         Ok(())

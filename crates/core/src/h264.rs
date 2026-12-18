@@ -35,7 +35,7 @@ pub fn nal_type(byte: u8) -> u8 {
     byte & 0x1f
 }
 
-/// Normalises encoder output for WebRTC: drops access-unit delimiters, and makes
+/// Normalises encoder output for Annex B transport: drops access-unit delimiters, and makes
 /// sure every IDR is preceded by SPS/PPS (cached from earlier output).
 #[derive(Default)]
 pub struct AnnexBFixer {
@@ -60,18 +60,18 @@ impl AnnexBFixer {
     }
 
     pub fn fix(&mut self, au: &[u8]) -> FixedAu {
+        self.fix_with_hint(au, false)
+    }
+
+    pub(crate) fn fix_with_hint(&mut self, au: &[u8], clean_point: bool) -> FixedAu {
         let units = nal_units(au);
-        let mut has_sps = false;
-        let mut has_pps = false;
-        let mut keyframe = false;
+        let mut keyframe = clean_point;
         for &(s, e) in &units {
             match nal_type(au[s]) {
                 NAL_SPS => {
-                    has_sps = true;
                     self.sps = Some(au[s..e].to_vec());
                 }
                 NAL_PPS => {
-                    has_pps = true;
                     self.pps = Some(au[s..e].to_vec());
                 }
                 NAL_IDR => keyframe = true,
@@ -83,16 +83,17 @@ impl AnnexBFixer {
             out.extend_from_slice(&[0, 0, 0, 1]);
             out.extend_from_slice(nal);
         };
-        if keyframe {
-            if !has_sps && let Some(sps) = &self.sps {
-                push(sps);
-            }
-            if !has_pps && let Some(pps) = &self.pps {
-                push(pps);
-            }
-        }
+        // Replace inline headers only when the entire ordered prefix is available.
+        let complete = if keyframe && let (Some(sps), Some(pps)) = (&self.sps, &self.pps) {
+            push(sps);
+            push(pps);
+            true
+        } else {
+            false
+        };
         for &(s, e) in &units {
-            if nal_type(au[s]) != NAL_AUD {
+            let kind = nal_type(au[s]);
+            if kind != NAL_AUD && !(complete && matches!(kind, NAL_SPS | NAL_PPS)) {
                 push(&au[s..e]);
             }
         }
@@ -103,6 +104,17 @@ impl AnnexBFixer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn incomplete_cache_is_not_injected_and_partial_inline_sets_are_ordered() {
+        let mut f = AnnexBFixer::default();
+        f.set_sequence_header(&[0, 0, 1, 0x68, 2]);
+        assert_eq!(f.fix(&[0, 0, 1, 0x65, 3]).data, [0, 0, 0, 1, 0x65, 3]);
+        assert_eq!(
+            f.fix(&[0, 0, 1, 0x67, 1, 0, 0, 1, 0x65, 3]).data,
+            [0, 0, 0, 1, 0x67, 1, 0, 0, 0, 1, 0x68, 2, 0, 0, 0, 1, 0x65, 3]
+        );
+    }
 
     #[test]
     fn splits_and_inserts_parameter_sets() {

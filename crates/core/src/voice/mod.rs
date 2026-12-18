@@ -1,4 +1,4 @@
-//! Voice chat: microphone capture with WebRTC audio processing (AEC/NS/AGC),
+//! Voice chat: microphone capture with Sonora audio processing (AEC3/NS/AGC2),
 //! voice activity gating, and playback of remote audio tracks
 //! through a per-participant mixer.
 //!
@@ -13,13 +13,8 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::thread::{self, JoinHandle};
 
 use anyhow::{Result, ensure};
-use livekit::webrtc::audio_source::AudioSourceOptions;
 use parking_lot::{Mutex, RwLock};
-use tokio::runtime::Handle;
 use wasapi::Direction;
-
-use livekit::track::RemoteAudioTrack;
-use livekit::webrtc::audio_source::native::NativeAudioSource;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum InputMode {
@@ -80,9 +75,7 @@ pub struct PlaybackKey {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum StreamKind {
-    /// `TrackSource::Microphone` (or an unknown audio source).
     Voice,
-    /// `TrackSource::ScreenshareAudio`.
     ScreenAudio,
 }
 
@@ -100,9 +93,12 @@ pub enum Cue {
     StreamStop,
 }
 
+pub type MicPcmSink = Arc<dyn Fn(&[i16]) + Send + Sync>;
+
 struct Shared {
     config: RwLock<Arc<VoiceConfig>>,
     mixer: Mutex<render::Mixer>,
+    mic_output: RwLock<Option<MicPcmSink>>,
     errors: Mutex<VecDeque<String>>,
     stop: AtomicBool,
     muted: AtomicBool,
@@ -122,6 +118,12 @@ struct Shared {
 }
 
 impl Shared {
+    fn submit_mic(&self, block: &dsp::Mono) {
+        if let Some(sink) = self.mic_output.read().as_ref() {
+            sink(block);
+        }
+    }
+
     fn device_ok(failed: &AtomicU64, progress: &AtomicU64) -> bool {
         let marker = failed.load(Relaxed);
         marker == 0 || progress.load(Relaxed).wrapping_add(1) != marker
@@ -130,8 +132,6 @@ impl Shared {
 
 struct Engine {
     state: Arc<Shared>,
-    source: NativeAudioSource,
-    rt: Handle,
     threads: Vec<JoinHandle<()>>,
 }
 
@@ -160,14 +160,12 @@ fn gain(value: f32) -> f32 {
     if value.is_nan() { 1. } else { value.clamp(0., 2.) }
 }
 
-impl VoiceEngine {
-    /// Starts both device workers. Device errors and recovery proceed independently;
-    /// call `take_error` for persistent failures, including devices absent at startup.
-    pub fn start(config: VoiceConfig, rt: Handle) -> Result<Self> {
-        validate(&config)?;
+impl Engine {
+    fn new(config: VoiceConfig) -> Self {
         let state = Arc::new(Shared {
             config: RwLock::new(Arc::new(config)),
-            mixer: Mutex::default(),
+            mixer: Mutex::new(render::Mixer::new()),
+            mic_output: RwLock::new(None),
             errors: Mutex::default(),
             stop: false.into(),
             muted: false.into(),
@@ -182,22 +180,20 @@ impl VoiceEngine {
             capture_failed: 0.into(),
             render_failed: 0.into(),
         });
-        let source = NativeAudioSource::new(
-            AudioSourceOptions {
-                echo_cancellation: false,
-                noise_suppression: false,
-                auto_gain_control: false,
-            },
-            dsp::RATE,
-            1,
-            0,
-        );
-        let mut engine = Engine {
-            state: state.clone(),
-            source: source.clone(),
-            rt,
+        Self {
+            state,
             threads: Vec::new(),
-        };
+        }
+    }
+}
+
+impl VoiceEngine {
+    /// Starts both device workers. Device errors and recovery proceed independently;
+    /// call `take_error` for persistent failures, including devices absent at startup.
+    pub fn start(config: VoiceConfig) -> Result<Self> {
+        validate(&config)?;
+        let mut engine = Engine::new(config);
+        let state = engine.state.clone();
         let (mut tx, mut rx) = rtrb::RingBuffer::new(12);
         let output = state.clone();
         engine.threads.push(
@@ -205,19 +201,30 @@ impl VoiceEngine {
                 devices::supervise(&output, Direction::Render, |d| render::render(&output, d, &mut tx))
             })?,
         );
-        engine
-            .threads
-            .push(thread::Builder::new().name("loopcast-mic".into()).spawn(move || {
-                devices::supervise(&state, Direction::Capture, |d| {
-                    capture::capture(&state, d, &source, &mut rx)
-                })
-            })?);
+        engine.threads.push(
+            thread::Builder::new().name("loopcast-mic".into()).spawn(move || {
+                devices::supervise(&state, Direction::Capture, |d| capture::capture(&state, d, &mut rx))
+            })?,
+        );
         Ok(Self(Arc::new(engine)))
     }
 
-    /// 48 kHz mono source for TrackSource::Microphone; silence is fed while gated.
-    pub fn mic_source(&self) -> NativeAudioSource {
-        self.0.source.clone()
+    /// Selects PCM output in place of any previous microphone destination.
+    /// The callback runs on the capture thread with
+    /// each post-APM, post-gate 10 ms 48 kHz mono `i16` block (480 samples).
+    pub fn set_mic_pcm_sink(&self, sink: Option<MicPcmSink>) {
+        *self.0.state.mic_output.write() = sink;
+    }
+
+    /// Adds a direct-PCM remote stream (used by QUIC audio datagrams) backed by
+    /// the same jitter buffer, mixer, and per-person volume controls.
+    pub fn add_pcm_remote(&self, key: PlaybackKey) {
+        self.0.state.mixer.lock().add_pcm(key);
+    }
+
+    /// Pushes interleaved 48 kHz stereo `i16` samples into a direct-PCM remote stream.
+    pub fn push_remote_pcm(&self, key: &PlaybackKey, interleaved_stereo: &[i16]) {
+        self.0.state.mixer.lock().push_pcm(key, interleaved_stereo);
     }
 
     /// Switch devices or filters without losing stream subscriptions and gains.
@@ -226,7 +233,6 @@ impl VoiceEngine {
         *self.0.state.config.write() = Arc::new(config);
         Ok(())
     }
-    /// RoomClient additionally mutes the LiveKit publication to update peers' UI.
     pub fn set_muted(&self, muted: bool) {
         self.0.state.muted.store(muted, Relaxed);
     }
@@ -241,7 +247,7 @@ impl VoiceEngine {
     pub fn is_transmitting(&self) -> bool {
         self.0.state.transmitting.load(Relaxed)
     }
-    /// Total 10 ms microphone blocks successfully fed to the source, including silence.
+    /// Total 10 ms microphone blocks processed, including silence.
     pub fn captured_blocks(&self) -> u64 {
         self.0.state.captured.load(Relaxed)
     }
@@ -260,14 +266,20 @@ impl VoiceEngine {
         let s = &self.0.state;
         Shared::device_ok(&s.render_failed, &s.rendered)
     }
-    pub fn add_remote(&self, key: PlaybackKey, track: RemoteAudioTrack) {
-        self.add_rtc(key, track.rtc_track());
-    }
-    pub(crate) fn add_rtc(&self, key: PlaybackKey, track: livekit::webrtc::prelude::RtcAudioTrack) {
-        self.0.state.mixer.lock().add(key, track, &self.0.rt);
-    }
     pub fn remove_remote(&self, key: &PlaybackKey) {
         self.0.state.mixer.lock().remove(key);
+    }
+    /// Drop both playback streams for a departing peer, preserving saved gains.
+    pub fn remove_peer_remotes(&self, identity: &str) {
+        self.0.state.mixer.lock().remove_peer(identity);
+    }
+    /// Time until the last queued screen audio sample reaches the output device.
+    pub fn screen_audio_buffered_us(&self, identity: &str) -> Option<i64> {
+        self.0
+            .state
+            .mixer
+            .lock()
+            .screen_audio_buffered_us(identity, std::time::Instant::now())
     }
     /// Linear gain 0..=2, remembered across stream replacement and removal.
     pub fn set_volume(&self, key: &PlaybackKey, value: f32) {
@@ -295,10 +307,6 @@ impl VoiceEngine {
     pub fn take_error(&self) -> Option<String> {
         self.0.state.errors.lock().pop_front()
     }
-    #[cfg(test)]
-    pub(crate) fn mixer_peak(&self) -> u16 {
-        self.0.state.mixer.lock().peak
-    }
     pub fn play_cue(&self, cue: Cue) {
         let samples = dsp::cue(cue);
         let mut mixer = self.0.state.mixer.lock();
@@ -323,6 +331,24 @@ mod tests {
     }
 
     #[test]
+    fn pcm_output_is_exclusive_and_detaches_without_opening_a_device() {
+        let engine = VoiceEngine(Arc::new(Engine::new(VoiceConfig::default())));
+        let state = &engine.0.state;
+        assert!(state.mic_output.read().is_none());
+        let calls = Arc::new(AtomicU32::new(0));
+        let count = calls.clone();
+        engine.set_mic_pcm_sink(Some(Arc::new(move |block| {
+            assert_eq!(block, &[42; dsp::FRAMES]);
+            count.fetch_add(1, Relaxed);
+        })));
+        state.submit_mic(&[42; dsp::FRAMES]);
+        engine.set_mic_pcm_sink(None);
+        assert!(state.mic_output.read().is_none());
+        state.submit_mic(&[0; dsp::FRAMES]);
+        assert_eq!(calls.load(Relaxed), 1);
+    }
+
+    #[test]
     fn device_health_follows_progress() {
         let (failed, progress) = (AtomicU64::new(0), AtomicU64::new(0));
         assert!(Shared::device_ok(&failed, &progress));
@@ -342,12 +368,11 @@ mod tests {
     fn switch_devices_and_recover_capture_while_render_keeps_running() {
         let default_input = input_devices().unwrap().into_iter().find(|d| d.is_default).unwrap();
         let default_output = output_devices().unwrap().into_iter().find(|d| d.is_default).unwrap();
-        let rt = tokio::runtime::Runtime::new().unwrap();
         let mut config = VoiceConfig {
             mode: InputMode::AlwaysOn,
             ..VoiceConfig::default()
         };
-        let engine = VoiceEngine::start(config.clone(), rt.handle().clone()).unwrap();
+        let engine = VoiceEngine::start(config.clone()).unwrap();
         wait_until(|| engine.captured_blocks() > 5 && engine.rendered_blocks() > 5 && engine.is_transmitting());
         config.input_device = Some("missing-loopcast-test-endpoint".into());
         config.output_device = Some(default_output.id);

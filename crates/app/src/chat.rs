@@ -1,6 +1,5 @@
 //! Chat panel: message list (sender, time, clickable links, copy) and the
-//! composer. Interoperates with Meet through `RoomClient` (`lk.chat` text
-//! streams).
+//! composer.
 //!
 //! A sent message shows as "发送中…" until the room confirms it (at most
 //! 10 s); if the send fails it stays in the list marked "未发送" with 重试
@@ -183,7 +182,8 @@ impl ChatPanel {
         cx.notify();
     }
 
-    pub fn clear(&mut self, cx: &mut Context<Self>) {
+    pub fn clear(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.input.update(cx, |i, cx| i.set_value("", window, cx));
         self.messages.clear();
         self.pending.clear();
         self.unread = 0;
@@ -476,12 +476,7 @@ impl Render for ChatPanel {
             list = list.child(row);
         }
         if self.messages.is_empty() && self.pending.is_empty() {
-            list = list.child(
-                div()
-                    .text_sm()
-                    .text_color(theme.muted_foreground)
-                    .child("还没有消息。网页端 Meet 的聊天也会显示在这里。"),
-            );
+            list = list.child(div().text_sm().text_color(theme.muted_foreground).child("暂无消息"));
         }
 
         let can_send = self.online && !self.draft(cx).is_empty();

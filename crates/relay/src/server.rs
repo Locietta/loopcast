@@ -1,0 +1,1612 @@
+//! Zero-transcode QUIC room router and video GOP fan-out server.
+
+use std::collections::{HashMap, HashSet};
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail, ensure};
+use bytes::{Bytes, BytesMut};
+use log::{debug, info};
+use loopcast_proto::link::{Budget, Counters, LinkSample};
+use loopcast_proto::{
+    AudioDatagram, AudioKind, ClientMsg, GOP_HEADER_LEN, GOP_RESET_CODE, GopHeader, MAX_CONTROL_FRAME,
+    PROTOCOL_VERSION, PeerSnapshot, ServerMsg, UNSUBSCRIBED_RESET_CODE, VIDEO_FRAME_HEADER_LEN, VideoCodec,
+    VideoFrameHeader, decode_control, encode_control, negotiate_video_codec,
+};
+use parking_lot::Mutex;
+use quinn::{Connection, Endpoint, RecvStream, SendStream, VarInt};
+use tokio::sync::mpsc;
+
+use crate::health::HealthServer;
+use crate::tls::{build_server_config, load_or_generate_identity};
+
+const VIEWER_GOP_QUEUE: usize = 8;
+const MAX_QUEUE_AGE: Duration = Duration::from_millis(80);
+const WRITE_TIMEOUT: Duration = Duration::from_millis(250);
+
+struct QueuedFrame {
+    enqueued: Instant,
+    bytes: Bytes,
+}
+
+/// Minimum interval between relay-initiated PLI keyframe requests after a slow
+/// viewer drops a stale GOP.
+const OVERFLOW_PLI_COOLDOWN: Duration = Duration::from_millis(750);
+
+/// Interval at which the relay samples real `relay -> viewer` QUIC path stats
+/// and pushes aggregated downlink bitrate feedback to active streamers.
+const FEEDBACK_SAMPLE_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Bounded per-peer control outbound queue.
+const CONTROL_QUEUE: usize = 128;
+
+pub struct RelayConfig {
+    pub listen: SocketAddr,
+    pub health_listen: Option<SocketAddr>,
+    pub state_dir: PathBuf,
+    pub cert: Option<PathBuf>,
+    pub key: Option<PathBuf>,
+}
+
+pub struct RelayMetrics {
+    started: Instant,
+    cert_sha256: String,
+    rooms: AtomicU64,
+    peers: AtomicU64,
+}
+
+impl RelayMetrics {
+    pub fn health_json(&self) -> String {
+        serde_json::json!({
+            "status": "ok",
+            "uptime_secs": self.started.elapsed().as_secs(),
+            "rooms": self.rooms.load(Ordering::Relaxed),
+            "peers": self.peers.load(Ordering::Relaxed),
+            "cert_sha256": self.cert_sha256,
+        })
+        .to_string()
+    }
+}
+
+struct PeerHandle {
+    snapshot: PeerSnapshot,
+    hello_encode_codecs: Vec<VideoCodec>,
+    conn: Connection,
+    control_tx: mpsc::Sender<ServerMsg>,
+    link: LinkSample,
+}
+
+impl PeerHandle {
+    fn control(&self, msg: ServerMsg) {
+        // Continuing after a lost state transition would desynchronize the room.
+        if self.control_tx.try_send(msg).is_err() {
+            self.conn.close(1u32.into(), b"control channel stalled");
+        }
+    }
+}
+
+struct ViewerGopSlot {
+    share_id: u64,
+    gop_id: u64,
+    cancel: tokio::sync::oneshot::Sender<u32>,
+}
+
+#[derive(Default)]
+struct Room {
+    secret: String,
+    peers: HashMap<u32, PeerHandle>,
+    /// `streamer_id -> set of viewer_ids`
+    watchers: HashMap<u32, HashSet<u32>>,
+    /// `(streamer_id, viewer_id) -> (estimated_bps, loss_ppm, rtt_ms)`
+    feedback: HashMap<(u32, u32), (u32, u32, u32)>,
+    /// `(streamer_id, viewer_id) -> active outbound GOP stream writer`
+    viewer_gops: HashMap<(u32, u32), ViewerGopSlot>,
+    /// Last overflow-triggered PLI sent per streamer (prevents keyframe storms).
+    last_overflow_pli: HashMap<u32, Instant>,
+    slow_ticks: HashMap<(u32, u32), u8>,
+}
+
+impl Room {
+    fn active(&self, id: u32, share_id: u64) -> bool {
+        self.peers
+            .get(&id)
+            .is_some_and(|p| p.snapshot.sharing && share_id != 0 && p.snapshot.share_id == share_id)
+    }
+
+    fn clear_share(&mut self, id: u32) {
+        self.last_overflow_pli.remove(&id);
+        self.watchers.remove(&id);
+        self.feedback.retain(|&(sid, _), _| sid != id);
+        self.slow_ticks.retain(|&(sid, _), _| sid != id);
+        let targets: Vec<_> = self
+            .viewer_gops
+            .keys()
+            .filter(|&&(sid, _)| sid == id)
+            .copied()
+            .collect();
+        for (sid, vid) in targets {
+            self.reset_viewer_gop(sid, vid, UNSUBSCRIBED_RESET_CODE);
+        }
+        self.notify_watchers_changed(id, false);
+    }
+
+    fn negotiated_codec(&self, streamer_id: u32) -> Option<VideoCodec> {
+        let streamer = self.peers.get(&streamer_id)?;
+        let viewer_ids = self.watchers.get(&streamer_id)?;
+        if viewer_ids.is_empty() {
+            return None;
+        }
+        let decoder_sets: Vec<&[VideoCodec]> = viewer_ids
+            .iter()
+            .filter_map(|vid| self.peers.get(vid).map(|p| p.snapshot.decode_codecs.as_slice()))
+            .collect();
+        negotiate_video_codec(&streamer.snapshot.encode_codecs, &decoder_sets)
+    }
+
+    fn notify_watchers_changed(&self, streamer_id: u32, request_keyframe: bool) {
+        let Some(streamer) = self.peers.get(&streamer_id) else {
+            return;
+        };
+        let count = self.watchers.get(&streamer_id).map_or(0, HashSet::len) as u32;
+        let negotiated_codec = self.negotiated_codec(streamer_id);
+        streamer.control(ServerMsg::WatchersChanged {
+            share_id: streamer.snapshot.share_id,
+            count,
+            negotiated_codec,
+        });
+        if request_keyframe && count > 0 {
+            streamer.control(ServerMsg::RequestKeyframe {
+                share_id: streamer.snapshot.share_id,
+            });
+        }
+    }
+
+    fn request_overflow_keyframe(&mut self, streamer_id: u32, now: Instant) {
+        if self
+            .last_overflow_pli
+            .get(&streamer_id)
+            .is_some_and(|prev| now.saturating_duration_since(*prev) < OVERFLOW_PLI_COOLDOWN)
+        {
+            return;
+        }
+        if let Some(streamer) = self.peers.get(&streamer_id) {
+            self.last_overflow_pli.insert(streamer_id, now);
+            streamer.control(ServerMsg::RequestKeyframe {
+                share_id: streamer.snapshot.share_id,
+            });
+        }
+    }
+
+    fn reset_viewer_gop(&mut self, streamer_id: u32, viewer_id: u32, code: u32) {
+        if let Some(slot) = self.viewer_gops.remove(&(streamer_id, viewer_id)) {
+            let _ = slot.cancel.send(code);
+        }
+    }
+}
+
+// Sample a connection exactly once even if the viewer watches multiple streams.
+fn viewer_budgets(
+    watchers: &HashMap<u32, HashSet<u32>>,
+    mut sample: impl FnMut(u32) -> Option<Budget>,
+) -> HashMap<u32, Budget> {
+    let mut counts = HashMap::<u32, u32>::new();
+    for &vid in watchers.values().flatten() {
+        *counts.entry(vid).or_default() += 1;
+    }
+    counts
+        .into_iter()
+        .filter_map(|(vid, count)| {
+            let mut budget = sample(vid)?;
+            budget.bps = (budget.bps / count).max(1);
+            Some((vid, budget))
+        })
+        .collect()
+}
+
+fn aggregate(sid: u32, mut budgets: Vec<(u32, Budget)>, slow: &mut HashMap<(u32, u32), u8>) -> Option<Budget> {
+    budgets.sort_unstable_by_key(|(_, b)| b.bps);
+    let median = budgets.get(budgets.len() / 2)?.1.bps;
+    let healthy = budgets.iter().filter(|(_, b)| b.bps >= median * 2 / 5).count();
+    let mut result = Budget {
+        bps: u32::MAX,
+        loss_ppm: 0,
+        rtt_ms: 0,
+    };
+    for (vid, budget) in budgets {
+        let ticks = slow.entry((sid, vid)).or_default();
+        if healthy >= 2 && budget.bps < median * 2 / 5 {
+            *ticks = ticks.saturating_add(1);
+            // After one second of persistent congestion, rely on the viewer's
+            // bounded queue and throttled resync instead of penalizing the room.
+            if *ticks >= 4 {
+                continue;
+            }
+        } else {
+            *ticks = 0;
+        }
+        result.bps = result.bps.min(budget.bps);
+        result.loss_ppm = result.loss_ppm.max(budget.loss_ppm);
+        result.rtt_ms = result.rtt_ms.max(budget.rtt_ms);
+    }
+    Some(result)
+}
+
+async fn drive_congestion_feedback(state: Arc<RelayState>) {
+    let mut ticker = tokio::time::interval(FEEDBACK_SAMPLE_INTERVAL);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        ticker.tick().await;
+        let now = Instant::now();
+        for room in state.rooms.lock().values_mut() {
+            let samples = viewer_budgets(&room.watchers, |vid| {
+                let viewer = room.peers.get_mut(&vid)?;
+                let st = viewer.conn.stats();
+                let metrics = viewer.conn.congestion_state().metrics();
+                viewer.link.update(
+                    Counters {
+                        at: now,
+                        sent: st.path.sent_packets,
+                        lost: st.path.lost_packets,
+                        bytes: st.udp_tx.bytes,
+                    },
+                    metrics.congestion_window,
+                    metrics.pacing_rate,
+                    st.path.rtt,
+                    Duration::ZERO,
+                )
+            });
+            for (&sid, viewers) in &room.watchers {
+                let budgets = viewers
+                    .iter()
+                    .filter_map(|&vid| {
+                        let mut budget = *samples.get(&vid)?;
+                        if let Some(&(bps, loss, rtt)) = room.feedback.get(&(sid, vid)) {
+                            if bps > 0 {
+                                budget.bps = budget.bps.min(bps);
+                            }
+                            budget.loss_ppm = budget.loss_ppm.max(loss);
+                            budget.rtt_ms = budget.rtt_ms.max(rtt);
+                        }
+                        Some((vid, budget))
+                    })
+                    .collect();
+                if let Some(budget) = aggregate(sid, budgets, &mut room.slow_ticks)
+                    && let Some(streamer) = room.peers.get(&sid)
+                {
+                    let _ = streamer.control_tx.try_send(ServerMsg::BitrateFeedback {
+                        share_id: streamer.snapshot.share_id,
+                        min_target_bps: budget.bps,
+                        max_loss_ppm: budget.loss_ppm,
+                        max_rtt_ms: budget.rtt_ms,
+                    });
+                }
+            }
+        }
+    }
+}
+
+struct RelayState {
+    next_peer_id: AtomicU32,
+    rooms: Mutex<HashMap<String, Room>>,
+    metrics: Arc<RelayMetrics>,
+}
+
+impl RelayState {
+    fn sync_metrics(&self, rooms: &HashMap<String, Room>) {
+        self.metrics.rooms.store(rooms.len() as u64, Ordering::Relaxed);
+        let peers: usize = rooms.values().map(|r| r.peers.len()).sum();
+        self.metrics.peers.store(peers as u64, Ordering::Relaxed);
+    }
+}
+
+pub struct RelayServer {
+    endpoint: Endpoint,
+    local_addr: SocketAddr,
+    health: Option<HealthServer>,
+    cert_sha256: String,
+    accept_task: tokio::task::JoinHandle<()>,
+    feedback_task: tokio::task::JoinHandle<()>,
+}
+
+impl RelayServer {
+    pub async fn start(config: RelayConfig) -> Result<Self> {
+        let identity = load_or_generate_identity(
+            &config.state_dir,
+            config.cert.as_deref(),
+            config.key.as_deref(),
+            config.listen.ip(),
+        )?;
+        let cert_sha256 = identity.sha256_hex.clone();
+        let server_config = build_server_config(identity)?;
+        let endpoint = Endpoint::server(server_config, config.listen)
+            .with_context(|| format!("bind QUIC server {}", config.listen))?;
+        let local_addr = endpoint.local_addr()?;
+
+        let metrics = Arc::new(RelayMetrics {
+            started: Instant::now(),
+            cert_sha256: cert_sha256.clone(),
+            rooms: AtomicU64::new(0),
+            peers: AtomicU64::new(0),
+        });
+        let health = match config.health_listen {
+            Some(addr) => Some(HealthServer::start(addr, metrics.clone()).await?),
+            None => None,
+        };
+
+        info!(
+            "loopcast-relay listening on udp://{} (cert SHA-256: {})",
+            local_addr, cert_sha256
+        );
+        if let Some(h) = &health {
+            info!("loopcast-relay health endpoint http://{}/healthz", h.local_addr());
+        }
+
+        let state = Arc::new(RelayState {
+            next_peer_id: AtomicU32::new(1),
+            rooms: Mutex::new(HashMap::new()),
+            metrics,
+        });
+        let feedback_task = tokio::spawn(drive_congestion_feedback(state.clone()));
+        let ep = endpoint.clone();
+        let accept_task = tokio::spawn(async move {
+            while let Some(incoming) = ep.accept().await {
+                let state = state.clone();
+                tokio::spawn(async move {
+                    match incoming.await {
+                        Ok(conn) => {
+                            let remote = conn.remote_address();
+                            debug!("QUIC connection from {remote}");
+                            if let Err(e) = handle_connection(conn, state).await {
+                                debug!("peer {remote} ended: {e:#}");
+                            }
+                        }
+                        Err(e) => debug!("incoming QUIC handshake failed: {e}"),
+                    }
+                });
+            }
+        });
+
+        Ok(Self {
+            endpoint,
+            local_addr,
+            health,
+            cert_sha256,
+            accept_task,
+            feedback_task,
+        })
+    }
+
+    pub fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    pub fn health_addr(&self) -> Option<SocketAddr> {
+        self.health.as_ref().map(HealthServer::local_addr)
+    }
+
+    pub fn cert_sha256(&self) -> &str {
+        &self.cert_sha256
+    }
+
+    pub fn close(self) {
+        self.accept_task.abort();
+        self.feedback_task.abort();
+        self.endpoint.close(VarInt::from_u32(0), b"shutdown");
+    }
+}
+
+impl Drop for RelayServer {
+    fn drop(&mut self) {
+        self.accept_task.abort();
+        self.feedback_task.abort();
+        self.endpoint.close(VarInt::from_u32(0), b"drop");
+    }
+}
+
+async fn read_control_msg<T: for<'de> serde::Deserialize<'de>>(recv: &mut RecvStream) -> Result<Option<T>> {
+    let mut len_buf = [0u8; 4];
+    match recv.read_exact(&mut len_buf).await {
+        Ok(()) => {}
+        Err(quinn::ReadExactError::FinishedEarly(0)) => return Ok(None),
+        Err(e) => return Err(e.into()),
+    }
+    let len = u32::from_be_bytes(len_buf) as usize;
+    ensure!(len <= MAX_CONTROL_FRAME, "control frame {len} exceeds limit");
+    let mut payload = vec![0u8; len];
+    recv.read_exact(&mut payload).await?;
+    Ok(Some(decode_control(&payload)?))
+}
+
+async fn write_control_msg(send: &mut SendStream, msg: &ServerMsg) -> Result<()> {
+    let bytes = encode_control(msg)?;
+    tokio::time::timeout(Duration::from_secs(10), send.write_all(&bytes))
+        .await
+        .context("control write stalled")??;
+    Ok(())
+}
+
+async fn handle_connection(conn: Connection, state: Arc<RelayState>) -> Result<()> {
+    // First bidirectional stream is the room control channel.
+    let (mut ctrl_send, mut ctrl_recv) = tokio::time::timeout(Duration::from_secs(10), conn.accept_bi())
+        .await
+        .context("timed out waiting for control stream")??;
+
+    let Some(first) = tokio::time::timeout(Duration::from_secs(10), read_control_msg::<ClientMsg>(&mut ctrl_recv))
+        .await
+        .context("timed out waiting for Hello")??
+    else {
+        bail!("connection closed before Hello");
+    };
+
+    let (room_name, room_secret, display_name, encode_codecs, decode_codecs) = match first {
+        ClientMsg::Hello {
+            protocol_version,
+            room,
+            room_secret,
+            display_name,
+            encode_codecs,
+            decode_codecs,
+        } => {
+            if protocol_version != PROTOCOL_VERSION {
+                let _ = write_control_msg(
+                    &mut ctrl_send,
+                    &ServerMsg::Error {
+                        message: format!("不支持的协议版本 {protocol_version}"),
+                    },
+                )
+                .await;
+                bail!("unsupported protocol version {protocol_version}");
+            }
+            if room.trim().is_empty()
+                || room.len() > loopcast_proto::MAX_ROOM_BYTES
+                || display_name.trim().is_empty()
+                || display_name.len() > loopcast_proto::MAX_DISPLAY_NAME_BYTES
+            {
+                let _ = write_control_msg(
+                    &mut ctrl_send,
+                    &ServerMsg::Error {
+                        message: "房间名或昵称无效".into(),
+                    },
+                )
+                .await;
+                bail!("invalid room or display name");
+            }
+            (room, room_secret, display_name, encode_codecs, decode_codecs)
+        }
+        _ => {
+            let _ = write_control_msg(
+                &mut ctrl_send,
+                &ServerMsg::Error {
+                    message: "首条消息必须是 Hello".into(),
+                },
+            )
+            .await;
+            bail!("first control message was not Hello");
+        }
+    };
+
+    let peer_id = state.next_peer_id.fetch_add(1, Ordering::Relaxed);
+    let snapshot = PeerSnapshot {
+        peer_id,
+        display_name,
+        mic: false,
+        muted: true,
+        deafened: false,
+        sharing: false,
+        share_id: 0,
+        stream_audio: false,
+        active_codec: None,
+        encode_codecs,
+        decode_codecs,
+    };
+
+    let (control_tx, mut control_rx) = mpsc::channel::<ServerMsg>(CONTROL_QUEUE);
+
+    // Join room and broadcast PeerJoined.
+    let join_result = {
+        let mut rooms = state.rooms.lock();
+        let room = rooms.entry(room_name.clone()).or_insert_with(|| Room {
+            secret: room_secret.clone(),
+            ..Default::default()
+        });
+        if !room.secret.is_empty() && room.secret != room_secret {
+            Err(())
+        } else {
+            let existing: Vec<PeerSnapshot> = room.peers.values().map(|p| p.snapshot.clone()).collect();
+            for peer in room.peers.values() {
+                peer.control(ServerMsg::PeerJoined(snapshot.clone()));
+            }
+            room.peers.insert(
+                peer_id,
+                PeerHandle {
+                    hello_encode_codecs: snapshot.encode_codecs.clone(),
+                    snapshot: snapshot.clone(),
+                    conn: conn.clone(),
+                    control_tx: control_tx.clone(),
+                    link: LinkSample::default(),
+                },
+            );
+            state.sync_metrics(&rooms);
+            Ok(existing)
+        }
+    };
+    let Ok(existing_peers) = join_result else {
+        let _ = write_control_msg(
+            &mut ctrl_send,
+            &ServerMsg::Error {
+                message: "房间密钥不匹配".into(),
+            },
+        )
+        .await;
+        bail!("room secret mismatch for {room_name}");
+    };
+
+    struct Membership<'a>(u32, &'a str, &'a Arc<RelayState>);
+    impl Drop for Membership<'_> {
+        fn drop(&mut self) {
+            cleanup_peer(self.0, self.1, self.2);
+        }
+    }
+    let _membership = Membership(peer_id, &room_name, &state);
+
+    info!(
+        "peer {peer_id} ({}) joined room '{room_name}' from {}",
+        snapshot.display_name,
+        conn.remote_address()
+    );
+
+    // Send Welcome immediately on control stream, then spawn control writer.
+    write_control_msg(
+        &mut ctrl_send,
+        &ServerMsg::Welcome {
+            peer_id,
+            room: room_name.clone(),
+            peers: existing_peers,
+            relay_mode: true,
+        },
+    )
+    .await?;
+
+    let writer_conn = conn.clone();
+    let ctrl_writer = tokio::spawn(async move {
+        while let Some(msg) = control_rx.recv().await {
+            if write_control_msg(&mut ctrl_send, &msg).await.is_err() {
+                writer_conn.close(1u32.into(), b"control write failed");
+                break;
+            }
+        }
+        let _ = ctrl_send.finish();
+    });
+
+    // Spawn audio datagram forwarder for this peer.
+    let dgram_task = {
+        let conn = conn.clone();
+        let state = state.clone();
+        let room_name = room_name.clone();
+        tokio::spawn(async move {
+            while let Ok(raw) = conn.read_datagram().await {
+                let Ok(pkt) = AudioDatagram::decode(raw.clone()) else {
+                    continue;
+                };
+                let Ok(stamped) = AudioDatagram::stamp_sender(&raw, peer_id) else {
+                    continue;
+                };
+                let targets: Vec<Connection> = {
+                    let rooms = state.rooms.lock();
+                    let Some(room) = rooms.get(&room_name) else {
+                        break;
+                    };
+                    let Some(sender) = room.peers.get(&peer_id) else {
+                        break;
+                    };
+                    match pkt.header.kind {
+                        AudioKind::Voice => room
+                            .peers
+                            .iter()
+                            .filter(|&(&id, _)| id != peer_id)
+                            .map(|(_, p)| p.conn.clone())
+                            .collect(),
+                        AudioKind::ScreenAudio
+                            if !sender.snapshot.stream_audio || !room.active(peer_id, pkt.header.share_id) =>
+                        {
+                            continue;
+                        }
+                        AudioKind::ScreenAudio => room
+                            .watchers
+                            .get(&peer_id)
+                            .map(|set| {
+                                set.iter()
+                                    .filter_map(|vid| room.peers.get(vid).map(|p| p.conn.clone()))
+                                    .collect()
+                            })
+                            .unwrap_or_default(),
+                    }
+                };
+                for target in targets {
+                    let _ = target.send_datagram(stamped.clone());
+                }
+            }
+        })
+    };
+
+    // Spawn incoming video GOP stream acceptor for this peer.
+    let video_task = {
+        let conn = conn.clone();
+        let state = state.clone();
+        let room_name = room_name.clone();
+        tokio::spawn(async move {
+            while let Ok(recv) = conn.accept_uni().await {
+                let state = state.clone();
+                let room_name = room_name.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = forward_gop_stream(peer_id, room_name, recv, state).await {
+                        debug!("GOP stream from peer {peer_id} ended: {e:#}");
+                    }
+                });
+            }
+        })
+    };
+
+    // Drive control reader loop until disconnect.
+    while let Ok(Some(msg)) = read_control_msg::<ClientMsg>(&mut ctrl_recv).await {
+        handle_client_msg(peer_id, &room_name, msg, &state);
+    }
+
+    // Cleanup on disconnect.
+    ctrl_writer.abort();
+    dgram_task.abort();
+    video_task.abort();
+    info!("peer {peer_id} left room '{room_name}'");
+    Ok(())
+}
+
+fn handle_client_msg(peer_id: u32, room_name: &str, msg: ClientMsg, state: &Arc<RelayState>) {
+    let mut rooms = state.rooms.lock();
+    let Some(room) = rooms.get_mut(room_name) else {
+        return;
+    };
+    match msg {
+        ClientMsg::Hello { .. } => {}
+        ClientMsg::Presence {
+            mic,
+            muted,
+            deafened,
+            sharing,
+            share_id,
+            stream_audio,
+            active_codec,
+            encode_codecs,
+        } => {
+            let sharing = sharing && share_id != 0;
+            if let Some(peer) = room.peers.get(&peer_id)
+                && peer.snapshot.sharing
+                && (!sharing || peer.snapshot.share_id != share_id)
+            {
+                // Tag the final zero count with the outgoing generation.
+                room.clear_share(peer_id);
+            }
+            let has_codecs = encode_codecs.is_some();
+            let updated = room.peers.get_mut(&peer_id).map(|peer| {
+                peer.snapshot.mic = mic;
+                peer.snapshot.muted = muted;
+                peer.snapshot.deafened = deafened;
+                peer.snapshot.sharing = sharing;
+                peer.snapshot.share_id = if sharing { share_id } else { 0 };
+                peer.snapshot.stream_audio = sharing && stream_audio;
+                peer.snapshot.active_codec = active_codec.filter(|_| sharing);
+                if sharing {
+                    if let Some(codecs) = encode_codecs.filter(|c| !c.is_empty()) {
+                        peer.snapshot.encode_codecs = codecs;
+                    }
+                } else {
+                    peer.snapshot.encode_codecs = peer.hello_encode_codecs.clone();
+                }
+                peer.snapshot.clone()
+            });
+            if let Some(snap) = updated {
+                for (&id, peer) in &room.peers {
+                    if id != peer_id {
+                        peer.control(ServerMsg::PeerUpdated(snap.clone()));
+                    }
+                }
+                // If an active share's encoder set narrowed mid-stream, eject any
+                // viewers that no longer have a common codec and renegotiate.
+                if snap.sharing && room.watchers.get(&peer_id).is_some_and(|w| !w.is_empty()) {
+                    let mut dropped = Vec::new();
+                    if let Some(viewers) = room.watchers.get(&peer_id) {
+                        for &vid in viewers {
+                            let compatible = room.peers.get(&vid).is_some_and(|v| {
+                                negotiate_video_codec(&snap.encode_codecs, &[&v.snapshot.decode_codecs]).is_some()
+                            });
+                            if !compatible {
+                                dropped.push(vid);
+                            }
+                        }
+                    }
+                    let mut changed = !dropped.is_empty();
+                    for vid in dropped {
+                        if let Some(set) = room.watchers.get_mut(&peer_id) {
+                            set.remove(&vid);
+                        }
+                        room.reset_viewer_gop(peer_id, vid, UNSUBSCRIBED_RESET_CODE);
+                        room.feedback.remove(&(peer_id, vid));
+                        room.slow_ticks.remove(&(peer_id, vid));
+                        if let Some(viewer) = room.peers.get(&vid) {
+                            viewer.control(ServerMsg::WatchRejected {
+                                streamer_id: peer_id,
+                                share_id: snap.share_id,
+                                message: "没有共同支持的视频编码格式".into(),
+                            });
+                        }
+                    }
+                    // Even if each remaining viewer shares some codec, check the joint intersection.
+                    if room.watchers.get(&peer_id).is_some_and(|w| !w.is_empty())
+                        && room.negotiated_codec(peer_id).is_none()
+                    {
+                        let all: Vec<u32> = room
+                            .watchers
+                            .remove(&peer_id)
+                            .map(|s| s.into_iter().collect())
+                            .unwrap_or_default();
+                        for vid in all {
+                            room.reset_viewer_gop(peer_id, vid, UNSUBSCRIBED_RESET_CODE);
+                            room.feedback.remove(&(peer_id, vid));
+                            room.slow_ticks.remove(&(peer_id, vid));
+                            if let Some(viewer) = room.peers.get(&vid) {
+                                viewer.control(ServerMsg::WatchRejected {
+                                    streamer_id: peer_id,
+                                    share_id: snap.share_id,
+                                    message: "没有共同支持的视频编码格式".into(),
+                                });
+                            }
+                        }
+                        changed = true;
+                    }
+                    if changed || has_codecs {
+                        room.notify_watchers_changed(peer_id, false);
+                    }
+                }
+            }
+        }
+        ClientMsg::Chat { id, text } => {
+            if text.is_empty() || text.len() > 8192 {
+                if let Some(peer) = room.peers.get(&peer_id) {
+                    peer.control(ServerMsg::Error {
+                        message: "聊天消息为空或超过 8192 字节上限".into(),
+                    });
+                }
+                return;
+            }
+            for (&pid, peer) in &room.peers {
+                if pid == peer_id {
+                    peer.control(ServerMsg::ChatAck { id });
+                } else {
+                    peer.control(ServerMsg::Chat {
+                        from_peer_id: peer_id,
+                        id,
+                        text: text.clone(),
+                    });
+                }
+            }
+        }
+        ClientMsg::Watch {
+            streamer_id,
+            share_id,
+            subscribe,
+        } => {
+            let active = room.active(streamer_id, share_id);
+            if streamer_id == peer_id || !active {
+                if subscribe && let Some(viewer) = room.peers.get(&peer_id) {
+                    viewer.control(ServerMsg::WatchRejected {
+                        streamer_id,
+                        share_id,
+                        message: "共享已结束或已更换".into(),
+                    });
+                }
+                return;
+            }
+            if subscribe {
+                if room.watchers.entry(streamer_id).or_default().insert(peer_id) {
+                    if room.negotiated_codec(streamer_id).is_none() {
+                        room.watchers.get_mut(&streamer_id).unwrap().remove(&peer_id);
+                        if let Some(viewer) = room.peers.get(&peer_id) {
+                            viewer.control(ServerMsg::WatchRejected {
+                                streamer_id,
+                                share_id,
+                                message: "没有共同支持的视频编码格式".into(),
+                            });
+                        }
+                        return;
+                    }
+                    room.notify_watchers_changed(streamer_id, true);
+                }
+            } else {
+                let removed = room
+                    .watchers
+                    .get_mut(&streamer_id)
+                    .is_some_and(|set| set.remove(&peer_id));
+                room.reset_viewer_gop(streamer_id, peer_id, UNSUBSCRIBED_RESET_CODE);
+                room.feedback.remove(&(streamer_id, peer_id));
+                room.slow_ticks.remove(&(streamer_id, peer_id));
+                if removed {
+                    room.notify_watchers_changed(streamer_id, false);
+                }
+            }
+        }
+        ClientMsg::RequestKeyframe { streamer_id, share_id } => {
+            let subscribed = room.active(streamer_id, share_id)
+                && room
+                    .watchers
+                    .get(&streamer_id)
+                    .is_some_and(|set| set.contains(&peer_id));
+            if subscribed && let Some(streamer) = room.peers.get(&streamer_id) {
+                streamer.control(ServerMsg::RequestKeyframe {
+                    share_id: streamer.snapshot.share_id,
+                });
+            }
+        }
+        ClientMsg::ReceiverFeedback {
+            share_id,
+            streamer_id,
+            estimated_bps,
+            loss_ppm,
+            rtt_ms,
+        } => {
+            let subscribed = room.active(streamer_id, share_id)
+                && room
+                    .watchers
+                    .get(&streamer_id)
+                    .is_some_and(|set| set.contains(&peer_id));
+            if subscribed {
+                room.feedback
+                    .insert((streamer_id, peer_id), (estimated_bps, loss_ppm, rtt_ms));
+            }
+        }
+    }
+}
+
+fn cleanup_peer(peer_id: u32, room_name: &str, state: &Arc<RelayState>) {
+    let mut rooms = state.rooms.lock();
+    let Some(room) = rooms.get_mut(room_name) else {
+        return;
+    };
+    room.peers.remove(&peer_id);
+
+    room.clear_share(peer_id);
+    room.slow_ticks.retain(|&(_, vid), _| vid != peer_id);
+
+    // Clean up streams this peer was watching.
+    let mut affected_streamers = Vec::new();
+    for (&streamer_id, viewers) in &mut room.watchers {
+        if viewers.remove(&peer_id) {
+            affected_streamers.push(streamer_id);
+        }
+    }
+    for streamer_id in affected_streamers {
+        room.reset_viewer_gop(streamer_id, peer_id, UNSUBSCRIBED_RESET_CODE);
+        room.feedback.remove(&(streamer_id, peer_id));
+        room.notify_watchers_changed(streamer_id, false);
+    }
+
+    for peer in room.peers.values() {
+        peer.control(ServerMsg::PeerLeft { peer_id });
+    }
+    if room.peers.is_empty() {
+        rooms.remove(room_name);
+    }
+    state.sync_metrics(&rooms);
+}
+
+/// Reads one incoming video GOP stream from `streamer_id` and fans every frame
+/// out to all currently subscribed viewers on independent per-viewer GOP streams.
+async fn forward_gop_stream(
+    streamer_id: u32,
+    room_name: String,
+    mut recv: RecvStream,
+    state: Arc<RelayState>,
+) -> Result<()> {
+    let mut hdr_buf = [0u8; GOP_HEADER_LEN];
+    recv.read_exact(&mut hdr_buf).await?;
+    let mut header = GopHeader::decode(&hdr_buf)?;
+    header.streamer_id = streamer_id;
+    let encoded_hdr = Bytes::copy_from_slice(&header.encode());
+
+    // Open a dedicated outbound GOP writer per subscribed viewer, resetting any
+    // older in-flight GOP stream so slow viewers never accumulate stale latency.
+    let mut targets: Vec<(u32, mpsc::Sender<QueuedFrame>)> = Vec::new();
+    {
+        let mut rooms = state.rooms.lock();
+        let Some(room) = rooms.get_mut(&room_name) else {
+            return Ok(());
+        };
+        if !room.active(streamer_id, header.share_id) {
+            let _ = recv.stop(UNSUBSCRIBED_RESET_CODE.into());
+            return Ok(());
+        }
+        let viewer_ids: Vec<u32> = room
+            .watchers
+            .get(&streamer_id)
+            .map(|s| s.iter().copied().collect())
+            .unwrap_or_default();
+        for vid in viewer_ids {
+            let Some(viewer_conn) = room
+                .peers
+                .get(&vid)
+                .filter(|p| p.snapshot.decode_codecs.contains(&header.codec))
+                .map(|p| p.conn.clone())
+            else {
+                continue;
+            };
+            // Skip if a newer GOP has already started for this viewer.
+            if let Some(existing) = room.viewer_gops.get(&(streamer_id, vid))
+                && existing.gop_id >= header.gop_id
+            {
+                continue;
+            }
+            room.reset_viewer_gop(streamer_id, vid, GOP_RESET_CODE);
+            let (tx, rx) = mpsc::channel::<QueuedFrame>(VIEWER_GOP_QUEUE);
+            let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<u32>();
+            let hdr = encoded_hdr.clone();
+            let state = state.clone();
+            let name = room_name.clone();
+            tokio::spawn(async move {
+                if drive_viewer_gop_stream(viewer_conn, hdr, rx, cancel_rx).await.is_err()
+                    && let Some(room) = state.rooms.lock().get_mut(&name)
+                    && room
+                        .viewer_gops
+                        .get(&(streamer_id, vid))
+                        .is_some_and(|slot| slot.share_id == header.share_id && slot.gop_id == header.gop_id)
+                {
+                    room.reset_viewer_gop(streamer_id, vid, GOP_RESET_CODE);
+                    room.request_overflow_keyframe(streamer_id, Instant::now());
+                }
+            });
+            room.viewer_gops.insert(
+                (streamer_id, vid),
+                ViewerGopSlot {
+                    share_id: header.share_id,
+                    gop_id: header.gop_id,
+                    cancel: cancel_tx,
+                },
+            );
+            targets.push((vid, tx));
+        }
+    }
+
+    if targets.is_empty() {
+        let _ = recv.stop(VarInt::from_u32(UNSUBSCRIBED_RESET_CODE));
+        return Ok(());
+    }
+
+    // Stream frames one-by-one into viewer queues (zero-copy Arc/Bytes fan-out).
+    let mut frame_hdr_buf = [0u8; VIDEO_FRAME_HEADER_LEN];
+    loop {
+        match recv.read_exact(&mut frame_hdr_buf).await {
+            Ok(()) => {}
+            Err(quinn::ReadExactError::FinishedEarly(0)) => break,
+            Err(e) => return Err(e.into()),
+        }
+        let frame_hdr = VideoFrameHeader::decode(&frame_hdr_buf)?;
+        let mut packet = BytesMut::with_capacity(VIDEO_FRAME_HEADER_LEN + frame_hdr.payload_len as usize);
+        packet.extend_from_slice(&frame_hdr_buf);
+        let payload_start = VIDEO_FRAME_HEADER_LEN;
+        packet.resize(payload_start + frame_hdr.payload_len as usize, 0);
+        recv.read_exact(&mut packet[payload_start..]).await?;
+        let frozen = packet.freeze();
+
+        let mut dropped_viewers = Vec::new();
+        let enqueued = Instant::now();
+        targets.retain(|(vid, tx)| {
+            match tx.try_send(QueuedFrame {
+                enqueued,
+                bytes: frozen.clone(),
+            }) {
+                Ok(()) => true,
+                Err(_) => {
+                    dropped_viewers.push(*vid);
+                    false
+                }
+            }
+        });
+        if !dropped_viewers.is_empty() {
+            let mut rooms = state.rooms.lock();
+            if let Some(room) = rooms.get_mut(&room_name) {
+                let mut need_pli = false;
+                for vid in dropped_viewers {
+                    if room
+                        .viewer_gops
+                        .get(&(streamer_id, vid))
+                        .is_some_and(|slot| slot.share_id == header.share_id && slot.gop_id == header.gop_id)
+                    {
+                        room.reset_viewer_gop(streamer_id, vid, GOP_RESET_CODE);
+                        need_pli = true;
+                    }
+                }
+                if need_pli {
+                    room.request_overflow_keyframe(streamer_id, Instant::now());
+                }
+            }
+        }
+        if targets.is_empty() {
+            let _ = recv.stop(VarInt::from_u32(GOP_RESET_CODE));
+            break;
+        }
+    }
+
+    // Dropping `targets` closes each viewer's `rx`, finishing their GOP streams cleanly.
+    Ok(())
+}
+
+async fn drive_viewer_gop_stream(
+    conn: Connection,
+    header: Bytes,
+    mut rx: mpsc::Receiver<QueuedFrame>,
+    mut cancel_rx: tokio::sync::oneshot::Receiver<u32>,
+) -> Result<()> {
+    let mut send = tokio::select! {
+        biased;
+        _ = &mut cancel_rx => return Ok(()),
+        result = tokio::time::timeout(WRITE_TIMEOUT, conn.open_uni()) => result??,
+    };
+    // Cancellation covers the entire write loop, including partial writes.
+    let result: Result<()> = tokio::select! {
+        biased;
+        code = &mut cancel_rx => {
+            let _ = send.reset(code.unwrap_or(GOP_RESET_CODE).into());
+            return Ok(());
+        }
+        result = async {
+            tokio::time::timeout(WRITE_TIMEOUT, send.write_all(&header)).await??;
+            while let Some(frame) = rx.recv().await {
+                ensure!(frame.enqueued.elapsed() <= MAX_QUEUE_AGE, "viewer GOP queue expired");
+                tokio::time::timeout(WRITE_TIMEOUT, send.write_all(&frame.bytes)).await??;
+            }
+            send.finish()?;
+            Ok(())
+        } => result,
+    };
+    if result.is_err() {
+        let _ = send.reset(GOP_RESET_CODE.into());
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use quinn::crypto::rustls::QuicClientConfig;
+    use rustls::DigitallySignedStruct;
+    use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+    use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[derive(Debug)]
+    struct AcceptPinned(String);
+
+    impl ServerCertVerifier for AcceptPinned {
+        fn verify_server_cert(
+            &self,
+            end_entity: &CertificateDer<'_>,
+            _intermediates: &[CertificateDer<'_>],
+            _server_name: &ServerName<'_>,
+            _ocsp_response: &[u8],
+            _now: UnixTime,
+        ) -> std::result::Result<ServerCertVerified, rustls::Error> {
+            let actual = crate::tls::cert_sha256_hex(end_entity);
+            if actual == self.0 {
+                Ok(ServerCertVerified::assertion())
+            } else {
+                Err(rustls::Error::General(format!(
+                    "fingerprint mismatch: {actual} != {}",
+                    self.0
+                )))
+            }
+        }
+
+        fn verify_tls12_signature(
+            &self,
+            _message: &[u8],
+            _cert: &CertificateDer<'_>,
+            _dss: &DigitallySignedStruct,
+        ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+            Ok(HandshakeSignatureValid::assertion())
+        }
+
+        fn verify_tls13_signature(
+            &self,
+            _message: &[u8],
+            _cert: &CertificateDer<'_>,
+            _dss: &DigitallySignedStruct,
+        ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+            Ok(HandshakeSignatureValid::assertion())
+        }
+
+        #[allow(deprecated)]
+        fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+            rustls::crypto::ring::default_provider()
+                .signature_verification_algorithms
+                .supported_schemes()
+        }
+    }
+
+    #[allow(deprecated)]
+    async fn connect_client(addr: SocketAddr, sha256: &str) -> Connection {
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let mut tls = rustls::ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(AcceptPinned(sha256.to_owned())))
+            .with_no_client_auth();
+        tls.alpn_protocols = vec![loopcast_proto::ALPN.to_vec()];
+        let mut client_cfg = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls).unwrap()));
+        let mut transport = quinn::TransportConfig::default();
+        transport.datagram_receive_buffer_size(Some(256 * 1024));
+        client_cfg.transport_config(Arc::new(transport));
+
+        let mut ep = Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        ep.set_default_client_config(client_cfg);
+        ep.connect(addr, "localhost").unwrap().await.unwrap()
+    }
+
+    async fn send_ctrl(send: &mut SendStream, msg: &ClientMsg) {
+        send.write_all(&encode_control(msg).unwrap()).await.unwrap();
+    }
+
+    async fn recv_ctrl(recv: &mut RecvStream) -> ServerMsg {
+        tokio::time::timeout(Duration::from_secs(3), read_control_msg::<ServerMsg>(recv))
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn relay_health_codec_negotiation_gop_fanout_and_audio_scoping() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = RelayServer::start(RelayConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            health_listen: Some("127.0.0.1:0".parse().unwrap()),
+            state_dir: dir.path().to_path_buf(),
+            cert: None,
+            key: None,
+        })
+        .await
+        .unwrap();
+
+        // 1. Verify /healthz returns 200 OK with cert SHA-256.
+        let mut health_sock = tokio::net::TcpStream::connect(server.health_addr().unwrap())
+            .await
+            .unwrap();
+        health_sock
+            .write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        let mut resp = String::new();
+        health_sock.read_to_string(&mut resp).await.unwrap();
+        assert!(resp.starts_with("HTTP/1.1 200 OK"), "{resp}");
+        assert!(resp.contains(server.cert_sha256()), "{resp}");
+
+        // 2. Connect broadcaster (AV1/HEVC/H264), viewer1 (AV1/HEVC/H264), viewer2 (H264 only).
+        let c_host = connect_client(server.local_addr(), server.cert_sha256()).await;
+        let (mut host_tx, mut host_rx) = c_host.open_bi().await.unwrap();
+        send_ctrl(
+            &mut host_tx,
+            &ClientMsg::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                room: "test-room".into(),
+                room_secret: "pw".into(),
+                display_name: "Host".into(),
+                encode_codecs: vec![VideoCodec::Av1, VideoCodec::Hevc, VideoCodec::H264],
+                decode_codecs: vec![VideoCodec::Av1, VideoCodec::Hevc, VideoCodec::H264],
+            },
+        )
+        .await;
+        let host_id = match recv_ctrl(&mut host_rx).await {
+            ServerMsg::Welcome { peer_id, .. } => peer_id,
+            other => panic!("unexpected {other:?}"),
+        };
+
+        let incompatible = connect_client(server.local_addr(), server.cert_sha256()).await;
+        let (mut bad_tx, mut bad_rx) = incompatible.open_bi().await.unwrap();
+        send_ctrl(
+            &mut bad_tx,
+            &ClientMsg::Hello {
+                protocol_version: 3,
+                room: "test-room".into(),
+                room_secret: "pw".into(),
+                display_name: "No decoder".into(),
+                encode_codecs: vec![],
+                decode_codecs: vec![],
+            },
+        )
+        .await;
+        assert!(matches!(recv_ctrl(&mut bad_rx).await, ServerMsg::Welcome { .. }));
+        assert!(matches!(recv_ctrl(&mut host_rx).await, ServerMsg::PeerJoined(_)));
+
+        let c_v1 = connect_client(server.local_addr(), server.cert_sha256()).await;
+        let (mut v1_tx, mut v1_rx) = c_v1.open_bi().await.unwrap();
+        send_ctrl(
+            &mut v1_tx,
+            &ClientMsg::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                room: "test-room".into(),
+                room_secret: "pw".into(),
+                display_name: "Viewer1".into(),
+                encode_codecs: vec![VideoCodec::H264],
+                decode_codecs: vec![VideoCodec::Av1, VideoCodec::Hevc, VideoCodec::H264],
+            },
+        )
+        .await;
+        assert!(matches!(recv_ctrl(&mut v1_rx).await, ServerMsg::Welcome { .. }));
+        assert!(matches!(recv_ctrl(&mut host_rx).await, ServerMsg::PeerJoined(_)));
+
+        let presence = |share_id| ClientMsg::Presence {
+            mic: true,
+            muted: false,
+            deafened: false,
+            sharing: share_id != 0,
+            share_id,
+            stream_audio: share_id != 0,
+            active_codec: None,
+            encode_codecs: None,
+        };
+        let watch = |share_id| ClientMsg::Watch {
+            streamer_id: host_id,
+            share_id,
+            subscribe: true,
+        };
+        send_ctrl(&mut v1_tx, &watch(0)).await;
+        assert!(matches!(
+            recv_ctrl(&mut v1_rx).await,
+            ServerMsg::WatchRejected {
+                streamer_id,
+                share_id: 0,
+                ..
+            } if streamer_id == host_id
+        ));
+        send_ctrl(&mut host_tx, &presence(7)).await;
+        assert!(matches!(recv_ctrl(&mut v1_rx).await, ServerMsg::PeerUpdated(p) if p.share_id == 7));
+
+        assert!(matches!(recv_ctrl(&mut bad_rx).await, ServerMsg::PeerJoined(_)));
+        assert!(matches!(recv_ctrl(&mut bad_rx).await, ServerMsg::PeerUpdated(_)));
+        send_ctrl(&mut bad_tx, &watch(7)).await;
+        assert!(matches!(
+            recv_ctrl(&mut bad_rx).await,
+            ServerMsg::WatchRejected {
+                streamer_id,
+                share_id: 7,
+                message,
+            } if streamer_id == host_id && message.contains("编码")
+        ));
+
+        // Viewer 1 subscribes -> negotiated codec is AV1 + PLI requested.
+        send_ctrl(
+            &mut v1_tx,
+            &ClientMsg::Watch {
+                streamer_id: host_id,
+                share_id: 7,
+                subscribe: true,
+            },
+        )
+        .await;
+        assert_eq!(
+            recv_ctrl(&mut host_rx).await,
+            ServerMsg::WatchersChanged {
+                share_id: 7,
+                count: 1,
+                negotiated_codec: Some(VideoCodec::Av1),
+            }
+        );
+        assert_eq!(
+            recv_ctrl(&mut host_rx).await,
+            ServerMsg::RequestKeyframe { share_id: 7 }
+        );
+
+        // Viewer 2 joins (H.264 only) and does NOT watch yet.
+        let c_v2 = connect_client(server.local_addr(), server.cert_sha256()).await;
+        let (mut v2_tx, mut v2_rx) = c_v2.open_bi().await.unwrap();
+        send_ctrl(
+            &mut v2_tx,
+            &ClientMsg::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                room: "test-room".into(),
+                room_secret: "pw".into(),
+                display_name: "Viewer2".into(),
+                encode_codecs: vec![VideoCodec::H264],
+                decode_codecs: vec![VideoCodec::H264],
+            },
+        )
+        .await;
+        assert!(matches!(recv_ctrl(&mut v2_rx).await, ServerMsg::Welcome { .. }));
+        assert!(matches!(recv_ctrl(&mut host_rx).await, ServerMsg::PeerJoined(_)));
+
+        // 3. Broadcaster sends a GOP stream -> Viewer 1 receives it; Viewer 2 does not.
+        let mut gop_send = c_host.open_uni().await.unwrap();
+        let gop_hdr = GopHeader {
+            streamer_id: 0,
+            gop_id: 1,
+            share_id: 7,
+            color_flags: loopcast_proto::COLOR_BT709,
+            codec: VideoCodec::Av1,
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            flags: 0,
+        };
+        gop_send.write_all(&gop_hdr.encode()).await.unwrap();
+        let payload = b"fake-av1-keyframe";
+        let frame_hdr = VideoFrameHeader {
+            timestamp_us: 1000,
+            flags: loopcast_proto::FRAME_FLAG_KEYFRAME,
+            payload_len: payload.len() as u32,
+        };
+        gop_send.write_all(&frame_hdr.encode()).await.unwrap();
+        gop_send.write_all(payload).await.unwrap();
+        gop_send.finish().unwrap();
+
+        let mut v1_gop = tokio::time::timeout(Duration::from_secs(3), c_v1.accept_uni())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut got_hdr = [0u8; GOP_HEADER_LEN];
+        v1_gop.read_exact(&mut got_hdr).await.unwrap();
+        let decoded_gop = GopHeader::decode(&got_hdr).unwrap();
+        assert_eq!(decoded_gop.streamer_id, host_id);
+        assert_eq!(decoded_gop.codec, VideoCodec::Av1);
+        let mut got_fhdr = [0u8; VIDEO_FRAME_HEADER_LEN];
+        v1_gop.read_exact(&mut got_fhdr).await.unwrap();
+        let decoded_frame = VideoFrameHeader::decode(&got_fhdr).unwrap();
+        let mut got_payload = vec![0u8; decoded_frame.payload_len as usize];
+        v1_gop.read_exact(&mut got_payload).await.unwrap();
+        assert_eq!(got_payload, payload);
+
+        // Screen audio goes ONLY to subscribed viewer1; voice goes to both.
+        let screen_audio = AudioDatagram {
+            header: loopcast_proto::AudioDatagramHeader {
+                kind: AudioKind::ScreenAudio,
+                codec: loopcast_proto::AudioCodec::Opus,
+                channels: 2,
+                sender_id: 0,
+                seq: 1,
+                share_id: 7,
+                timestamp_ms: 10,
+            },
+            payload: Bytes::from_static(b"game-sfx"),
+        };
+        c_host.send_datagram(screen_audio.encode().unwrap()).unwrap();
+        let v1_dgram = tokio::time::timeout(Duration::from_secs(2), c_v1.read_datagram())
+            .await
+            .unwrap()
+            .unwrap();
+        let decoded_sa = AudioDatagram::decode(v1_dgram).unwrap();
+        assert_eq!(decoded_sa.header.sender_id, host_id);
+        assert_eq!(decoded_sa.header.kind, AudioKind::ScreenAudio);
+
+        let voice = AudioDatagram {
+            header: loopcast_proto::AudioDatagramHeader {
+                kind: AudioKind::Voice,
+                codec: loopcast_proto::AudioCodec::Opus,
+                channels: 1,
+                sender_id: 0,
+                seq: 2,
+                share_id: 0,
+                timestamp_ms: 20,
+            },
+            payload: Bytes::from_static(b"hello-mic"),
+        };
+        c_host.send_datagram(voice.encode().unwrap()).unwrap();
+        let v2_dgram = tokio::time::timeout(Duration::from_secs(2), c_v2.read_datagram())
+            .await
+            .unwrap()
+            .unwrap();
+        let decoded_v2 = AudioDatagram::decode(v2_dgram).unwrap();
+        // Viewer 2 did NOT receive screen_audio, only voice!
+        assert_eq!(decoded_v2.header.kind, AudioKind::Voice);
+        assert_eq!(decoded_v2.header.sender_id, host_id);
+
+        // 4. Viewer 2 subscribes -> negotiated codec dynamically drops to H.264!
+        send_ctrl(
+            &mut v2_tx,
+            &ClientMsg::Watch {
+                streamer_id: host_id,
+                share_id: 7,
+                subscribe: true,
+            },
+        )
+        .await;
+        // Skip any periodic BitrateFeedback messages emitted by the 250 ms sampler.
+        let watchers_msg = loop {
+            match recv_ctrl(&mut host_rx).await {
+                ServerMsg::BitrateFeedback { .. } => continue,
+                other => break other,
+            }
+        };
+        assert_eq!(
+            watchers_msg,
+            ServerMsg::WatchersChanged {
+                share_id: 7,
+                count: 2,
+                negotiated_codec: Some(VideoCodec::H264),
+            }
+        );
+        let pli_msg = loop {
+            match recv_ctrl(&mut host_rx).await {
+                ServerMsg::BitrateFeedback { .. } => continue,
+                other => break other,
+            }
+        };
+        assert_eq!(pli_msg, ServerMsg::RequestKeyframe { share_id: 7 });
+
+        send_ctrl(&mut host_tx, &presence(8)).await;
+        loop {
+            match recv_ctrl(&mut host_rx).await {
+                ServerMsg::BitrateFeedback { .. } => continue,
+                ServerMsg::WatchersChanged {
+                    share_id: 7,
+                    count: 0,
+                    negotiated_codec: None,
+                } => break,
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        assert!(matches!(recv_ctrl(&mut v2_rx).await, ServerMsg::PeerUpdated(p) if p.share_id == 8));
+        send_ctrl(&mut v2_tx, &watch(7)).await;
+        assert!(matches!(
+            recv_ctrl(&mut v2_rx).await,
+            ServerMsg::WatchRejected {
+                streamer_id,
+                share_id: 7,
+                ..
+            } if streamer_id == host_id
+        ));
+        // v3 strictly requires exact nonzero share_id; 0 is never a wildcard.
+        send_ctrl(&mut v2_tx, &watch(0)).await;
+        assert!(matches!(
+            recv_ctrl(&mut v2_rx).await,
+            ServerMsg::WatchRejected {
+                streamer_id,
+                share_id: 0,
+                ..
+            } if streamer_id == host_id
+        ));
+        send_ctrl(&mut v2_tx, &watch(8)).await;
+        assert!(matches!(
+            recv_ctrl(&mut host_rx).await,
+            ServerMsg::WatchersChanged {
+                share_id: 8,
+                count: 1,
+                ..
+            }
+        ));
+        assert_eq!(
+            recv_ctrl(&mut host_rx).await,
+            ServerMsg::RequestKeyframe { share_id: 8 }
+        );
+        c_host.send_datagram(screen_audio.encode().unwrap()).unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), c_v2.read_datagram())
+                .await
+                .is_err()
+        );
+        // A delayed GOP for the previous share must never create a viewer stream,
+        // even if it uses the newly negotiated codec and a higher GOP number.
+        let mut stale = c_host.open_uni().await.unwrap();
+        stale
+            .write_all(
+                &GopHeader {
+                    codec: VideoCodec::H264,
+                    gop_id: 99,
+                    ..gop_hdr
+                }
+                .encode(),
+            )
+            .await
+            .unwrap();
+        let stopped = tokio::time::timeout(Duration::from_secs(2), stale.stopped())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stopped, Some(UNSUBSCRIBED_RESET_CODE.into()));
+
+        let mut live = c_host.open_uni().await.unwrap();
+        live.write_all(
+            &GopHeader {
+                share_id: 8,
+                codec: VideoCodec::H264,
+                ..gop_hdr
+            }
+            .encode(),
+        )
+        .await
+        .unwrap();
+        let mut forwarded = tokio::time::timeout(Duration::from_secs(2), c_v2.accept_uni())
+            .await
+            .unwrap()
+            .unwrap();
+        forwarded.read_exact(&mut got_hdr).await.unwrap();
+        assert_eq!(GopHeader::decode(&got_hdr).unwrap().share_id, 8);
+        send_ctrl(&mut host_tx, &presence(0)).await;
+        loop {
+            match recv_ctrl(&mut host_rx).await {
+                ServerMsg::BitrateFeedback { .. } => continue,
+                ServerMsg::WatchersChanged {
+                    share_id: 8,
+                    count: 0,
+                    negotiated_codec: None,
+                } => break,
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        let reset = tokio::time::timeout(Duration::from_secs(2), forwarded.read_chunk(1, true))
+            .await
+            .unwrap();
+        assert!(matches!(reset, Err(quinn::ReadError::Reset(code)) if code == UNSUBSCRIBED_RESET_CODE.into()));
+        server.close();
+    }
+
+    #[test]
+    fn stop_clears_only_that_streamers_feedback_pli_and_queue_state() {
+        let mut room = Room::default();
+        let (cancel, mut cancelled) = tokio::sync::oneshot::channel();
+        room.viewer_gops.insert(
+            (1, 2),
+            ViewerGopSlot {
+                share_id: 9,
+                gop_id: 1,
+                cancel,
+            },
+        );
+        room.watchers.insert(1, HashSet::from([2]));
+        room.feedback.insert((1, 2), (500_000, 0, 1));
+        room.feedback.insert((2, 1), (800_000, 0, 1));
+        room.slow_ticks.insert((1, 2), 4);
+        room.last_overflow_pli.insert(1, Instant::now());
+        room.clear_share(1);
+        assert_eq!(cancelled.try_recv().unwrap(), UNSUBSCRIBED_RESET_CODE);
+        assert!(room.watchers.is_empty() && room.viewer_gops.is_empty());
+        assert_eq!(room.feedback, HashMap::from([((2, 1), (800_000, 0, 1))]));
+        assert!(room.last_overflow_pli.is_empty() && room.slow_ticks.is_empty());
+    }
+
+    #[test]
+    fn samples_once_per_viewer_and_divides_budget_across_streams() {
+        let watchers = HashMap::from([(1, HashSet::from([3, 4])), (2, HashSet::from([3]))]);
+        let mut calls = HashSet::new();
+        let samples = viewer_budgets(&watchers, |vid| {
+            assert!(calls.insert(vid));
+            Some(Budget {
+                bps: 8_000_000,
+                loss_ppm: 10_000,
+                rtt_ms: 30,
+            })
+        });
+        assert_eq!(samples[&3].bps, 4_000_000);
+        assert_eq!(samples[&4].bps, 8_000_000);
+        assert_eq!(samples[&3].loss_ppm, 10_000);
+    }
+
+    #[test]
+    fn isolates_only_persistent_outliers_with_two_healthy_viewers() {
+        let mut slow = HashMap::new();
+        let healthy = Budget {
+            bps: 8_000_000,
+            loss_ppm: 0,
+            rtt_ms: 30,
+        };
+        let poor = Budget {
+            bps: 1_000_000,
+            loss_ppm: 100_000,
+            rtt_ms: 300,
+        };
+        let budgets = vec![(1, healthy), (2, healthy), (3, poor)];
+        for _ in 0..3 {
+            assert_eq!(aggregate(9, budgets.clone(), &mut slow), Some(poor));
+        }
+        assert_eq!(aggregate(9, budgets, &mut slow), Some(healthy));
+        assert_eq!(aggregate(9, vec![(1, healthy), (3, poor)], &mut slow), Some(poor));
+    }
+}

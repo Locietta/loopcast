@@ -12,7 +12,7 @@ use gpui_kit::*;
 use loopcast_core::room::ParticipantInfo;
 
 use super::LoopcastApp;
-use super::widgets::{avatar, quality_icon, quality_text, small_icon, status_icons};
+use super::widgets::{avatar, small_icon, status_icons};
 
 pub const SIDEBAR_W: f32 = 240.;
 pub const RAIL_W: f32 = 64.;
@@ -104,22 +104,14 @@ impl LoopcastApp {
                 .gap_3()
                 .child(
                     h_flex().gap_2().items_center().child(avatar(&p, px(28.), cx)).child(
-                        v_flex()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .overflow_hidden()
-                                    .text_ellipsis()
-                                    .whitespace_nowrap()
-                                    .child(p.name.clone()),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(t.muted_foreground)
-                                    .child(p.route.unwrap_or_else(|| quality_text(p.quality))),
-                            ),
+                        v_flex().min_w_0().child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .whitespace_nowrap()
+                                .child(p.name.clone()),
+                        ),
                     ),
                 )
                 .children(switch)
@@ -217,14 +209,7 @@ impl LoopcastApp {
                                 p.name.clone()
                             }),
                     )
-                    .when(p.watching_me, |row| {
-                        row.child(div().text_xs().text_color(t.foreground).child("观看中"))
-                    })
-                    .when_some(p.route.filter(|_| !p.is_local), |row, label| {
-                        row.child(div().text_xs().text_color(t.muted_foreground).child(label))
-                    })
-                    .child(status_icons(p, true, cx))
-                    .children(quality_icon(p.quality, cx));
+                    .child(status_icons(p, true, cx));
                 ListItem::new(key("participant")).py_1().px_1().rounded_md().child(row)
             };
             list = list.child(if p.is_local {

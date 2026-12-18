@@ -1,25 +1,33 @@
 [package]
 name = "loopcast-core"
-description = "Windows screen/window + per-process audio capture, hardware H.264 encoding, and LiveKit publishing"
+description = "Windows screen/window + per-process audio capture, hardware video encoding, and QUIC rooms"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+loopcast-proto.workspace = true
 anyhow.workspace = true
+bytes.workspace = true
 log.workspace = true
 serde.workspace = true
-tokio = { workspace = true, features = ["net", "io-util", "process"] }
-futures-util = "0.3"
-reqwest.workspace = true
-livekit.workspace = true
+tokio = { workspace = true, features = ["net", "io-util"] }
+quinn.workspace = true
+rustls.workspace = true
+rustls-native-certs.workspace = true
+rusty-opus.workspace = true
+sonora.workspace = true
+sonora-common-audio.workspace = true
 wasapi.workspace = true
-windows = { workspace = true, features = ["Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock"] }
-parking_lot = "0.12"
+windows.workspace = true
+parking_lot.workspace = true
 rtrb = "0.3"
 dirs = "6"
 tempfile = "3"
 toml = "1"
-ring = "0.17"
-serde_json = "1"
+ring.workspace = true
+zeroize = "1"
+
+[dev-dependencies]
+rcgen.workspace = true

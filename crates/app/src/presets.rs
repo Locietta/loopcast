@@ -8,7 +8,7 @@ use loopcast_core::video::VideoOptions;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Preset {
-    /// Stored in `ShareSettings::profile`.
+    /// Stored in `ShareSettings::preset`.
     pub key: &'static str,
     pub title: &'static str,
     pub max_width: u32,
@@ -17,7 +17,7 @@ pub struct Preset {
     pub mbps: f32,
 }
 
-pub const PRESETS: [Preset; 5] = [
+pub const PRESETS: [Preset; 8] = [
     Preset {
         key: "720p30",
         title: "720p 30 帧",
@@ -51,17 +51,70 @@ pub const PRESETS: [Preset; 5] = [
         mbps: 8.0,
     },
     Preset {
-        key: "source",
-        title: "原始分辨率（最高 1440p 60 帧）",
+        key: "1440p30",
+        title: "1440p 30 帧",
+        max_width: 2560,
+        max_height: 1440,
+        fps: 30,
+        mbps: 9.0,
+    },
+    Preset {
+        key: "1440p60",
+        title: "1440p 60 帧",
         max_width: 2560,
         max_height: 1440,
         fps: 60,
         mbps: 14.0,
     },
+    Preset {
+        key: "source30",
+        title: "原始分辨率 30 帧",
+        max_width: 4096,
+        max_height: 4096,
+        fps: 30,
+        mbps: 14.0,
+    },
+    Preset {
+        key: "source60",
+        title: "原始分辨率 60 帧",
+        max_width: 4096,
+        max_height: 4096,
+        fps: 60,
+        mbps: 20.0,
+    },
 ];
 
 pub fn preset_index(key: &str) -> usize {
+    let key = match key {
+        "source" => "source60",
+        other => other,
+    };
     PRESETS.iter().position(|p| p.key == key).unwrap_or(2)
+}
+
+pub const RESOLUTIONS: [&str; 4] = ["720p", "1080p", "1440p", "原始分辨率"];
+pub const FRAME_RATES: [u32; 2] = [30, 60];
+
+// Core profiles are ordered by resolution, then by frame rate.
+pub fn preset_for(resolution: usize, frame_rate: usize) -> &'static Preset {
+    &PRESETS[resolution * FRAME_RATES.len() + frame_rate]
+}
+
+pub fn bitrate_cap(preset: &Preset, manual: Option<f32>) -> f32 {
+    manual
+        .filter(|m| m.is_finite() && *m > 0.1)
+        .unwrap_or(preset.mbps)
+        .clamp(0.5, 50.)
+}
+
+pub fn bitrate_summary(preset: &Preset, manual: Option<f32>) -> String {
+    let cap = bitrate_cap(preset, manual);
+    let source = if manual.is_some_and(|m| m.is_finite() && m > 0.1) {
+        "手动设置"
+    } else {
+        "自动"
+    };
+    format!("码率上限 {cap} Mbps（{source}）")
 }
 
 pub const AUDIO_CHOICES: [(ShareAudio, &str); 3] = [
@@ -104,14 +157,10 @@ pub fn share_options(
     source: &PickedSource,
     preset: &Preset,
     bitrate_mbps: Option<f32>,
-    encoder: Option<usize>,
     cursor: bool,
     audio: ShareAudio,
 ) -> ShareOptions {
-    let mbps = bitrate_mbps
-        .filter(|m| *m > 0.1)
-        .unwrap_or(preset.mbps)
-        .clamp(0.5, 50.0);
+    let mbps = bitrate_cap(preset, bitrate_mbps);
     let max = (mbps * 1_000_000.0) as u32;
     ShareOptions {
         video: VideoOptions {
@@ -122,17 +171,32 @@ pub fn share_options(
             max_bitrate_bps: max,
             min_bitrate_bps: 300_000.min(max),
             cursor,
-            encoder,
+            encoder: None,
         },
+        // The QUIC sender encodes screen audio as 96 kbps Opus.
         audio: audio_target(audio, source, std::process::id()),
-        audio_bitrate_bps: 128_000,
-        p2p_upload_bps: 12_000_000,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resolution_and_rate_round_trip_all_profiles() {
+        for (row, resolution) in RESOLUTIONS.iter().enumerate() {
+            for (rate, fps) in FRAME_RATES.iter().enumerate() {
+                let preset = preset_for(row, rate);
+                let prefix = if row == 3 { "source" } else { resolution };
+                assert_eq!(preset.key, format!("{prefix}{fps}"));
+                let index = preset_index(preset.key);
+                assert_eq!((index / 2, index % 2), (row, rate));
+                assert_eq!(preset.fps, *fps);
+                assert_eq!(bitrate_cap(preset, None), preset.mbps);
+                assert_eq!(bitrate_summary(preset, Some(12.5)), "码率上限 12.5 Mbps（手动设置）");
+            }
+        }
+    }
 
     #[test]
     fn audio_targets() {
@@ -174,14 +238,17 @@ mod tests {
             pid: None,
         };
         let p = &PRESETS[preset_index("720p60")];
-        let o = share_options(&src, p, None, Some(1), false, ShareAudio::None);
+        let o = share_options(&src, p, None, false, ShareAudio::None);
         assert_eq!((o.video.max_width, o.video.fps), (1280, 60));
         assert_eq!(o.video.max_bitrate_bps, 6_000_000);
-        assert_eq!(o.video.encoder, Some(1));
+        assert_eq!(o.video.encoder, None);
         assert!(!o.video.cursor && o.audio.is_none());
-        let o = share_options(&src, p, Some(12.0), None, true, ShareAudio::System);
+        let o = share_options(&src, p, Some(12.0), true, ShareAudio::System);
         assert_eq!(o.video.max_bitrate_bps, 12_000_000);
+        assert_eq!(PRESETS[2].key, "1080p30");
         assert_eq!(preset_index("bogus"), preset_index("1080p30"));
+        assert_eq!(preset_index("source"), preset_index("source60"));
+        assert_eq!(PRESETS[preset_index("source")].key, "source60");
     }
 }
 
@@ -192,11 +259,14 @@ mod preset_tests {
 
     #[test]
     fn presets_match_core_profiles() {
-        for p in PRESETS {
+        assert_eq!(PRESETS.len(), Profile::ALL.len());
+        for (p, expected) in PRESETS.iter().zip(Profile::ALL.iter()) {
             let profile = Profile::parse(p.key).expect("preset key is a core profile label");
+            assert_eq!(profile, *expected, "{}", p.key);
             let (w, h, fps, bps) = profile.params();
             assert_eq!((p.max_width, p.max_height, p.fps), (w, h, fps), "{}", p.key);
             assert_eq!((p.mbps * 1_000_000.0) as u32, bps, "{}", p.key);
         }
+        assert_eq!(Profile::parse("source"), Some(Profile::Source60));
     }
 }

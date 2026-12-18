@@ -12,7 +12,6 @@ if ($test) {
     if ($Options[0] -eq 'app') {
         $target = 'loopcast'
         $build += '-p','loopcast','--bin','loopcast'
-        if ($Options[1] -match '(^|::)native_mesh$') { $env:LOOPCAST_DEV_PROFILE = 'p2p-smoke' }
     } else {
         $target = 'loopcast_core'
         $build += '-p','loopcast-core','--lib'
@@ -23,7 +22,8 @@ if ($test) {
     $runArgs = $Options
     if ($Task -eq 'example') {
         $target = $Options[0]
-        if ($target -notin 'viewer','room_probe','dialogs','shell_demo') { throw 'Specify a Loopcast app example' }
+        $examples = (Get-ChildItem -LiteralPath "$PSScriptRoot/../crates/app/examples" -Filter *.rs -File).BaseName
+        if ($target -notin $examples) { throw "Specify a Loopcast app example: $($examples -join ', ')" }
         $build += '-p','loopcast','--example',$target
         $runArgs = @($Options | Select-Object -Skip 1)
         if ($target -eq 'dialogs') { $env:LOOPCAST_DEV_PROFILE = 'dialogs' }

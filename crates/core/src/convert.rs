@@ -3,12 +3,19 @@
 use std::mem::ManuallyDrop;
 
 use anyhow::{Context, Result};
-use windows::Win32::Foundation::RECT;
+use windows::Win32::Foundation::{CloseHandle, HANDLE, RECT, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P601, DXGI_FORMAT,
-    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
+    DXGI_ALPHA_MODE_IGNORE, DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
+    DXGI_COLOR_SPACE_TYPE, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709, DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM,
+    DXGI_FORMAT_NV12, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
 };
+use windows::Win32::Graphics::Dxgi::{
+    DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_PRESENT, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
+    DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+    DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice, IDXGIFactory2, IDXGISwapChain1, IDXGISwapChain2,
+};
+use windows::Win32::System::Threading::WaitForSingleObject;
 use windows::core::Interface;
 
 use crate::gpu::Gpu;
@@ -21,26 +28,202 @@ pub fn fit_size(src: (u32, u32), max: (u32, u32)) -> (u32, u32) {
     (even(sw * scale), even(sh * scale))
 }
 
+#[derive(Debug)]
+pub(crate) struct InputViewRejected;
+impl std::fmt::Display for InputViewRejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("video processor rejected texture input view")
+    }
+}
+
+pub(crate) fn device_lost(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<windows::core::Error>()
+        .is_some_and(|e| matches!(e.code(), DXGI_ERROR_DEVICE_REMOVED | DXGI_ERROR_DEVICE_RESET))
+}
+
+fn color_space(format: DXGI_FORMAT) -> DXGI_COLOR_SPACE_TYPE {
+    match format {
+        DXGI_FORMAT_NV12 => DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
+        DXGI_FORMAT_R16G16B16A16_FLOAT => DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709,
+        _ => DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
+    }
+}
+
+// Some D3D11 video processors (including RTX 40-series drivers) reject
+// scRGB input views. Use a GPU-only shoulder curve before the SDR processor
+// on those devices. Preserve neutral colors by scaling all channels together.
+const TONEMAP: &str = r#"
+Texture2D<float4> source : register(t0);
+RWTexture2D<float4> target : register(u0);
+[numthreads(8,8,1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    uint width, height;
+    target.GetDimensions(width, height);
+    if (id.x >= width || id.y >= height) return;
+    float3 rgb = max(source.Load(int3(id.xy,0)).rgb, 0.0);
+    float peak = max(rgb.r, max(rgb.g, rgb.b));
+    // Preserve shadows and midtones. Compress highlights above 40 nits
+    // smoothly into the remaining half of the linear SDR range.
+    float excess = max(peak - 0.5, 0.0);
+    if (peak > 0.5) rgb *= (0.5 + 0.5 * excess / (0.5 + excess)) / peak;
+    target[id.xy] = float4(pow(saturate(rgb), 1.0 / 2.2), 1.0);
+}
+"#;
+
+struct ToneMapper {
+    shader: ID3D11ComputeShader,
+    context: ID3D11DeviceContext,
+    output: ID3D11Texture2D,
+    view: ID3D11UnorderedAccessView,
+    scratch: Option<ID3D11Texture2D>,
+}
+
+impl ToneMapper {
+    fn new(gpu: &Gpu, size: (u32, u32)) -> Result<Self> {
+        use std::ffi::c_void;
+        use windows::Win32::Graphics::Direct3D::ID3DBlob;
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
+        #[link(name = "d3dcompiler_47", kind = "raw-dylib")]
+        unsafe extern "system" {
+            fn D3DCompile(
+                src: *const u8,
+                len: usize,
+                name: *const i8,
+                defines: *const c_void,
+                include: *mut c_void,
+                entry: *const i8,
+                target: *const i8,
+                flags: u32,
+                flags2: u32,
+                code: *mut *mut c_void,
+                errors: *mut *mut c_void,
+            ) -> windows::core::HRESULT;
+        }
+        unsafe {
+            let mut raw = std::ptr::null_mut();
+            D3DCompile(
+                TONEMAP.as_ptr(),
+                TONEMAP.len(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                c"main".as_ptr(),
+                c"cs_5_0".as_ptr(),
+                0,
+                0,
+                &mut raw,
+                std::ptr::null_mut(),
+            )
+            .ok()
+            .context("compile scRGB tone mapper")?;
+            let code = ID3DBlob::from_raw(raw);
+            let bytes = std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
+            let mut shader = None;
+            gpu.device.CreateComputeShader(bytes, None, Some(&mut shader))?;
+            let mut context = None;
+            gpu.device.CreateDeferredContext(0, Some(&mut context))?;
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: size.0,
+                Height: size.1,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                BindFlags: (D3D11_BIND_UNORDERED_ACCESS.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+                ..Default::default()
+            };
+            let mut texture = None;
+            gpu.device.CreateTexture2D(&desc, None, Some(&mut texture))?;
+            let output = texture.context("tone mapping output")?;
+            let mut view = None;
+            gpu.device.CreateUnorderedAccessView(&output, None, Some(&mut view))?;
+            Ok(Self {
+                shader: shader.unwrap(),
+                context: context.unwrap(),
+                output,
+                view: view.unwrap(),
+                scratch: None,
+            })
+        }
+    }
+
+    fn map(&mut self, gpu: &Gpu, input: &ID3D11Texture2D, desc: D3D11_TEXTURE2D_DESC) -> Result<ID3D11Texture2D> {
+        unsafe {
+            let source = if desc.BindFlags & D3D11_BIND_SHADER_RESOURCE.0 as u32 == 0 {
+                if self.scratch.is_none() {
+                    let scratch = D3D11_TEXTURE2D_DESC {
+                        BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                        MiscFlags: 0,
+                        ..desc
+                    };
+                    gpu.device.CreateTexture2D(&scratch, None, Some(&mut self.scratch))?;
+                }
+                let copy = self.scratch.as_ref().unwrap();
+                self.context.CopyResource(copy, input);
+                copy
+            } else {
+                input
+            };
+            let mut srv = None;
+            gpu.device.CreateShaderResourceView(source, None, Some(&mut srv))?;
+            self.context.CSSetShader(&self.shader, None);
+            self.context.CSSetShaderResources(0, Some(&[srv]));
+            self.context
+                .CSSetUnorderedAccessViews(0, 1, Some(&Some(self.view.clone())), None);
+            self.context
+                .Dispatch(desc.Width.div_ceil(8), desc.Height.div_ceil(8), 1);
+            let mut commands = None;
+            self.context.FinishCommandList(false, Some(&mut commands))?;
+            gpu.context.ExecuteCommandList(commands.as_ref().unwrap(), true);
+            Ok(self.output.clone())
+        }
+    }
+}
+
+fn supports_scrgb(enumerator: &ID3D11VideoProcessorEnumerator, format: DXGI_FORMAT) -> bool {
+    enumerator
+        .cast::<ID3D11VideoProcessorEnumerator1>()
+        .and_then(|e| unsafe {
+            e.CheckVideoProcessorFormatConversion(
+                DXGI_FORMAT_R16G16B16A16_FLOAT,
+                DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709,
+                format,
+                color_space(format),
+            )
+        })
+        .is_ok_and(|supported| supported.as_bool())
+}
+
 pub struct Converter {
     gpu: Gpu,
     vdev: ID3D11VideoDevice,
     vctx: ID3D11VideoContext,
     enumerator: ID3D11VideoProcessorEnumerator,
     processor: ID3D11VideoProcessor,
+    tone_mapper: Option<ToneMapper>,
     input_size: (u32, u32),
     pub out_width: u32,
     pub out_height: u32,
     outputs: Vec<(ID3D11Texture2D, ID3D11VideoProcessorOutputView)>,
     next: usize,
+    input_format: DXGI_FORMAT,
     format: DXGI_FORMAT,
 }
 
 impl Converter {
     pub fn new(gpu: &Gpu, input: (u32, u32), output: (u32, u32), ring: usize) -> Result<Self> {
-        Self::with_format(gpu, input, output, ring, DXGI_FORMAT_NV12)
+        Self::with_formats(gpu, input, output, ring, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12)
     }
 
-    fn with_format(gpu: &Gpu, input: (u32, u32), output: (u32, u32), ring: usize, format: DXGI_FORMAT) -> Result<Self> {
+    fn with_formats(
+        gpu: &Gpu,
+        input: (u32, u32),
+        output: (u32, u32),
+        ring: usize,
+        input_format: DXGI_FORMAT,
+        format: DXGI_FORMAT,
+    ) -> Result<Self> {
         let vdev: ID3D11VideoDevice = gpu.device.cast().context("no ID3D11VideoDevice")?;
         let vctx: ID3D11VideoContext = gpu.context.cast()?;
         let (enumerator, processor) = Self::make_processor(&vdev, input, output)?;
@@ -72,7 +255,13 @@ impl Converter {
             unsafe { vdev.CreateVideoProcessorOutputView(&tex, &enumerator, &ov_desc, Some(&mut ov)) }?;
             outputs.push((tex, ov.unwrap()));
         }
+        let tone_mapper = if input_format == DXGI_FORMAT_R16G16B16A16_FLOAT && !supports_scrgb(&enumerator, format) {
+            Some(ToneMapper::new(gpu, input)?)
+        } else {
+            None
+        };
         let mut c = Self {
+            tone_mapper,
             gpu: gpu.clone(),
             vdev,
             vctx,
@@ -83,6 +272,7 @@ impl Converter {
             out_height: output.1,
             outputs,
             next: 0,
+            input_format,
             format,
         };
         c.configure();
@@ -120,16 +310,17 @@ impl Converter {
     fn configure(&mut self) {
         unsafe {
             let vp = &self.processor;
-            // WebRTC's own capture path produces BT.601 limited range and encoders
-            // do not always write VUI, so match what browsers assume.
             if let Ok(vctx1) = self.vctx.cast::<ID3D11VideoContext1>() {
-                vctx1.VideoProcessorSetStreamColorSpace1(vp, 0, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
-                let output_space = if self.format == DXGI_FORMAT_NV12 {
-                    DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P601
-                } else {
-                    DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
-                };
-                vctx1.VideoProcessorSetOutputColorSpace1(vp, output_space);
+                vctx1.VideoProcessorSetStreamColorSpace1(
+                    vp,
+                    0,
+                    if self.tone_mapper.is_some() {
+                        DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
+                    } else {
+                        color_space(self.input_format)
+                    },
+                );
+                vctx1.VideoProcessorSetOutputColorSpace1(vp, color_space(self.format));
             }
             self.vctx
                 .VideoProcessorSetStreamFrameFormat(vp, 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
@@ -151,21 +342,42 @@ impl Converter {
     /// Converts the `content` region of `input` into the next NV12 ring texture,
     /// letterboxed to keep the aspect ratio.
     pub fn convert(&mut self, input: &ID3D11Texture2D, content: (u32, u32)) -> Result<ID3D11Texture2D> {
+        self.convert_slice(input, content, 0)
+    }
+
+    pub(crate) fn select_free_output(&mut self, encoder: &crate::encoder::HardwareEncoder) -> bool {
+        for _ in 0..self.outputs.len() {
+            if !encoder.in_use(&self.outputs[self.next].0) {
+                return true;
+            }
+            self.next = (self.next + 1) % self.outputs.len();
+        }
+        false
+    }
+
+    fn convert_slice(&mut self, input: &ID3D11Texture2D, content: (u32, u32), slice: u32) -> Result<ID3D11Texture2D> {
         let mut in_desc = D3D11_TEXTURE2D_DESC::default();
         unsafe { input.GetDesc(&mut in_desc) };
         let tex_size = (in_desc.Width, in_desc.Height);
-        if tex_size != self.input_size {
+        if tex_size != self.input_size || in_desc.Format != self.input_format {
             // The source was resized. Output views are tied to the enumerator,
             // so rebuild everything; the output size (encoder size) stays fixed.
             let ring = self.outputs.len();
-            *self = Self::with_format(
+            *self = Self::with_formats(
                 &self.gpu,
                 tex_size,
                 (self.out_width, self.out_height),
                 ring,
+                in_desc.Format,
                 self.format,
             )?;
         }
+        let mapped = self
+            .tone_mapper
+            .as_mut()
+            .map(|m| m.map(&self.gpu, input, in_desc))
+            .transpose()?;
+        let input = mapped.as_ref().unwrap_or(input);
         let cw = content.0.min(tex_size.0);
         let ch = content.1.min(tex_size.1);
         let bounds = (self.out_width, self.out_height);
@@ -183,7 +395,7 @@ impl Converter {
             Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
                 Texture2D: D3D11_TEX2D_VPIV {
                     MipSlice: 0,
-                    ArraySlice: 0,
+                    ArraySlice: slice,
                 },
             },
         };
@@ -193,7 +405,19 @@ impl Converter {
             let mut iv = None;
             self.vdev
                 .CreateVideoProcessorInputView(input, &self.enumerator, &iv_desc, Some(&mut iv))
-                .context("input view")?;
+                .with_context(|| {
+                    format!(
+                        "input view ({}x{} fmt={:?} bind={:#x} usage={:?} array={} on {})",
+                        in_desc.Width,
+                        in_desc.Height,
+                        in_desc.Format,
+                        in_desc.BindFlags,
+                        in_desc.Usage,
+                        in_desc.ArraySize,
+                        self.gpu.name
+                    )
+                })
+                .context(InputViewRejected)?;
             let vp = &self.processor;
             let src = RECT {
                 left: 0,
@@ -249,7 +473,15 @@ pub(crate) struct BgraReadback {
 
 impl BgraReadback {
     pub fn new(gpu: &Gpu, input: (u32, u32), output: (u32, u32)) -> Result<Self> {
-        let converter = Converter::with_format(gpu, input, output, 1, DXGI_FORMAT_B8G8R8A8_UNORM)?;
+        Self::with_input_format(gpu, input, output, DXGI_FORMAT_B8G8R8A8_UNORM)
+    }
+
+    pub fn new_nv12(gpu: &Gpu, input: (u32, u32), output: (u32, u32)) -> Result<Self> {
+        Self::with_input_format(gpu, input, output, DXGI_FORMAT_NV12)
+    }
+
+    fn with_input_format(gpu: &Gpu, input: (u32, u32), output: (u32, u32), input_format: DXGI_FORMAT) -> Result<Self> {
+        let converter = Converter::with_formats(gpu, input, output, 1, input_format, DXGI_FORMAT_B8G8R8A8_UNORM)?;
         let desc = D3D11_TEXTURE2D_DESC {
             Width: output.0,
             Height: output.1,
@@ -270,11 +502,31 @@ impl BgraReadback {
         })
     }
 
+    pub fn output_size(&self) -> (u32, u32) {
+        (self.converter.out_width, self.converter.out_height)
+    }
+
     pub fn submit(&mut self, frame: &crate::capture::Frame, timestamp_us: i64) -> Result<()> {
+        self.submit_texture(
+            &frame.texture,
+            (frame.content_width, frame.content_height),
+            timestamp_us,
+        )
+    }
+
+    pub fn submit_texture(&mut self, texture: &ID3D11Texture2D, content: (u32, u32), timestamp_us: i64) -> Result<()> {
+        self.submit_slice(texture, content, timestamp_us, 0)
+    }
+
+    pub(crate) fn submit_slice(
+        &mut self,
+        texture: &ID3D11Texture2D,
+        content: (u32, u32),
+        timestamp_us: i64,
+        slice: u32,
+    ) -> Result<()> {
         if self.pending_time.is_none() {
-            let tex = self
-                .converter
-                .convert(&frame.texture, (frame.content_width, frame.content_height))?;
+            let tex = self.converter.convert_slice(texture, content, slice)?;
             unsafe { self.converter.gpu.context.CopyResource(&self.staging, &tex) };
             self.pending_time = Some(timestamp_us);
         }
@@ -313,5 +565,293 @@ impl BgraReadback {
             bgra,
             timestamp_us,
         }))
+    }
+}
+
+/// Zero-copy D3D11 DirectComposition presenter: converts decoded NV12 directly
+/// into an `IDXGISwapChain1` backbuffer via `ID3D11VideoProcessor` and calls
+/// `Present(0, 0)` with zero CPU readback or texture upload.
+pub struct DirectSwapChain {
+    gpu: Gpu,
+    vdev: ID3D11VideoDevice,
+    vctx: ID3D11VideoContext,
+    enumerator: ID3D11VideoProcessorEnumerator,
+    processor: ID3D11VideoProcessor,
+    tone_mapper: Option<ToneMapper>,
+    swap_chain: IDXGISwapChain1,
+    latency: HANDLE,
+    input_size: (u32, u32),
+    out_size: (u32, u32),
+    bound_surface_id: u64,
+    bound_visual_epoch: u64,
+}
+
+impl DirectSwapChain {
+    pub fn new(gpu: &Gpu, input_size: (u32, u32), out_size: (u32, u32)) -> Result<Self> {
+        let vdev: ID3D11VideoDevice = gpu.device.cast().context("no ID3D11VideoDevice")?;
+        let vctx: ID3D11VideoContext = gpu.context.cast()?;
+        let (enumerator, processor) = Converter::make_processor(&vdev, input_size, out_size)?;
+        let swap_chain = create_composition_swap_chain(gpu, out_size.0, out_size.1)?;
+        let chain2: IDXGISwapChain2 = swap_chain.cast()?;
+        unsafe { chain2.SetMaximumFrameLatency(1)? };
+        let latency = unsafe { chain2.GetFrameLatencyWaitableObject() };
+        anyhow::ensure!(!latency.is_invalid(), "invalid frame latency handle");
+        let presenter = Self {
+            tone_mapper: None,
+            latency,
+            gpu: gpu.clone(),
+            vdev,
+            vctx,
+            enumerator,
+            processor,
+            swap_chain,
+            input_size,
+            out_size,
+            bound_surface_id: 0,
+            bound_visual_epoch: 0,
+        };
+        presenter.configure_colors(DXGI_FORMAT_NV12);
+        Ok(presenter)
+    }
+
+    fn configure_colors(&self, format: DXGI_FORMAT) {
+        unsafe {
+            let vp = &self.processor;
+            if let Ok(vctx1) = self.vctx.cast::<ID3D11VideoContext1>() {
+                vctx1.VideoProcessorSetStreamColorSpace1(vp, 0, color_space(format));
+                vctx1.VideoProcessorSetOutputColorSpace1(vp, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
+            }
+            self.vctx
+                .VideoProcessorSetStreamFrameFormat(vp, 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
+            self.vctx.VideoProcessorSetStreamAutoProcessingMode(vp, 0, false);
+        }
+    }
+
+    /// Blits `nv12` (`content` visible region inside `tex_size`) directly into
+    /// the DirectComposition swap chain and presents immediately.
+    pub fn present_nv12(
+        &mut self,
+        nv12: &ID3D11Texture2D,
+        tex_size: (u32, u32),
+        content: (u32, u32),
+        surface: &crate::view::DirectSurface,
+    ) -> Result<()> {
+        self.present_slice(nv12, tex_size, content, 0, surface)
+    }
+
+    pub(crate) fn present_slice(
+        &mut self,
+        texture: &ID3D11Texture2D,
+        tex_size: (u32, u32),
+        content: (u32, u32),
+        slice: u32,
+        surface: &crate::view::DirectSurface,
+    ) -> Result<()> {
+        let out_size = (content.0.max(2), content.1.max(2));
+        if tex_size != self.input_size || out_size != self.out_size {
+            let (enumerator, processor) = Converter::make_processor(&self.vdev, tex_size, out_size)?;
+            if out_size != self.out_size {
+                unsafe {
+                    self.swap_chain.ResizeBuffers(
+                        2,
+                        out_size.0,
+                        out_size.1,
+                        DXGI_FORMAT_B8G8R8A8_UNORM,
+                        DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
+                    )
+                }
+                .context("resize composition swap chain")?;
+                self.out_size = out_size;
+            }
+            self.enumerator = enumerator;
+            self.processor = processor;
+            self.input_size = tex_size;
+            self.tone_mapper = None;
+        }
+
+        let sid = surface.id();
+        let epoch = surface.visual_epoch();
+        if sid != self.bound_surface_id || epoch != self.bound_visual_epoch {
+            surface.bind_swap_chain(&self.swap_chain)?;
+            self.bound_surface_id = sid;
+            self.bound_visual_epoch = epoch;
+        }
+
+        surface.set_source_size(self.out_size)?;
+        let mut desc = Default::default();
+        unsafe { texture.GetDesc(&mut desc) };
+        if desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT
+            && !supports_scrgb(&self.enumerator, DXGI_FORMAT_B8G8R8A8_UNORM)
+        {
+            if self.tone_mapper.is_none() {
+                self.tone_mapper = Some(ToneMapper::new(&self.gpu, tex_size)?)
+            }
+            let mapped = self.tone_mapper.as_mut().unwrap().map(&self.gpu, texture, desc)?;
+            self.blit_slice(&mapped, content, 0)
+        } else {
+            self.blit_slice(texture, content, slice)
+        }
+    }
+
+    /// Blits `nv12` directly into the swap chain and calls `Present(0, 0)`
+    /// (also usable standalone in GPU round-trip tests without a window visual).
+    pub fn blit_and_present(&self, nv12: &ID3D11Texture2D, content: (u32, u32)) -> Result<()> {
+        self.blit_slice(nv12, content, 0)
+    }
+
+    fn blit_slice(&self, texture: &ID3D11Texture2D, content: (u32, u32), slice: u32) -> Result<()> {
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { texture.GetDesc(&mut desc) };
+        self.configure_colors(desc.Format);
+        let backbuffer: ID3D11Texture2D = unsafe { self.swap_chain.GetBuffer(0) }.context("swap chain GetBuffer(0)")?;
+        let iv_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+            FourCC: 0,
+            ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
+                Texture2D: D3D11_TEX2D_VPIV {
+                    MipSlice: 0,
+                    ArraySlice: slice,
+                },
+            },
+        };
+        let mut iv = None;
+        unsafe {
+            self.vdev
+                .CreateVideoProcessorInputView(texture, &self.enumerator, &iv_desc, Some(&mut iv))
+        }
+        .context(InputViewRejected)?;
+        let iv = iv.unwrap();
+
+        let ov_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+            ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
+                Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 },
+            },
+        };
+        let mut ov = None;
+        unsafe {
+            self.vdev
+                .CreateVideoProcessorOutputView(&backbuffer, &self.enumerator, &ov_desc, Some(&mut ov))
+        }
+        .context("direct swap chain output view")?;
+        let ov = ov.unwrap();
+
+        let src = RECT {
+            left: 0,
+            top: 0,
+            right: content.0.min(self.input_size.0) as i32,
+            bottom: content.1.min(self.input_size.1) as i32,
+        };
+        let dst = RECT {
+            left: 0,
+            top: 0,
+            right: self.out_size.0 as i32,
+            bottom: self.out_size.1 as i32,
+        };
+        // Keep the wait bounded even while the window is occluded or detached.
+        match unsafe { WaitForSingleObject(self.latency, 8) } {
+            WAIT_OBJECT_0 => {}
+            WAIT_TIMEOUT => unsafe { self.gpu.device.GetDeviceRemovedReason()? },
+            _ => return Err(windows::core::Error::from_thread().into()),
+        }
+        let mut streams = [D3D11_VIDEO_PROCESSOR_STREAM {
+            Enable: true.into(),
+            pInputSurface: ManuallyDrop::new(Some(iv)),
+            ..Default::default()
+        }];
+        unsafe {
+            self.vctx
+                .VideoProcessorSetStreamSourceRect(&self.processor, 0, true, Some(&src));
+            self.vctx
+                .VideoProcessorSetStreamDestRect(&self.processor, 0, true, Some(&dst));
+            self.vctx
+                .VideoProcessorSetOutputTargetRect(&self.processor, true, Some(&dst));
+            let blt = self.vctx.VideoProcessorBlt(&self.processor, &ov, 0, &streams);
+            ManuallyDrop::drop(&mut streams[0].pInputSurface);
+            blt.context("direct swap chain VideoProcessorBlt")?;
+        }
+        // Release all references to backbuffer before Present.
+        drop(ov);
+        drop(backbuffer);
+        unsafe { self.swap_chain.Present(0, DXGI_PRESENT(0)) }
+            .ok()
+            .context("direct swap chain Present")?;
+        Ok(())
+    }
+
+    pub fn gpu(&self) -> &Gpu {
+        &self.gpu
+    }
+}
+
+impl Drop for DirectSwapChain {
+    fn drop(&mut self) {
+        let _ = unsafe { CloseHandle(self.latency) };
+    }
+}
+
+fn create_composition_swap_chain(gpu: &Gpu, width: u32, height: u32) -> Result<IDXGISwapChain1> {
+    let dxgi_dev: IDXGIDevice = gpu.device.cast().context("IDXGIDevice")?;
+    let adapter = unsafe { dxgi_dev.GetAdapter() }.context("IDXGIDevice::GetAdapter")?;
+    let factory: IDXGIFactory2 = unsafe { adapter.GetParent() }.context("IDXGIFactory2")?;
+    let desc = DXGI_SWAP_CHAIN_DESC1 {
+        Width: width.max(2),
+        Height: height.max(2),
+        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        Stereo: false.into(),
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+        BufferCount: 2,
+        Scaling: DXGI_SCALING_STRETCH,
+        SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+        AlphaMode: DXGI_ALPHA_MODE_IGNORE,
+        Flags: DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32,
+    };
+    unsafe { factory.CreateSwapChainForComposition(&gpu.device, &desc, None) }.context("CreateSwapChainForComposition")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires GPU video processor"]
+    fn synthetic_scrgb_conversion() {
+        let gpu = Gpu::new(None).unwrap();
+        let (w, h) = (640, 360);
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: w,
+            Height: h,
+            Format: DXGI_FORMAT_R16G16B16A16_FLOAT,
+            MipLevels: 1,
+            ArraySize: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+            ..Default::default()
+        };
+        // FP16 neutral gray patches at linear 0.25, 1.0, 2.0 and 4.0.
+        let mut pixels = Vec::new();
+        for _ in 0..h {
+            for value in [0x3400u16, 0x3c00, 0x4000, 0x4400] {
+                for _ in 0..w / 4 {
+                    pixels.extend_from_slice(&[value, value, value, 0x3c00]);
+                }
+            }
+        }
+        let init = D3D11_SUBRESOURCE_DATA {
+            pSysMem: pixels.as_ptr().cast(),
+            SysMemPitch: w * 8,
+            SysMemSlicePitch: 0,
+        };
+        let mut tex = None;
+        unsafe { gpu.device.CreateTexture2D(&desc, Some(&init), Some(&mut tex)) }.unwrap();
+        let mut converter = Converter::new(&gpu, (w, h), (w, h), 1).unwrap();
+        let nv12 = converter.convert(&tex.unwrap(), (w, h)).unwrap();
+        let mut readback = BgraReadback::new_nv12(&gpu, (w, h), (w, h)).unwrap();
+        readback.submit_texture(&nv12, (w, h), 0).unwrap();
+        let frame = readback.finish(true).unwrap().unwrap();
+        let values = [80, 240, 400, 560].map(|x| frame.bgra[x * 4]);
+        println!("{} scRGB -> NV12 -> BGRA: {values:?}", gpu.name);
+        assert!(values[0] > 0 && values.windows(2).all(|pair| pair[0] < pair[1]));
     }
 }

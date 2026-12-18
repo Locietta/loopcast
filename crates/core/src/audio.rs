@@ -13,7 +13,7 @@ use crate::com::Apartment;
 
 pub const SAMPLE_RATE: u32 = 48_000;
 pub const CHANNELS: u32 = 2;
-/// 10 ms of interleaved stereo samples, the unit WebRTC consumes.
+/// 10 ms of interleaved stereo samples, one capture block.
 pub const CHUNK_SAMPLES: usize = (SAMPLE_RATE / 100 * CHANNELS) as usize;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

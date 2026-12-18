@@ -1,7 +1,7 @@
 //! Standalone viewer: joins a room and shows every screen share in a grid.
 //!
 //! ```text
-//! set LOOPCAST_MEET_URL=https://meet.example.com
+//! set LOOPCAST_RELAY_ADDR=relay.example.org:8443
 //! cargo run -p loopcast --example viewer -- loopcast-dev-view-1
 //! ```
 //!
@@ -26,9 +26,9 @@ use futures::channel::mpsc;
 use gpui_kit::component::label::Label;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::*;
-use loopcast_core::livekit::prelude::*;
+use loopcast_core::room::{ClientConfig, Command, Connection, Event, RoomClient};
 use loopcast_core::view::{FrameMailbox, RemoteVideo, VideoFrame};
-use video_view::{VideoInfo, VideoView};
+use video_view::{DisplaySizeChanged, Presentation, VideoInfo, VideoView};
 
 enum Msg {
     Status(String),
@@ -50,12 +50,13 @@ struct Tile {
     view: Entity<VideoView>,
     /// Open pop-out window; while it exists the tile shows a placeholder, so
     /// the stream is not converted and uploaded twice.
+    opening: bool,
     popout: Option<(AnyWindowHandle, WeakEntity<VideoView>)>,
 }
 
 impl Tile {
     fn popped_out(&self) -> bool {
-        self.popout.as_ref().is_some_and(|(_, v)| v.upgrade().is_some())
+        self.opening || self.popout.as_ref().is_some_and(|(_, v)| v.upgrade().is_some())
     }
 }
 
@@ -64,83 +65,64 @@ struct Viewer {
     status: SharedString,
     tiles: Vec<Tile>,
     downscale: bool,
-    ticks: u64,
     _rt: Arc<tokio::runtime::Runtime>,
     _tasks: Vec<Task<()>>,
 }
 
-fn is_screen_video(p: &RemoteTrackPublication) -> bool {
-    p.source() == TrackSource::Screenshare && p.kind() == TrackKind::Video
-}
-
-fn display_name(p: &RemoteParticipant) -> String {
-    let name = p.name();
-    if name.is_empty() {
-        p.identity().to_string()
-    } else {
-        name
-    }
-}
-
-/// Runs the room on the tokio runtime and reports to the UI.
-async fn run_room(meet: String, room_name: String, tx: mpsc::UnboundedSender<Msg>) {
-    let status = |s: String| {
-        let _ = tx.unbounded_send(Msg::Status(s));
-    };
-    status("连接中…".into());
-    let details = match loopcast_core::token::fetch(&meet, &room_name, "loopcast-viewer").await {
-        Ok(d) => d,
-        Err(e) => return status(format!("获取令牌失败：{e:#}")),
-    };
-    let mut options = RoomOptions::default();
-    options.auto_subscribe = false;
-    let (room, mut events) = match Room::connect(&details.server_url, &details.participant_token, options).await {
-        Ok(r) => r,
-        Err(e) => return status(format!("连接失败：{e}")),
-    };
-    status(format!("已加入房间 {room_name}"));
-    for p in room.remote_participants().values() {
-        for publication in p.track_publications().values() {
-            if is_screen_video(publication) {
-                publication.set_subscribed(true);
-            }
-        }
-    }
-    let handle = tokio::runtime::Handle::current();
+async fn run_room(server: String, room: String, tx: mpsc::UnboundedSender<Msg>) {
+    let (client, mut events) = RoomClient::spawn(&tokio::runtime::Handle::current(), ClientConfig::default());
+    client.send(Command::SetMuted(true));
+    client.send(Command::Join {
+        server,
+        room,
+        name: "loopcast-viewer".into(),
+        cert_sha256: std::env::var("LOOPCAST_RELAY_CERT_SHA256").ok(),
+        secret: std::env::var("LOOPCAST_ROOM_SECRET").unwrap_or_default(),
+    });
     while let Some(ev) = events.recv().await {
-        match ev {
-            RoomEvent::TrackPublished {
-                publication,
-                participant: _,
-            } if is_screen_video(&publication) => publication.set_subscribed(true),
-            RoomEvent::TrackSubscribed {
-                track: RemoteTrack::Video(track),
-                publication,
-                participant,
-            } if is_screen_video(&publication) => {
-                let name = display_name(&participant);
-                log::info!("watching {name} ({})", publication.sid());
-                let video = RemoteVideo::start(track, &handle);
-                let _ = tx.unbounded_send(Msg::Added {
-                    sid: publication.sid().to_string(),
+        let msg = match ev {
+            Event::StateChanged => {
+                let state = client.state();
+                for p in state
+                    .participants
+                    .iter()
+                    .filter(|p| p.streaming && !p.watched && !p.is_local)
+                {
+                    client.send(Command::Watch(p.identity.clone()));
+                }
+                match state.connection {
+                    Connection::Connected => Msg::Status(format!("已加入房间 {}", state.room)),
+                    Connection::Reconnecting { .. } => Msg::Status("重新连接中…".into()),
+                    Connection::Connecting => Msg::Status("连接中…".into()),
+                    Connection::Idle => continue,
+                }
+            }
+            Event::WatchStarted { identity, video } => {
+                let name = client
+                    .state()
+                    .participant(&identity)
+                    .map(|p| p.name.clone())
+                    .unwrap_or_else(|| identity.clone());
+                Msg::Added {
+                    sid: identity,
                     name,
-                    mailbox: video.mailbox.clone(),
+                    mailbox: video.mailbox(),
                     video: Some(video),
-                });
+                }
             }
-            RoomEvent::TrackUnsubscribed { publication, .. } | RoomEvent::TrackUnpublished { publication, .. } => {
-                let _ = tx.unbounded_send(Msg::Removed(publication.sid().to_string()));
-            }
-            RoomEvent::Reconnecting => status("重新连接中…".into()),
-            RoomEvent::Reconnected => status(format!("已加入房间 {room_name}")),
-            RoomEvent::Disconnected { reason } => {
-                status(format!("已断开：{reason:?}"));
+            Event::WatchEnded { identity, .. } => Msg::Removed(identity),
+            Event::Error(error) | Event::Notice(error) => Msg::Status(error),
+            Event::Left { error } => {
+                let _ = tx.unbounded_send(Msg::Status(error.unwrap_or_else(|| "已断开".into())));
                 break;
             }
-            _ => {}
+            _ => continue,
+        };
+        if tx.unbounded_send(msg).is_err() {
+            break;
         }
     }
-    let _ = room.close().await;
+    client.shutdown().await;
 }
 
 impl Viewer {
@@ -153,7 +135,7 @@ impl Viewer {
                 .expect("tokio runtime"),
         );
         let room = std::env::args().nth(1).unwrap_or_else(|| "loopcast-dev-view-1".into());
-        let meet = std::env::var("LOOPCAST_MEET_URL").unwrap_or_default();
+        let server = std::env::var("LOOPCAST_RELAY_ADDR").unwrap_or_default();
         let (tx, mut rx) = mpsc::unbounded();
         let mut status: SharedString = "".into();
         if let Some(spec) = std::env::var("LOOPCAST_SYNTHETIC")
@@ -171,10 +153,10 @@ impl Viewer {
                     video: None,
                 });
             }
-        } else if meet.is_empty() {
-            status = "请设置环境变量 LOOPCAST_MEET_URL".into();
+        } else if server.is_empty() {
+            status = "请设置环境变量 LOOPCAST_RELAY_ADDR".into();
         } else {
-            rt.spawn(run_room(meet, room.clone(), tx));
+            rt.spawn(run_room(server, room.clone(), tx));
         }
         let messages = cx.spawn_in(window, async move |this, cx| {
             while let Some(msg) = rx.next().await {
@@ -186,11 +168,11 @@ impl Viewer {
                 }
             }
         });
-        // Re-evaluate the downscale hint as tiles are resized or popped out.
-        let hints = cx.spawn(async move |this, cx| {
+        // Periodic diagnostics only. Layout and window events update video sizes.
+        let diagnostics = cx.spawn(async move |this, cx| {
             loop {
-                cx.background_executor().timer(Duration::from_secs(1)).await;
-                if this.update(cx, |this, cx| this.update_hints(cx)).is_err() {
+                cx.background_executor().timer(Duration::from_secs(5)).await;
+                if this.read_with(cx, |this, cx| this.log_stats(cx)).is_err() {
                     break;
                 }
             }
@@ -200,9 +182,8 @@ impl Viewer {
             status,
             tiles: Vec::new(),
             downscale: std::env::var_os("LOOPCAST_NO_DOWNSCALE").is_none(),
-            ticks: 0,
             _rt: rt,
-            _tasks: vec![messages, hints],
+            _tasks: vec![messages, diagnostics],
         }
     }
 
@@ -244,6 +225,16 @@ impl Viewer {
                     );
                     v
                 });
+                if self.downscale
+                    && let Some(video) = video.clone()
+                {
+                    cx.subscribe(&view, move |this, view, _: &DisplaySizeChanged, cx| {
+                        if this.tiles.iter().any(|t| t.view == view && !t.popped_out()) {
+                            video.set_max_size(view.read(cx).display_size());
+                        }
+                    })
+                    .detach();
+                }
                 let auto_popout = self.tiles.is_empty() && std::env::var_os("LOOPCAST_AUTO_POPOUT").is_some();
                 self.tiles.push(Tile {
                     sid,
@@ -251,6 +242,7 @@ impl Viewer {
                     mailbox,
                     video,
                     view,
+                    opening: false,
                     popout: None,
                 });
                 if auto_popout {
@@ -259,6 +251,9 @@ impl Viewer {
             }
             Msg::Removed(sid) => {
                 for t in self.tiles.iter().filter(|t| t.sid == sid) {
+                    if let Some((window, _)) = &t.popout {
+                        let _ = window.update(cx, |_, window, _| window.remove_window());
+                    }
                     if let Some(v) = &t.video {
                         v.end();
                     }
@@ -269,43 +264,44 @@ impl Viewer {
         cx.notify();
     }
 
-    fn update_hints(&mut self, cx: &mut Context<Self>) {
-        self.ticks += 1;
-        let log_stats = self.ticks.is_multiple_of(5);
-        for t in &mut self.tiles {
-            if log_stats {
-                let info = t.view.read(cx).info();
-                let s = t.video.as_ref().map(|v| v.stats()).unwrap_or_default();
-                log::info!(
-                    "{}: shown {}x{} {:.1} fps; source {}x{} decoded {:.1} fps converted {:.1} fps",
-                    t.name,
-                    info.width,
-                    info.height,
-                    info.fps,
-                    s.width,
-                    s.height,
-                    s.decoded_fps,
-                    s.fps
-                );
+    fn log_stats(&self, cx: &App) {
+        for t in &self.tiles {
+            let info = t.view.read(cx).info();
+            let s = t.video.as_ref().map(|v| v.stats()).unwrap_or_default();
+            log::info!(
+                "{}: shown {}x{} {:.1} fps; source {}x{} decoded {:.1} fps converted {:.1} fps",
+                t.name,
+                info.width,
+                info.height,
+                info.fps,
+                s.width,
+                s.height,
+                s.decoded_fps,
+                s.fps
+            );
+        }
+    }
+
+    fn restore_tile(&mut self, id: EntityId, cx: &mut Context<Self>) {
+        if let Some(tile) = self.tiles.iter_mut().find(|t| t.view.entity_id() == id) {
+            tile.opening = false;
+            tile.popout = None;
+            tile.view
+                .update(cx, |view, cx| view.set_presentation(Presentation::Visible, cx));
+            if self.downscale
+                && let Some(video) = &tile.video
+            {
+                video.set_max_size(tile.view.read(cx).display_size());
             }
-            if !t.popped_out() {
-                t.popout = None;
-            }
-            let hint = if !self.downscale || t.popout.is_some() {
-                None
-            } else {
-                // The converter only shrinks by whole factors that keep the frame at
-                // least this large, so the GPU never has to upscale.
-                t.view.read(cx).display_size()
-            };
-            if let Some(v) = &t.video {
-                v.set_max_size(hint);
-            }
+            cx.notify();
         }
     }
 
     fn pop_out(&mut self, index: usize, cx: &mut Context<Self>) {
-        let Some(tile) = self.tiles.get(index) else { return };
+        let Some(tile) = self.tiles.get_mut(index) else { return };
+        if tile.opening {
+            return;
+        }
         if let Some((window, _)) = tile.popout.as_ref().filter(|_| tile.popped_out()) {
             let _ = window.update(cx, |_, window, _| window.activate_window());
             return;
@@ -313,19 +309,28 @@ impl Viewer {
         if let Some(v) = &tile.video {
             v.set_max_size(None);
         }
+        tile.opening = true;
+        tile.view
+            .update(cx, |view, cx| view.set_presentation(Presentation::PoppedOut, cx));
+        let id = tile.view.entity_id();
         let task = video_view::open_popout(tile.mailbox.clone(), tile.name.clone(), cx);
-        let sid = tile.sid.clone();
         cx.spawn(async move |this, cx| {
-            if let Ok((window, view)) = task.await {
-                let _ = this.update(cx, |this, cx| {
-                    if let Some(t) = this.tiles.iter_mut().find(|t| t.sid == sid) {
-                        t.popout = Some((window, view.downgrade()));
-                    }
-                    // Show the tile again once the pop-out closes.
-                    cx.observe_release(&view, |_, _, cx| cx.notify()).detach();
-                    cx.notify();
-                });
-            }
+            let opened = task.await;
+            let _ = this.update(cx, |this, cx| {
+                let Ok((window, view)) = opened else {
+                    this.restore_tile(id, cx);
+                    return;
+                };
+                let Some(tile) = this.tiles.iter_mut().find(|t| t.view.entity_id() == id) else {
+                    let _ = window.update(cx, |_, window, _| window.remove_window());
+                    return;
+                };
+                tile.opening = false;
+                tile.popout = Some((window, view.downgrade()));
+                cx.observe_release(&view, move |this, _, cx| this.restore_tile(id, cx))
+                    .detach();
+                cx.notify();
+            });
         })
         .detach();
     }
@@ -452,11 +457,8 @@ fn synthetic_source(mailbox: FrameMailbox, w: u32, h: u32, fps: u32, seed: usize
 }
 
 fn main() {
-    // SAFETY: first thing in main, no other threads yet.
-    unsafe { loopcast_core::clear_proxy_env() };
     loopcast_core::sources::enable_dpi_awareness();
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info,libwebrtc=off,livekit=warn"))
-        .init();
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
 
     gpui_kit::application().with_assets(gpui_kit::assets::Assets).run(|cx| {
         gpui_kit::init(cx);

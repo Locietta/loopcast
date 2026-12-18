@@ -1,4 +1,6 @@
-//! Create a P2P room, accept an invitation or join a LiveKit server.
+//! Room selection and invitation prefill.
+
+use loopcast_core::settings::Settings;
 
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::button::{Button, ButtonVariants};
@@ -7,18 +9,49 @@ use gpui_kit::component::{ActiveTheme, Disableable, Icon, IconName, Sizable, h_f
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::LoopcastApp;
 use super::widgets::small_icon;
+use super::{LoopcastApp, relay_server};
 
 /// Recent rooms shown as chips.
 const RECENT_CHIPS: usize = 6;
 
-use crate::meet_url::host_of;
-pub use crate::meet_url::{normalize as normalize_meet_url, parse_invite};
+/// A manual override belongs only to the endpoint for which it was configured.
+pub(super) fn set_server(settings: &mut Settings, server: &str) {
+    if relay_server(&settings.relay_addr).as_deref() != Some(server) {
+        settings.relay_cert_sha256 = None;
+    }
+    server.clone_into(&mut settings.relay_addr);
+}
+
+pub(super) fn disconnect_message(pending: bool, error: String) -> SharedString {
+    if error == "房间密钥不匹配" {
+        return "房间密码不正确".into();
+    }
+    if pending {
+        if error.starts_with("不支持的协议版本")
+            || error == "房间名或昵称无效"
+            || error.contains("房间名过长")
+            || error.contains("昵称过长")
+        {
+            return error.into();
+        }
+        // Transport error chains can include sensitive details.
+        if error.contains("超时") {
+            "连接服务器超时".into()
+        } else if error.contains("无法解析服务器地址") {
+            "无法解析服务器地址".into()
+        } else {
+            "无法连接服务器".into()
+        }
+    } else {
+        error.into()
+    }
+}
 
 impl LoopcastApp {
-    pub(super) fn render_join(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    pub(super) fn render_join(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let t = cx.theme().clone();
+        let compact = window.viewport_size().height < px(600.);
         let connecting = self.is_joining();
         let muted = self.settings.ui.join_muted;
         let label = |text: &'static str| {
@@ -29,37 +62,35 @@ impl LoopcastApp {
                 .child(text)
         };
         let field = |text: &'static str, input: &Entity<InputState>| {
-            v_flex()
-                .gap_1p5()
-                .child(label(text))
-                .child(Input::new(input).disabled(connecting))
+            let input = Input::new(input).disabled(connecting);
+            if compact {
+                h_flex()
+                    .gap_2()
+                    .child(label(text).w(px(64.)).flex_none())
+                    .child(div().flex_1().min_w_0().child(input))
+            } else {
+                v_flex().gap_1p5().child(label(text)).child(input)
+            }
         };
 
-        // The server is set up once: afterwards it is a one-line summary.
-        let server = if self.editing_server {
-            field("服务器或邀请链接", &self.meet_input).into_any_element()
-        } else {
-            // What `join` will use: a pasted invite link may have changed it.
-            let raw = self.meet_input.read(cx).value().trim().to_string();
-            let host = host_of(&normalize_meet_url(&raw).unwrap_or(raw)).to_string();
-            h_flex()
-                .gap_2()
-                .items_center()
-                .px_3()
-                .py_2()
-                .rounded_md()
-                .bg(t.background)
-                .border_1()
-                .border_color(t.border)
-                .child(small_icon(IconName::Globe, t.muted_foreground))
-                .child(
+        let host = relay_server(&self.relay_input.read(cx).value());
+        let editing = self.editing_relay || host.is_none();
+        let server = h_flex()
+            .gap_2()
+            .h(px(32.))
+            .items_center()
+            .child(small_icon(IconName::Globe, t.muted_foreground))
+            .child(label("服务器").flex_none())
+            .when(editing, |row| {
+                row.child(
                     div()
-                        .flex_none()
-                        .text_sm()
-                        .text_color(t.muted_foreground)
-                        .child("服务器"),
+                        .flex_1()
+                        .min_w_0()
+                        .child(Input::new(&self.relay_input).disabled(connecting)),
                 )
-                .child(
+            })
+            .when(!editing, |row| {
+                row.child(
                     div()
                         .flex_1()
                         .min_w_0()
@@ -67,114 +98,88 @@ impl LoopcastApp {
                         .text_ellipsis()
                         .whitespace_nowrap()
                         .text_sm()
-                        .child(host),
+                        .child(host.clone().unwrap_or_default()),
                 )
-                .child(
-                    Button::new("edit-server")
-                        .ghost()
-                        .xsmall()
-                        .label("更改")
-                        .disabled(connecting)
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.editing_server = true;
-                            this.meet_input.update(cx, |i, cx| i.focus(window, cx));
-                            cx.notify();
-                        })),
-                )
-                .into_any_element()
-        };
-
-        let recent: Vec<String> = self.settings.recent_rooms.iter().take(RECENT_CHIPS).cloned().collect();
-        let chips = h_flex().flex_wrap().gap_2().children(recent.into_iter().map(|room| {
-            let (join_room, forget_room) = (room.clone(), room.clone());
-            h_flex()
-                .id(SharedString::from(format!("recent-{room}")))
-                .max_w(px(260.))
-                .h(px(28.))
-                .pl_3()
-                .pr_1()
-                .gap_1()
-                .items_center()
-                .rounded_full()
-                .border_1()
-                .border_color(t.border)
-                .bg(t.background)
-                .text_sm()
-                .when(!connecting, |d| {
-                    d.cursor_pointer()
-                        .tooltip(move |window, cx| {
-                            gpui_kit::component::tooltip::Tooltip::new(if muted {
-                                "静音加入此房间"
-                            } else {
-                                "开麦加入此房间"
-                            })
-                            .build(window, cx)
-                        })
-                        .hover(|s| s.bg(t.secondary_hover).border_color(t.muted_foreground))
-                        .on_click(
-                            cx.listener(move |this, _, window, cx| this.join_recent(join_room.clone(), window, cx)),
-                        )
-                })
-                .child(small_icon(Lucide::Volume2, t.muted_foreground).xsmall())
-                .child(
-                    div()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .text_ellipsis()
-                        .whitespace_nowrap()
-                        .child(room.clone()),
-                )
-                .child(
-                    Button::new(SharedString::from(format!("forget-{room}")))
-                        .ghost()
-                        .xsmall()
-                        .rounded(px(999.))
-                        .icon(Icon::new(IconName::Close).xsmall())
-                        .tooltip("从列表中移除")
-                        .disabled(connecting)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.forget_recent(&forget_room, cx);
-                        })),
-                )
-        }));
-
-        let p2p = self.p2p;
-        let invited = p2p && self.peer_input.read(cx).value().trim().starts_with("loopcast:");
-        let creating = p2p && !invited;
-        let address = self.peer_input.read(cx).value();
-        let accepted = address
-            .trim()
-            .strip_prefix("loopcast://")
-            .and_then(|s| s.split_once('/'))
-            .and_then(|(addr, _)| addr.parse::<std::net::SocketAddrV4>().ok());
-        let mode = h_flex().gap_1().p_1().rounded_md().bg(t.background).children(
-            [
-                (true, "EasyTier", "P2P 房间，支持直连和中继"),
-                (false, "LiveKit", "使用服务器，可与网页版互通"),
-            ]
-            .into_iter()
-            .map(|(peer, text, tip)| {
-                Button::new(text)
-                    .flex_1()
-                    .small()
-                    .label(text)
-                    .tooltip(tip)
-                    .disabled(connecting)
-                    .when(p2p != peer, |b| b.ghost())
+            })
+            .child(
+                Button::new("edit-server")
+                    .ghost()
+                    .xsmall()
+                    .label(if editing { "完成" } else { "更改" })
+                    .disabled(connecting || (editing && host.is_none()))
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.p2p = peer;
-                        this.join_error = None;
-                        this.focus_join_field(window, cx);
+                        this.editing_relay = !editing;
+                        if let Some(server) = host.as_deref().filter(|_| editing) {
+                            set_server(&mut this.settings, server);
+                            this.save_settings(cx);
+                            this.focus_join_field(window, cx);
+                        } else {
+                            this.relay_input.update(cx, |i, cx| i.focus(window, cx));
+                        }
                         cx.notify();
-                    }))
-            }),
-        );
-        let target_room = if p2p {
-            String::new()
-        } else {
-            self.room_input.read(cx).value().trim().to_string()
-        };
+                    })),
+            );
+        let recent = &self.settings.recent_relay_rooms;
+        let prefill = !self.relay_secret.read(cx).value().is_empty();
+        let chips = h_flex()
+            .flex_wrap()
+            .gap_2()
+            .children(recent.iter().take(RECENT_CHIPS).map(|room| {
+                let (join_room, forget_room) = (room.clone(), room.clone());
+                h_flex()
+                    .id(SharedString::from(format!("recent-{room}")))
+                    .max_w(px(198.))
+                    .h(px(28.))
+                    .pl_3()
+                    .pr_1()
+                    .gap_1()
+                    .items_center()
+                    .rounded_full()
+                    .border_1()
+                    .border_color(t.border)
+                    .bg(t.background)
+                    .text_sm()
+                    .when(!connecting, |d| {
+                        d.cursor_pointer()
+                            .tooltip(move |window, cx| {
+                                gpui_kit::component::tooltip::Tooltip::new(if prefill {
+                                    "填入房间名"
+                                } else if muted {
+                                    "静音加入此房间"
+                                } else {
+                                    "开麦加入此房间"
+                                })
+                                .build(window, cx)
+                            })
+                            .hover(|s| s.bg(t.secondary_hover).border_color(t.muted_foreground))
+                            .on_click(
+                                cx.listener(move |this, _, window, cx| this.join_recent(join_room.clone(), window, cx)),
+                            )
+                    })
+                    .child(small_icon(Lucide::Volume2, t.muted_foreground).xsmall())
+                    .child(
+                        div()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .whitespace_nowrap()
+                            .child(room.clone()),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("forget-{room}")))
+                            .ghost()
+                            .xsmall()
+                            .rounded(px(999.))
+                            .icon(Icon::new(IconName::Close).xsmall())
+                            .tooltip("从列表中移除")
+                            .disabled(connecting)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.forget_recent(&forget_room, cx);
+                            })),
+                    )
+            }));
+
         let join_row = if connecting {
             h_flex()
                 .gap_2()
@@ -184,13 +189,7 @@ impl LoopcastApp {
                         .flex_1()
                         .loading(true)
                         .disabled(true)
-                        .label(if creating {
-                            "正在创建…".to_string()
-                        } else if target_room.is_empty() {
-                            "正在加入…".to_string()
-                        } else {
-                            format!("正在加入「{target_room}」…")
-                        }),
+                        .label("正在加入…"),
                 )
                 .child(
                     Button::new("cancel-join")
@@ -224,27 +223,18 @@ impl LoopcastApp {
                     Button::new("join")
                         .primary()
                         .flex_1()
-                        .label(if creating {
-                            "创建房间"
-                        } else if muted {
-                            "静音加入"
-                        } else {
-                            "开麦加入"
-                        })
-                        .tooltip(if creating {
-                            "创建 P2P 房间（Enter）"
-                        } else {
-                            "加入房间（Enter）"
-                        })
+                        .label(if muted { "静音加入" } else { "加入房间" })
+                        .tooltip("加入房间（Enter）")
                         .on_click(cx.listener(|this, _, window, cx| this.join(window, cx))),
                 )
         };
 
         let card = v_flex()
-            .w(px(420.))
+            .w(px(456.))
             .max_w_full()
-            .gap_4()
-            .p_6()
+            .gap_3()
+            .when(compact, |card| card.gap_2())
+            .p_4()
             .rounded_xl()
             .border_1()
             .border_color(t.border)
@@ -254,11 +244,7 @@ impl LoopcastApp {
                 h_flex()
                     .gap_3()
                     .items_center()
-                    .child(div().flex_1().text_xl().font_weight(FontWeight::BOLD).child(if p2p {
-                        "创建或加入房间"
-                    } else {
-                        "加入房间"
-                    }))
+                    .child(div().flex_1().text_xl().font_weight(FontWeight::BOLD).child("loopcast"))
                     .child(
                         Button::new("join-settings")
                             .ghost()
@@ -268,51 +254,21 @@ impl LoopcastApp {
                             .on_click(cx.listener(|this, _, window, cx| this.open_settings(window, cx))),
                     ),
             )
-            .child(mode)
-            .when(!p2p, |d| d.child(server))
+            .child(server)
             .child(field("昵称", &self.name_input))
-            .when(p2p && accepted.is_none(), |d| {
-                d.child(field("邀请链接或新房间名", &self.peer_input))
-            })
-            .when_some(accepted.filter(|_| p2p), |d, addr| {
-                d.child(
-                    h_flex()
-                        .items_center()
-                        .gap_2()
-                        .bg(t.background)
-                        .px_3()
-                        .py_2()
-                        .rounded_md()
-                        .child(small_icon(Lucide::Users, t.muted_foreground))
-                        .child(div().flex_1().text_sm().child(format!("来自 {} 的邀请", addr.ip())))
-                        .child(
-                            Button::new("clear-invite")
-                                .ghost()
-                                .xsmall()
-                                .icon(IconName::Close)
-                                .tooltip("清除邀请")
-                                .disabled(connecting)
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.peer_input.update(cx, |i, cx| i.set_value("", window, cx));
-                                    this.join_error = None;
-                                    this.focus_join_field(window, cx);
-                                    cx.notify();
-                                })),
-                        ),
-                )
-            })
-            .when(!p2p, |d| d.child(field("房间", &self.room_input)))
-            .when(!p2p && !self.settings.recent_rooms.is_empty(), |d| {
+            .child(field("房间", &self.room_input))
+            .child(field("密码", &self.relay_secret))
+            .when(!recent.is_empty(), |d| {
                 d.child(v_flex().gap_1p5().child(label("最近的房间")).child(chips))
             })
-            .children(self.join_error.clone().map(|e| {
+            .children(self.join_error.as_ref().map(|message| {
                 h_flex()
                     .gap_2()
-                    .items_start()
+                    .items_center()
                     .text_sm()
                     .text_color(t.danger)
                     .child(small_icon(Lucide::TriangleAlert, t.danger))
-                    .child(div().flex_1().min_w_0().child(e))
+                    .child(div().flex_1().min_w_0().child(message.clone()))
             }))
             .child(join_row);
 
@@ -323,8 +279,57 @@ impl LoopcastApp {
                 .w_full()
                 .items_center()
                 .justify_center()
-                .p_6()
+                .p_3()
                 .child(card),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Settings, disconnect_message, set_server};
+
+    #[test]
+    fn manual_override_stays_with_its_server() {
+        let mut settings = Settings {
+            relay_addr: "https://Example.org:7885/".into(),
+            relay_cert_sha256: Some("ab".repeat(32)),
+            ..Settings::default()
+        };
+        set_server(&mut settings, "example.org");
+        assert!(settings.relay_cert_sha256.is_some());
+        set_server(&mut settings, "example.org:8443");
+        assert!(settings.relay_cert_sha256.is_none());
+        set_server(&mut settings, "example.org:8443");
+        assert!(settings.relay_cert_sha256.is_none());
+    }
+
+    #[test]
+    fn redacts_transport_details_during_initial_join() {
+        assert_eq!(disconnect_message(false, "错误".into()).as_ref(), "错误");
+        assert_eq!(
+            disconnect_message(true, "房间密钥不匹配".into()).as_ref(),
+            "房间密码不正确"
+        );
+        assert_eq!(
+            disconnect_message(false, "房间密钥不匹配".into()).as_ref(),
+            "房间密码不正确"
+        );
+        assert_eq!(
+            disconnect_message(true, "不支持的协议版本 3，服务器需要 v4".into()).as_ref(),
+            "不支持的协议版本 3，服务器需要 v4"
+        );
+        assert_eq!(
+            disconnect_message(true, "无法解析服务器地址：dns err".into()).as_ref(),
+            "无法解析服务器地址"
+        );
+        assert_eq!(
+            disconnect_message(true, "连接中继超时".into()).as_ref(),
+            "连接服务器超时"
+        );
+        assert_eq!(
+            disconnect_message(true, "TLS internal details".into()).as_ref(),
+            "无法连接服务器"
+        );
     }
 }

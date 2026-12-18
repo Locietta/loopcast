@@ -56,9 +56,7 @@ impl Write for Tee {
 pub fn init_logging() {
     static INIT: Once = Once::new();
     INIT.call_once(|| {
-        let mut logger = env_logger::Builder::from_env(
-            env_logger::Env::default().default_filter_or("info,libwebrtc=off,livekit=warn"),
-        );
+        let mut logger = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"));
         let file = new_log().inspect_err(|e| eprintln!("无法打开日志文件：{e}")).ok();
         if let Some(writer) = file.as_ref().and_then(|f| f.try_clone().ok()) {
             logger.target(env_logger::Target::Pipe(Box::new(Tee(writer))));

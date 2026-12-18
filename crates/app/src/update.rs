@@ -35,7 +35,6 @@ struct Asset {
     name: String,
     size: usize,
     digest: Option<String>,
-    browser_download_url: String,
 }
 
 struct Package {
@@ -56,16 +55,15 @@ impl Release {
             return Ok(None);
         }
         let name = format!("loopcast-{tag}-windows-x64.zip");
+        // Download from the pinned repository rather than an API-supplied URL;
+        // the API's digest still authenticates the bytes.
         let url = format!("{DOWNLOAD}/{tag}/{name}");
         let asset = self
             .assets
             .into_iter()
             .find(|a| a.name == name)
             .context("missing Windows ZIP")?;
-        ensure!(
-            asset.browser_download_url == url && (1..=MAX_ZIP).contains(&asset.size),
-            "unexpected release asset"
-        );
+        ensure!((1..=MAX_ZIP).contains(&asset.size), "unexpected release asset size");
         let hash = asset
             .digest
             .as_deref()
@@ -182,7 +180,7 @@ impl Updater {
             restart: Arc::default(),
         };
         let Ok(exe) = std::env::current_exe() else { return this };
-        if cfg!(debug_assertions) || exe.file_name().is_none_or(|f| f != "loopcast.exe") {
+        if cfg!(debug_assertions) || exe.file_name().is_none_or(|f| !f.eq_ignore_ascii_case("loopcast.exe")) {
             state.send_replace(Status::Development);
         } else if exe.parent().is_none_or(managed) {
             state.send_replace(Status::Scoop);
@@ -256,7 +254,9 @@ impl Updater {
                 Ok(()) => log::info!("installed Loopcast {version}"),
                 Err(e) => {
                     log::error!("could not install {version}: {e:#}");
-                    if restart {
+                    // Never relaunch a potentially half-replaced directory when
+                    // rollback failed; leave the recovery folder path in the log.
+                    if restart && e.downcast_ref::<install::IncompleteRollback>().is_none() {
                         relaunch(&exe, "--update-failed")?;
                     }
                     return Err(e);

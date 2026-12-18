@@ -141,7 +141,6 @@ fn voice_preserves_other_app_volume() -> Result<()> {
     if std::env::var(ROLE).as_deref() == Ok("game") {
         return play(&[4], 4);
     }
-    let rt = tokio::runtime::Runtime::new()?;
     let mut game = Command::new(std::env::current_exe()?)
         .args([
             "--ignored",
@@ -160,7 +159,7 @@ fn voice_preserves_other_app_volume() -> Result<()> {
     };
     thread::sleep(Duration::from_millis(850));
     let before = median()?;
-    let engine = crate::voice::VoiceEngine::start(VoiceConfig::default(), rt.handle().clone())?;
+    let engine = crate::voice::VoiceEngine::start(VoiceConfig::default())?;
     engine.set_muted(true);
     thread::sleep(Duration::from_millis(1500));
     let during = median()?;

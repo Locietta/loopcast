@@ -5,9 +5,6 @@
 #[path = "../src/assets.rs"]
 mod assets;
 #[allow(dead_code)]
-#[path = "../src/meet_url.rs"]
-mod meet_url;
-#[allow(dead_code)]
 #[path = "../src/popout.rs"]
 mod popout;
 #[path = "../src/presets.rs"]
@@ -40,7 +37,6 @@ mod settings_view {
 
     pub(super) fn show(scene: &str, client: RoomClient, window: &mut Window, cx: &mut App) -> Entity<SettingsView> {
         let settings = Settings {
-            meet_url: "https://meet.example.com".into(),
             display_name: "小林".into(),
             ..Settings::default()
         };
@@ -62,7 +58,7 @@ mod settings_view {
                 v.bitrate.update(cx, |i, cx| i.replace_all("75", window, cx));
             }
             if scene == "invalid" {
-                v.meet.update(cx, |i, cx| i.replace_all("https://", window, cx));
+                v.server.update(cx, |i, cx| i.replace_all("https://", window, cx));
                 v.name.update(cx, |i, cx| i.replace_all("", window, cx));
             }
         });
@@ -70,13 +66,14 @@ mod settings_view {
             let edited = view.clone();
             window.on_next_frame(move |window, cx| {
                 edited.update(cx, |v, cx| {
-                    v.meet.update(cx, |i, cx| i.replace_all("new.example.com", window, cx));
+                    v.server
+                        .update(cx, |i, cx| i.replace_all("https://New.example.com:7885/", window, cx));
                     v.name.update(cx, |i, cx| i.replace_all("小周", window, cx));
                     v.bitrate.update(cx, |i, cx| i.replace_all("4.75", window, cx));
                 });
                 cx.defer(move |cx| {
                     let settings = &edited.read(cx).settings;
-                    assert_eq!(settings.meet_url, "https://new.example.com");
+                    assert_eq!(settings.relay_addr, "new.example.com");
                     assert_eq!(settings.display_name, "小周");
                     assert_eq!(settings.share.bitrate_mbps, Some(4.75));
                 });
@@ -112,7 +109,7 @@ mod share_picker {
             target: CaptureTarget::Window(hwnd),
             pid: Some(std::process::id()),
         };
-        let scan = Arc::new(move |generation, _, tx: futures::channel::mpsc::UnboundedSender<Msg>| {
+        let scan = Arc::new(move |generation, tx: futures::channel::mpsc::UnboundedSender<Msg>| {
             let Some(frame) = &frame else { return };
             let screen = SourceEntry {
                 screen: true,
@@ -134,7 +131,6 @@ mod share_picker {
             let _ = tx.unbounded_send(Msg::Sources {
                 generation,
                 list: vec![screen, window],
-                encoder: None,
             });
             for index in 0..2 {
                 let _ = tx.unbounded_send(Msg::Thumb {

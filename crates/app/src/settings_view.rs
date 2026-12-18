@@ -19,7 +19,7 @@ use loopcast_core::room::{Command, RoomClient};
 use loopcast_core::settings::{HotkeySettings, Settings, VoiceMode};
 use loopcast_core::voice::{self, AudioDevice};
 
-use crate::presets::{PRESETS, preset_index};
+use crate::presets::{AUDIO_CHOICES, PRESETS, audio_index, bitrate_summary, preset_index};
 use crate::shell;
 
 type Choice = Entity<SelectState<Vec<SharedString>>>;
@@ -65,20 +65,8 @@ fn bitrate_value(text: &str) -> Result<Option<f32>, &'static str> {
         .ok_or("请输入 0.5 到 50 之间的数字，或留空使用自动码率。")
 }
 
-fn upload_value(text: &str) -> Result<Option<f32>, &'static str> {
-    let text = text.trim();
-    if text.is_empty() {
-        return Ok(None);
-    }
-    text.parse::<f32>()
-        .ok()
-        .filter(|value| (2.0..=200.).contains(value))
-        .map(Some)
-        .ok_or("请输入 2 到 200 之间的数字，或留空使用 12 Mbps。")
-}
-
-fn meet_url(text: &str) -> Result<String, &'static str> {
-    crate::meet_url::normalize(text).ok_or("请输入 Meet 服务器地址，例如 meet.example.com。")
+fn server_value(text: &str) -> Result<String, &'static str> {
+    shell::links::relay_server(text).ok_or("请输入有效的服务器地址")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -231,10 +219,8 @@ pub struct SettingsView {
 
     advanced_video: bool,
     preset_select: Choice,
-    encoder_select: Choice,
-    encoders: Vec<String>,
+    share_audio: Choice,
     bitrate: Entity<InputState>,
-    upload: Entity<InputState>,
 
     capturing: Option<HotkeyField>,
     hotkey_error: Option<SharedString>,
@@ -242,7 +228,7 @@ pub struct SettingsView {
     /// CapsLock state when capturing started (CapsLock only toggles it).
     capture_capslock: bool,
 
-    meet: Entity<InputState>,
+    server: Entity<InputState>,
     name: Entity<InputState>,
     /// A text edit waiting for [`TEXT_SAVE_DELAY`] before it is saved.
     save_timer: Option<Task<()>>,
@@ -295,7 +281,7 @@ impl SettingsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let v = &settings.voice;
+        let v = &settings.audio;
         let input_select = select(vec!["系统默认".into()], 0, window, cx);
         let output_select = select(vec!["系统默认".into()], 0, window, cx);
         let mode_ix = MODES.iter().position(|(m, _)| *m == v.mode).unwrap_or(0);
@@ -316,29 +302,25 @@ impl SettingsView {
         });
         let preset_select = select(
             PRESETS.iter().map(|p| p.title.into()).collect(),
-            preset_index(&settings.share.profile),
+            preset_index(&settings.share.preset),
             window,
             cx,
         );
-        let encoder_select = select(vec!["自动".into()], 0, window, cx);
+        let share_audio = select(
+            AUDIO_CHOICES.iter().map(|(_, label)| (*label).into()).collect(),
+            audio_index(settings.share.audio),
+            window,
+            cx,
+        );
         let bitrate = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("按画质自动")
                 .default_value(settings.share.bitrate_mbps.map(|b| b.to_string()).unwrap_or_default())
         });
-        let upload = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("12").default_value(
-                settings
-                    .share
-                    .p2p_upload_mbps
-                    .map(|b| b.to_string())
-                    .unwrap_or_default(),
-            )
-        });
-        let meet = cx.new(|cx| {
+        let server = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("https://meet.example.com")
-                .default_value(settings.meet_url.clone())
+                .placeholder(loopcast_core::quic::DEFAULT_RELAY_SERVER)
+                .default_value(settings.relay_addr.clone())
         });
         let name = cx.new(|cx| InputState::new(window, cx).default_value(settings.display_name.clone()));
 
@@ -351,7 +333,7 @@ impl SettingsView {
                 if ix > this.inputs.len() {
                     return;
                 }
-                this.settings.voice.input_device =
+                this.settings.audio.input_device =
                     ix.checked_sub(1).and_then(|i| this.inputs.get(i)).map(|d| d.id.clone());
                 this.changed(true, cx);
             },
@@ -364,7 +346,7 @@ impl SettingsView {
                 if ix > this.outputs.len() {
                     return;
                 }
-                this.settings.voice.output_device = ix
+                this.settings.audio.output_device = ix
                     .checked_sub(1)
                     .and_then(|i| this.outputs.get(i))
                     .map(|d| d.id.clone());
@@ -375,18 +357,18 @@ impl SettingsView {
             &mode_select,
             window,
             |this, _, _: &SelectEvent<Vec<SharedString>>, _, cx| {
-                this.settings.voice.mode = MODES[selected(&this.mode_select, cx).min(MODES.len() - 1)].0;
+                this.settings.audio.mode = MODES[selected(&this.mode_select, cx).min(MODES.len() - 1)].0;
                 this.changed(true, cx);
             },
         ));
         subs.push(cx.subscribe(&gain, |this, _, ev: &SliderEvent, cx| {
             let (v, persist) = slider_value(ev);
-            this.settings.voice.input_gain = v / 100.0;
+            this.settings.audio.input_gain = v / 100.0;
             this.changed(persist, cx);
         }));
         subs.push(cx.subscribe(&threshold, |this, _, ev: &SliderEvent, cx| {
             let (v, persist) = slider_value(ev);
-            this.settings.voice.vad_threshold_db = v;
+            this.settings.audio.vad_threshold_db = v;
             this.changed(persist, cx);
         }));
         subs.push(cx.subscribe_in(
@@ -394,19 +376,16 @@ impl SettingsView {
             window,
             |this, _, _: &SelectEvent<Vec<SharedString>>, _, cx| {
                 let ix = selected(&this.preset_select, cx).min(PRESETS.len() - 1);
-                this.settings.share.profile = PRESETS[ix].key.to_string();
+                this.settings.share.preset = PRESETS[ix].key.to_string();
                 this.changed(true, cx);
             },
         ));
-        subs.push(cx.subscribe_in(
-            &encoder_select,
-            window,
-            |this, _, _: &SelectEvent<Vec<SharedString>>, _, cx| {
-                let ix = selected(&this.encoder_select, cx);
-                this.settings.share.encoder = ix.checked_sub(1).and_then(|i| this.encoders.get(i)).cloned();
+        subs.push(
+            cx.subscribe(&share_audio, |this, _, _: &SelectEvent<Vec<SharedString>>, cx| {
+                this.settings.share.audio = AUDIO_CHOICES[selected(&this.share_audio, cx)].0;
                 this.changed(true, cx);
-            },
-        ));
+            }),
+        );
         subs.push(cx.subscribe(&bitrate, |this, input, ev: &InputEvent, cx| match ev {
             InputEvent::Change => {
                 if let Ok(value) = bitrate_value(&input.read(cx).value())
@@ -420,35 +399,22 @@ impl SettingsView {
             InputEvent::Blur => this.flush(cx),
             _ => {}
         }));
-        subs.push(cx.subscribe(&upload, |this, input, ev: &InputEvent, cx| match ev {
-            InputEvent::Change => {
-                if let Ok(value) = upload_value(&input.read(cx).value())
-                    && value != this.settings.share.p2p_upload_mbps
-                {
-                    this.settings.share.p2p_upload_mbps = value;
-                    this.text_changed(cx);
-                }
-                cx.notify();
-            }
-            InputEvent::Blur => this.flush(cx),
-            _ => {}
-        }));
         subs.push(
-            cx.subscribe_in(&meet, window, |this, input, ev: &InputEvent, window, cx| {
+            cx.subscribe_in(&server, window, |this, input, ev: &InputEvent, window, cx| {
                 let raw = input.read(cx).value();
                 if matches!(ev, InputEvent::Change) {
-                    if let Ok(url) = meet_url(&raw)
-                        && url != this.settings.meet_url
+                    if let Ok(server) = server_value(&raw)
+                        && server != this.settings.relay_addr
                     {
-                        this.settings.meet_url = url;
+                        this.settings.relay_addr = server;
                         this.text_changed(cx);
                     }
                     cx.notify();
                 } else if matches!(ev, InputEvent::Blur | InputEvent::PressEnter { .. }) {
-                    if let Ok(url) = meet_url(&raw)
-                        && url != raw.as_ref()
+                    if let Ok(server) = server_value(&raw)
+                        && server != raw.as_ref()
                     {
-                        input.update(cx, |i, cx| i.set_value(url, window, cx));
+                        input.update(cx, |i, cx| i.set_value(server, window, cx));
                     }
                     this.flush(cx);
                 }
@@ -494,15 +460,13 @@ impl SettingsView {
             mic_test: false,
             advanced_video: false,
             preset_select,
-            encoder_select,
-            encoders: Vec::new(),
+            share_audio,
             bitrate,
-            upload,
             capturing: None,
             hotkey_error: None,
             capture_focus,
             capture_capslock: false,
-            meet,
+            server,
             name,
             save_timer: None,
             _subs: subs,
@@ -512,7 +476,7 @@ impl SettingsView {
         }
     }
 
-    /// Device and encoder enumeration off the UI thread.
+    /// Audio device enumeration off the UI thread.
     fn load_devices(window: &mut Window, cx: &mut Context<Self>) -> Task<()> {
         let work = cx.background_spawn(async move {
             let inputs = voice::input_devices().unwrap_or_else(|e| {
@@ -523,13 +487,10 @@ impl SettingsView {
                 log::warn!("output devices: {e:#}");
                 Vec::new()
             });
-            let encoders: Vec<String> = loopcast_core::encoder::hardware_h264_encoders()
-                .map(|l| l.into_iter().map(|e| e.name).collect())
-                .unwrap_or_default();
-            (inputs, outputs, encoders)
+            (inputs, outputs)
         });
         cx.spawn_in(window, async move |this, cx| {
-            let (inputs, outputs, encoders) = work.await;
+            let (inputs, outputs) = work.await;
             let _ = this.update_in(cx, |this, window, cx| {
                 let mut fill = |sel: &Choice, (labels, ix): (Vec<SharedString>, usize)| {
                     sel.update(cx, |s, cx| {
@@ -539,25 +500,14 @@ impl SettingsView {
                 };
                 fill(
                     &this.input_select,
-                    device_choices(&inputs, this.settings.voice.input_device.as_deref()),
+                    device_choices(&inputs, this.settings.audio.input_device.as_deref()),
                 );
                 fill(
                     &this.output_select,
-                    device_choices(&outputs, this.settings.voice.output_device.as_deref()),
+                    device_choices(&outputs, this.settings.audio.output_device.as_deref()),
                 );
-                let mut labels = vec![SharedString::from("自动")];
-                labels.extend(encoders.iter().cloned().map(SharedString::from));
-                let encoder = this
-                    .settings
-                    .share
-                    .encoder
-                    .as_ref()
-                    .and_then(|name| encoders.iter().position(|item| item == name))
-                    .map_or(0, |i| i + 1);
-                fill(&this.encoder_select, (labels, encoder));
                 this.inputs = inputs;
                 this.outputs = outputs;
-                this.encoders = encoders;
                 this.refreshing = false;
                 cx.notify();
             });
@@ -576,14 +526,20 @@ impl SettingsView {
                         updates.status.borrow_and_update();
                         cx.notify();
                     }
-                    let level = this.client.input_level();
-                    let mic_test = this.client.state().mic_test;
+                    if this.tab != SettingsTab::Voice {
+                        return;
+                    }
+                    let state = this.client.state();
+                    let mic_test = state.mic_test;
+                    let level = if state.in_room() || mic_test {
+                        this.client.input_level()
+                    } else {
+                        0.
+                    };
                     if (level - this.level).abs() > 0.005 || mic_test != this.mic_test {
                         this.level = level;
                         this.mic_test = mic_test;
-                        if this.tab == SettingsTab::Voice {
-                            cx.notify();
-                        }
+                        cx.notify();
                     }
                 });
                 if ok.is_err() {
@@ -711,12 +667,14 @@ impl SettingsView {
         v_flex()
             .gap_1()
             .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(description),
-            )
+            .when(!description.is_empty(), |d| {
+                d.child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(description),
+                )
+            })
     }
 
     fn error(message: &'static str, cx: &App) -> Div {
@@ -757,7 +715,7 @@ impl SettingsView {
 
     fn render_voice(&mut self, cx: &mut Context<Self>) -> Div {
         let t = cx.theme().clone();
-        let v = self.settings.voice.clone();
+        let v = self.settings.audio.clone();
         let db = if self.level > 0.0 {
             (20.0 * self.level.log10()).max(-80.0)
         } else {
@@ -790,7 +748,7 @@ impl SettingsView {
         let mic_test = self.client.state().mic_test;
         v_flex()
             .gap_2()
-            .child(Self::section("麦克风", "语音激活会在音量超过阈值时自动发言。", cx))
+            .child(Self::section("麦克风", "", cx))
             .child(Self::row("发言方式", Select::new(&self.mode_select), cx))
             .when(v.mode == VoiceMode::VoiceActivity, |d| {
                 d.child(Self::row(
@@ -810,11 +768,7 @@ impl SettingsView {
             .child(
                 h_flex()
                     .justify_between()
-                    .child(Self::section(
-                        "音频设备",
-                        "选择麦克风和扬声器，或跟随系统默认设备。",
-                        cx,
-                    ))
+                    .child(Self::section("音频设备", "", cx))
                     .child(
                         Button::new("refresh-devices")
                             .small()
@@ -877,13 +831,13 @@ impl SettingsView {
                         "消除扬声器回声",
                         v.echo_cancellation,
                         cx,
-                        |s, v| s.voice.echo_cancellation = v,
+                        |s, v| s.audio.echo_cancellation = v,
                     ))
                     .child(Self::switch("ns", "降噪", v.noise_suppression, cx, |s, v| {
-                        s.voice.noise_suppression = v
+                        s.audio.noise_suppression = v
                     }))
                     .child(Self::switch("agc", "自动增益", v.auto_gain_control, cx, |s, v| {
-                        s.voice.auto_gain_control = v
+                        s.audio.auto_gain_control = v
                     })),
                 cx,
             ))
@@ -893,8 +847,34 @@ impl SettingsView {
         let cursor = self.settings.share.cursor;
         v_flex()
             .gap_3()
-            .child(Self::section("直播画面", "下次开始直播时使用这些设置。", cx))
+            .child(Self::section("直播画面", "下次直播生效", cx))
             .child(Self::row("默认画质", Select::new(&self.preset_select), cx))
+            .child(Self::row(
+                "",
+                h_flex()
+                    .gap_2()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(bitrate_summary(
+                        &PRESETS[preset_index(&self.settings.share.preset)],
+                        self.settings.share.bitrate_mbps,
+                    ))
+                    .when(self.settings.share.bitrate_mbps.is_some(), |d| {
+                        d.child(
+                            Button::new("auto-bitrate")
+                                .xsmall()
+                                .ghost()
+                                .label("恢复自动")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.bitrate.update(cx, |i, cx| i.set_value("", window, cx));
+                                    this.settings.share.bitrate_mbps = None;
+                                    this.changed(true, cx);
+                                })),
+                        )
+                    }),
+                cx,
+            ))
+            .child(Self::row("默认共享声音", Select::new(&self.share_audio), cx))
             .child(Self::row(
                 "鼠标指针",
                 Self::switch("cursor", "直播画面中显示鼠标", cursor, cx, |s, v| {
@@ -936,25 +916,6 @@ impl SettingsView {
                         .err()
                         .map(|msg| Self::row("", Self::error(msg, cx), cx)),
                 )
-                .child(Self::row(
-                    "P2P 上行预算 Mbps",
-                    h_flex()
-                        .gap_2()
-                        .child(div().w(px(100.)).child(Input::new(&self.upload)))
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child("多人合计，预留语音带宽"),
-                        ),
-                    cx,
-                ))
-                .children(
-                    upload_value(&self.upload.read(cx).value())
-                        .err()
-                        .map(|msg| Self::row("", Self::error(msg, cx), cx)),
-                )
-                .child(Self::row("编码器", Select::new(&self.encoder_select), cx))
             })
     }
 
@@ -995,11 +956,7 @@ impl SettingsView {
         let deafen = field(self, HotkeyField::Deafen, "hk-deafen", cx);
         v_flex()
             .gap_3()
-            .child(Self::section(
-                "全局快捷键",
-                "点击要更改的快捷键，再按下新的按键组合。",
-                cx,
-            ))
+            .child(Self::section("全局快捷键", "", cx))
             .track_focus(&self.capture_focus)
             .tab_stop(self.capturing.is_some())
             // The dialog binds Enter to Confirm, which is dispatched before
@@ -1082,26 +1039,28 @@ impl SettingsView {
         v_flex()
             .gap_3()
             .child(Self::section(
-                "房间身份",
+                "房间",
                 if self.client.state().in_room() {
-                    "昵称和服务器地址将在下次加入房间时生效。"
+                    "下次入房生效"
                 } else {
-                    "P2P 房间只需昵称。Meet 地址仅用于 LiveKit。"
+                    ""
                 },
                 cx,
             ))
-            .child(Self::row("LiveKit · Meet 地址", Input::new(&self.meet), cx))
+            .child(Self::row("昵称", Input::new(&self.name), cx))
+            .when(self.name.read(cx).value().trim().is_empty(), |view| {
+                view.child(Self::row("", Self::error("请输入昵称", cx), cx))
+            })
+            .child(Self::row("中继服务器", Input::new(&self.server), cx))
             .children(
-                meet_url(&self.meet.read(cx).value())
+                server_value(&self.server.read(cx).value())
                     .err()
-                    .filter(|_| !self.meet.read(cx).value().trim().is_empty())
                     .map(|msg| Self::row("", Self::error(msg, cx), cx)),
             )
-            .child(Self::row("昵称", Input::new(&self.name), cx))
             .child(Self::row(
-                "P2P 邀请链接",
+                "邀请链接",
                 h_flex().child(
-                    Button::new("p2p-links")
+                    Button::new("invite-links")
                         .small()
                         .label(if shell::links::enabled() {
                             "取消关联"
@@ -1118,14 +1077,7 @@ impl SettingsView {
                 ),
                 cx,
             ))
-            .when(self.name.read(cx).value().trim().is_empty(), |view| {
-                view.child(Self::row(
-                    "",
-                    Self::error("请输入昵称，方便房间里的朋友认出你。", cx),
-                    cx,
-                ))
-            })
-            .child(Self::section("桌面偏好", "设置关闭窗口时的行为和活动提示音。", cx))
+            .child(Self::section("桌面偏好", "", cx))
             .child(Self::row(
                 "关闭窗口",
                 Self::switch(
@@ -1236,16 +1188,6 @@ mod tests {
     }
 
     #[test]
-    fn validates_p2p_upload_budget() {
-        assert_eq!(super::upload_value(" "), Ok(None));
-        assert_eq!(super::upload_value("2"), Ok(Some(2.)));
-        assert_eq!(super::upload_value("200"), Ok(Some(200.)));
-        for value in ["0", "-1", "NaN", "201", "abc"] {
-            assert!(super::upload_value(value).is_err());
-        }
-    }
-
-    #[test]
     fn validates_bitrate_and_server_edits() {
         assert_eq!(super::bitrate_value("  "), Ok(None));
         for value in [0.5, 12.75, 50.] {
@@ -1255,17 +1197,10 @@ mod tests {
             assert!(super::bitrate_value(invalid).is_err());
         }
         assert_eq!(
-            super::meet_url(" meet.example.com/ ").unwrap(),
-            "https://meet.example.com"
+            super::server_value(" https://Relay.Example.com:7885/ ").unwrap(),
+            "relay.example.com"
         );
-        assert_eq!(
-            super::meet_url("http://localhost:7880/base/").unwrap(),
-            "http://localhost:7880/base"
-        );
-        assert_eq!(
-            super::meet_url("https://meet.example.com/rooms/friends").unwrap(),
-            "https://meet.example.com"
-        );
+        assert_eq!(super::server_value("quic://localhost:8888").unwrap(), "localhost:8888");
         for invalid in [
             "",
             "bad host",
@@ -1275,8 +1210,11 @@ mod tests {
             "ftp://server",
             "user@host",
             "host:wrong",
+            "relay.example.com:0",
+            "relay.example.com/room",
+            "不合法的地址",
         ] {
-            assert!(super::meet_url(invalid).is_err(), "{invalid}");
+            assert!(super::server_value(invalid).is_err(), "{invalid}");
         }
     }
 
