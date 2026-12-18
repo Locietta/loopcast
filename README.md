@@ -16,7 +16,7 @@ Windows 11 x64 语音和屏幕共享客户端。朋友们接入同一个 [EasyTi
 3. 用「复制邀请链接」分享 `loopcast://服务器/房间名`。链接不含密码，请另行告知朋友。粘贴邀请后核对服务器和房间，再加入。
 4. 入房后断线，桌面端会自动重连。恢复后需重新发起共享或点击观看。遇到连接问题，先检查内网 DNS、UDP 连通性、服务器证书和双方协议版本。
 
-客户端与中继使用协议 v3、BBR 和 TLS 1.3，默认按 Windows 系统根证书验证服务器。中继负责转发房间消息和媒体，请使用可信服务器。
+客户端与中继使用协议 v4（QUIC 数据报 + 自适应 RS FEC + 选择性 NACK）、BBR 和 TLS 1.3，默认按 Windows 系统根证书验证服务器。中继负责转发房间消息和媒体，请使用可信服务器。
 
 ### 通话与共享
 
@@ -57,7 +57,7 @@ Windows 11 x64 语音和屏幕共享客户端。朋友们接入同一个 [EasyTi
 ```
 
 - `codecs` 探测原生 NVENC 和 Media Foundation 编解码器。`record` 只写本地 H.264 裸码流。
-- `relay-check` 默认使用独立临时房间，验证聊天确认、订阅协商、10 ms Opus 测试音、合成视频 GOP 转发和取消订阅。它不会采集麦克风或桌面，也不测试显卡解码。自签名测试中继可通过 `--cert-sha256` 指定已核实的证书指纹。
+- `relay-check` 默认使用独立临时房间，验证聊天确认、订阅协商、10 ms Opus 测试音、合成视频数据报与逐跳 RS 丢包恢复转发和取消订阅。它不会采集麦克风或桌面，也不测试显卡解码。自签名测试中继可通过 `--cert-sha256` 指定已核实的证书指纹。
 - `publish` 的 `--audio auto` 对窗口使用应用声音，对屏幕使用系统声音，也可指定 `app`、`system` 或 `none`。`watch` 自动订阅房间里的共享并报告编码、分辨率、解码帧率和收到的音频包数，不打开麦克风或播放声音。
 - `voice-test --local` 只在本机回听。联网语音测试会开启麦克风并发送声音，房间名必须以 `loopcast-dev-voice-` 开头。
 - 联网命令可用 `--server` 指定中继。`publish`、`watch` 和联网语音测试可用 `--secret` 指定房间密码。命令行参数可能出现在终端历史中，请使用测试密码。
@@ -101,13 +101,13 @@ pwsh -NoProfile -File scripts/dev.ps1 net-test app native_window_follows_mailbox
 
 1. 更新工作区版本、`Cargo.lock` 和 `release-notes/v版本号.md`，提交到 `main`。
    便携包为平铺 `.7z` 压缩包（LZMA2 + BCJ2），必须含 `loopcast.exe`，不能含子目录、`config`、`logs`、`profiles`、Scoop 清单或以 `.loopcast` 开头的文件。
-2. 可选试打包 `gh workflow run release.yml --ref main -f tag=v0.3.0`。工作流检查格式、Clippy、全目标构建和测试，并构建 Windows 发布版、解压核对文件和 CLI 版本。手动运行不会发布。
+2. 可选试打包 `gh workflow run release.yml --ref main -f tag=v0.4.0`。工作流检查格式、Clippy、全目标构建和测试，并构建 Windows 发布版、解压核对文件和 CLI 版本。手动运行不会发布。
 3. 推送版本标签。若 `main` 上同一提交最近一次成功试打包的对应产物仍在保留期内（14 天），发布任务复用该 `.7z` 压缩包。否则在标签工作流内执行全套检查和打包。核对 SHA-256 后仅发布 `.7z` 压缩包。
 4. 正式版发布成功后，工作流用仅有 `Locietta/sniffer` 写入权限的部署密钥（Actions 机密 `SNIFFER_DEPLOY_KEY`）更新 `bucket/loopcast.json`。带预发布后缀的标签不会更新稳定版下载入口或 Scoop。
 
 ## 实现
 
-- 视频由 WGC 采集，支持 HDR FP16 的 GPU 色调映射和 Windows 11 24H2 脏区域检测。画面按 BT.709 有限范围转换，优先使用原生 NVENC，回退到 Media Foundation MFT。峰值受限 VBR 和自适应画质阶梯控制带宽。每个 GOP 使用独立的 QUIC 单向流，接收端通过 Media Foundation 硬件解码及 DirectComposition 零拷贝显示。
+- 视频由 WGC 采集，支持 HDR FP16 的 GPU 色调映射和 Windows 11 24H2 脏区域检测。画面按 BT.709 有限范围转换，优先使用原生 NVENC，回退到 Media Foundation MFT，多卡设备可在设置中显式选择 GPU。峰值受限 VBR 和自适应画质阶梯控制带宽。视频通过无序 QUIC 数据报传输，配合逐跳自适应 Cauchy RS FEC（支持 AVX2/SSSE3 加速）与选择性 NACK 降低丢包尾延迟；接收端通过 Media Foundation 硬件解码及 DirectComposition 零拷贝显示。
 - 音频使用 WASAPI 和纯 Rust 的 `sonora`、`rusty-opus`。语音为 32 kbps 单声道并启用 DTX，设备声音为 96 kbps 立体声。接收端重排乱序数据报，按播放时钟对齐画面和设备声音。
 
 界面约定见 [DESIGN.md](DESIGN.md)，传输与媒体设计见 [docs/DESIGN.md](docs/DESIGN.md)。
