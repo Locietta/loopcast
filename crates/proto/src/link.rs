@@ -5,8 +5,8 @@ use std::time::{Duration, Instant};
 const MAX_BUDGET_BPS: f64 = 250_000_000.0;
 
 /// Send-queue age thresholds indicating local or relay backpressure.
-const STALL_QUEUE_AGE: Duration = Duration::from_millis(60);
-const SEVERE_QUEUE_AGE: Duration = Duration::from_millis(140);
+const STALL_QUEUE_AGE: Duration = Duration::from_millis(80);
+const SEVERE_QUEUE_AGE: Duration = Duration::from_millis(160);
 
 /// Each min-RTT bucket spans 5 s, giving a 5–10 s sliding baseline so EasyTier
 /// route shifts expire cleanly instead of sticking for the connection lifetime.
@@ -14,11 +14,12 @@ const MIN_RTT_BUCKET_SPAN: Duration = Duration::from_secs(5);
 const MIN_RTT_FLOOR: Duration = Duration::from_millis(2);
 
 /// Queueing-delay thresholds (both absolute and relative to baseline min-RTT)
-/// to separate real buffer buildup from LAN/WAN jitter.
-const QUEUE_DELAY_MODERATE: Duration = Duration::from_millis(12);
-const RTT_RATIO_MODERATE: f64 = 1.28;
-const QUEUE_DELAY_SEVERE: Duration = Duration::from_millis(32);
-const RTT_RATIO_SEVERE: f64 = 1.65;
+/// kept safely above WAN jitter (±4 ms) + peer ACK delay (5 ms) so zero-queueing
+/// WAN links never false-trigger while real router queues back off promptly.
+const QUEUE_DELAY_MODERATE: Duration = Duration::from_millis(22);
+const RTT_RATIO_MODERATE: f64 = 1.50;
+const QUEUE_DELAY_SEVERE: Duration = Duration::from_millis(45);
+const RTT_RATIO_SEVERE: f64 = 1.85;
 
 #[derive(Clone, Copy)]
 pub struct Counters {

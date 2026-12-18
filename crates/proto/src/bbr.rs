@@ -38,8 +38,8 @@ const STARTUP_FULL_BW_ROUNDS: u8 = 3;
 const DRAIN_CWND_GAIN: f32 = 0.95;
 const DRAIN_MAX_ROUNDS: u8 = 3;
 const PROBE_DOWN_CWND_GAIN: f32 = 1.15;
-const CRUISE_CWND_GAIN: f32 = 1.65;
-const PROBE_UP_CWND_GAIN: f32 = 2.0;
+const CRUISE_CWND_GAIN: f32 = 1.85;
+const PROBE_UP_CWND_GAIN: f32 = 2.10;
 /// BBRv2-style headroom factor below `inflight_hi` during Cruise so shallow-buffer
 /// bottlenecks stay below the tail-drop cliff instead of hammering it every RTT.
 const INFLIGHT_HEADROOM: f64 = 0.85;
@@ -424,18 +424,21 @@ impl DeliveryBbr {
 
             let min_rtt = self.min_rtt();
             let queue_delay = self.smoothed_rtt.saturating_sub(min_rtt);
+            // Keep queueing threshold safely above WAN jitter (±4 ms) + peer
+            // ACK delay (5 ms) so zero-queueing paths (S4/S5) never false-trigger
+            // while real 25+ ms router queues (S6, S4 slow) still back off cleanly.
             let rtt_inflated = min_rtt >= Duration::from_millis(5)
-                && queue_delay >= Duration::from_millis(12)
-                && self.smoothed_rtt.as_secs_f64() >= min_rtt.as_secs_f64() * 1.30;
+                && queue_delay >= Duration::from_millis(22)
+                && self.smoothed_rtt.as_secs_f64() >= min_rtt.as_secs_f64() * 1.50;
             let severe_rtt = min_rtt >= Duration::from_millis(5)
-                && queue_delay >= Duration::from_millis(30)
-                && self.smoothed_rtt.as_secs_f64() >= min_rtt.as_secs_f64() * 1.65;
+                && queue_delay >= Duration::from_millis(40)
+                && self.smoothed_rtt.as_secs_f64() >= min_rtt.as_secs_f64() * 1.80;
             // Distinguish zero-queueing GE burst loss (flat RTT, ~5% mean) from
             // real shallow-buffer tail-drop: RTT inflation triggers immediately
-            // (and escalates with >=5% co-loss), while flat-RTT loss-only backoff
+            // (and escalates with >=8% co-loss), while flat-RTT loss-only backoff
             // requires unmistakable cliff loss (>=12 MSS & >=30%) or 3 consecutive
             // rounds of >=15% loss with >=15% packet-weighted EWMA.
-            let rtt_plus_loss = rtt_inflated && self.round_lost_bytes >= 2 * self.current_mtu && round_loss >= 0.05;
+            let rtt_plus_loss = rtt_inflated && self.round_lost_bytes >= 3 * self.current_mtu && round_loss >= 0.08;
             let severe_loss = rtt_plus_loss || (self.round_lost_bytes >= 12 * self.current_mtu && round_loss >= 0.30);
             let sustained_high_loss =
                 self.high_loss_rounds >= 3 && self.loss_ewma >= 0.15 && self.round_lost_bytes >= 4 * self.current_mtu;
@@ -474,10 +477,10 @@ impl DeliveryBbr {
                 self.clean_rounds = self.clean_rounds.saturating_add(1);
                 if let Some(hi) = self.inflight_hi {
                     // Cruise below `inflight_hi` before probing upward. When RTT shows
-                    // zero queueing (`queue_delay < 10ms`) and smoothed loss is below 9%,
-                    // recover faster (even if app-limited) so transient 5% GE bursts
-                    // never freeze `inflight_hi` at a low rate.
-                    let flat_rtt_low_loss = queue_delay < Duration::from_millis(10) && self.loss_ewma < 0.09;
+                    // no queueing (`queue_delay < 20ms`, safely above WAN jitter + ACK
+                    // delay) and smoothed loss is below 9%, recover faster even if
+                    // app-limited so transient 5% GE bursts never freeze `inflight_hi`.
+                    let flat_rtt_low_loss = queue_delay < Duration::from_millis(20) && self.loss_ewma < 0.09;
                     let needed_rounds = if flat_rtt_low_loss && self.inflight_hi_from_loss {
                         6
                     } else {
@@ -649,10 +652,13 @@ impl DeliveryBbr {
 
     fn record_congestion(&mut self, is_persistent_congestion: bool, lost_bytes: u64) {
         if is_persistent_congestion {
+            // Follow RFC 9002 by collapsing cwnd to min_cwnd immediately, but do
+            // not pin `inflight_hi = min_cwnd` or poison `loss_ewma = 0.25`, which
+            // would trap a 5% GE-loss path at ~0.3 Mbps after a single PTO burst.
             self.cwnd = self.min_cwnd;
-            self.inflight_hi = Some(self.min_cwnd);
+            let half_bdp = (self.bdp() / 2).max(self.min_cwnd);
+            self.inflight_hi = Some(self.inflight_hi.map_or(half_bdp, |prev| prev.min(half_bdp)));
             self.inflight_hi_from_loss = true;
-            self.loss_ewma = 0.25;
             return;
         }
         if lost_bytes == 0 {
@@ -1108,6 +1114,88 @@ mod tests {
         assert!(
             pacing >= 45_000_000,
             "S4 5% GE burst loss must not trap DeliveryBbr at low rate, got {pacing} bps (cwnd={})",
+            bbr.window()
+        );
+    }
+
+    #[test]
+    fn s4_jittered_five_percent_gilbert_elliott_burst_does_not_trap_cwnd() {
+        let start = Instant::now();
+        let mut t = start;
+        let mut bbr = DeliveryBbr::new(Arc::new(DeliveryBbrConfig::default()), start, 1320);
+        let mut pn = 0;
+        let mtu = 1320_u64;
+
+        // Model real S4 WAN jitter + 5 ms ACK delay: initial trough dips to 32 ms
+        // while steady zero-queueing smoothed RTT sits at 44-46 ms (+12..14 ms above min_rtt).
+        let mut rng: u64 = 0x5EED_5405_u64;
+        let mut next_f64 = || {
+            rng = rng.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = rng;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            ((z ^ (z >> 31)) >> 11) as f64 * (1.0 / ((1u64 << 53) as f64))
+        };
+        let mut in_burst = false;
+        let mut app_rate_bps = 4_000_000_u64;
+
+        for round in 0..80 {
+            let rtt = if round == 0 {
+                Duration::from_millis(32)
+            } else {
+                Duration::from_millis(44 + (round % 3) as u64)
+            };
+            let max_pipe_bps = ((bbr.window() as f64 * 8.0) / rtt.as_secs_f64()) as u64;
+            let offered_bps = app_rate_bps.min(max_pipe_bps).clamp(1_000_000, 80_000_000);
+            let total_pkts = (((offered_bps as f64 / 8.0) * rtt.as_secs_f64()) / mtu as f64).round() as u64;
+            let total_pkts = total_pkts.max(8);
+
+            let mut lost_pkts = 0u64;
+            for _ in 0..total_pkts {
+                if in_burst {
+                    lost_pkts += 1;
+                    if next_f64() < 0.40 {
+                        in_burst = false;
+                    }
+                } else if next_f64() < 0.0211 {
+                    in_burst = true;
+                    lost_pkts += 1;
+                }
+            }
+            let acked_pkts = total_pkts.saturating_sub(lost_pkts).max(1);
+            let batches = acked_pkts.div_ceil(4).max(1);
+            let step = rtt / batches as u32;
+            let ack_start = pn;
+            for _ in 0..total_pkts {
+                pn += 1;
+                bbr.on_sent(t, mtu, pn);
+            }
+            let mut acked_pn = ack_start;
+            let mut remaining_acked = acked_pkts;
+            let app_limited = round < 8;
+            for batch in 0..batches {
+                t += step;
+                let sent_t = t.checked_sub(rtt).unwrap_or(t);
+                let count = remaining_acked.min(4);
+                remaining_acked -= count;
+                for _ in 0..count {
+                    acked_pn += 1;
+                    bbr.record_ack(t, sent_t, mtu, app_limited, rtt);
+                }
+                if batch == batches / 2 && lost_pkts > 0 {
+                    bbr.record_congestion(false, lost_pkts * mtu);
+                }
+                bbr.finish_acks(t, bbr.window().min(total_pkts * mtu), app_limited, Some(acked_pn));
+            }
+            if round >= 8 {
+                app_rate_bps = (app_rate_bps.saturating_mul(115) / 100).min(80_000_000);
+            }
+        }
+
+        let pacing = bbr.pacing_rate_bps().unwrap();
+        assert!(
+            pacing >= 45_000_000,
+            "jittered S4 (32ms trough -> 45ms srtt + 5% GE) must not false-trigger RTT inflation, got {pacing} bps (cwnd={})",
             bbr.window()
         );
     }

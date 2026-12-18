@@ -171,11 +171,11 @@ pub fn transport_config() -> Result<Arc<TransportConfig>> {
     // default stalling early pacing and loss recovery by ~10x.
     transport.initial_rtt(Duration::from_millis(30));
     // Size flow-control windows for 80–100 Mbps @ 25–40 ms RTT (~0.4–0.5 MiB BDP)
-    // with ~2x headroom for IDR bursts + recovery, while minimizing standing
-    // hidden send-buffer latency on slow or congested links.
-    transport.stream_receive_window(VarInt::from_u32(1024 * 1024));
+    // with ~3x headroom for IDR bursts + 2-RTT recovery, while keeping send-buffer
+    // memory bounded well below Quinn's 10 MB default.
+    transport.stream_receive_window(VarInt::from_u32(1_536 * 1024));
     transport.receive_window(VarInt::from_u32(6 * 1024 * 1024));
-    transport.send_window(2 * 1024 * 1024);
+    transport.send_window(2_560 * 1024);
     // DeliveryBbr measures full-round delivery rate, so batching ACKs every
     // 5 packets cuts reverse-path ACK overhead by ~2.5x while keeping 5 ms tail
     // ACK latency and fast reorder detection.
