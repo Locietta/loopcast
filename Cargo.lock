@@ -3956,6 +3956,7 @@ version = "0.3.0"
 dependencies = [
  "anyhow",
  "bytes",
+ "quinn-proto",
  "serde",
  "serde_json",
 ]

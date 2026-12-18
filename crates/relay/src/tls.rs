@@ -167,7 +167,7 @@ pub fn build_server_config(identity: ServerIdentity) -> Result<ServerConfig> {
     let mut server_config = ServerConfig::with_crypto(Arc::new(quic_tls));
 
     let mut transport = TransportConfig::default();
-    transport.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
+    transport.congestion_controller_factory(Arc::new(loopcast_proto::bbr::DeliveryBbrConfig::default()));
     // EasyTier intranet RTT is typically 15–40 ms; 30 ms avoids Quinn's 333 ms
     // default stalling early pacing and loss recovery by ~10x.
     transport.initial_rtt(Duration::from_millis(30));
@@ -177,11 +177,12 @@ pub fn build_server_config(identity: ServerIdentity) -> Result<ServerConfig> {
     transport.stream_receive_window(VarInt::from_u32(1_536 * 1024));
     transport.receive_window(VarInt::from_u32(6 * 1024 * 1024));
     transport.send_window(3 * 1024 * 1024);
-    // Keep ACK cadence safe for Quinn's BBR estimator while cutting tail ACK
-    // delay from 25 ms to 5 ms and tolerating minor EasyTier reordering.
+    // DeliveryBbr measures full-round delivery rate, so batching ACKs every
+    // 5 packets cuts reverse-path ACK overhead by ~2.5x while keeping 5 ms tail
+    // ACK latency and fast reorder detection.
     let mut ack_freq = quinn::AckFrequencyConfig::default();
     ack_freq
-        .ack_eliciting_threshold(VarInt::from_u32(1))
+        .ack_eliciting_threshold(VarInt::from_u32(4))
         .max_ack_delay(Some(Duration::from_millis(5)))
         .reordering_threshold(VarInt::from_u32(3));
     transport.ack_frequency_config(Some(ack_freq));

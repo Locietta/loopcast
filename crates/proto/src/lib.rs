@@ -11,6 +11,7 @@
 //! - Unordered QUIC datagrams (RFC 9221) carrying [`AudioDatagram`] frames
 //!   (voice and screen-share audio).
 
+pub mod bbr;
 pub mod link;
 
 use anyhow::{Context, Result, bail, ensure};
