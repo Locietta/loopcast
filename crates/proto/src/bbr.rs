@@ -35,16 +35,16 @@ const STARTUP_FULL_BW_ROUNDS: u8 = 3;
 /// Quinn's pacer paces solely from `Controller::window()`, so Drain and
 /// ProbeBw's post-ProbeUp drain phase must actually lower `cwnd` near 1 BDP
 /// to flush queued packets instead of staying at `2.0 * BDP`.
-const DRAIN_CWND_GAIN: f32 = 0.90;
+const DRAIN_CWND_GAIN: f32 = 0.95;
 const DRAIN_MAX_ROUNDS: u8 = 3;
-const PROBE_DOWN_CWND_GAIN: f32 = 1.0;
-const CRUISE_CWND_GAIN: f32 = 2.0;
-const PROBE_UP_CWND_GAIN: f32 = 2.25;
+const PROBE_DOWN_CWND_GAIN: f32 = 1.15;
+const CRUISE_CWND_GAIN: f32 = 1.65;
+const PROBE_UP_CWND_GAIN: f32 = 2.0;
 /// BBRv2-style headroom factor below `inflight_hi` during Cruise so shallow-buffer
 /// bottlenecks stay below the tail-drop cliff instead of hammering it every RTT.
 const INFLIGHT_HEADROOM: f64 = 0.85;
 /// Clean rounds to cruise below `inflight_hi` before probing upward again.
-const INFLIGHT_HI_PROBE_ROUNDS: u32 = 16;
+const INFLIGHT_HI_PROBE_ROUNDS: u32 = 12;
 const PROBE_BW_GAINS: [f32; 6] = [1.25, 0.75, 1.0, 1.0, 1.0, 1.0];
 
 /// Kathleen Nichols' 3-sample windowed maximum filter over round numbers.
@@ -180,6 +180,7 @@ pub struct DeliveryBbr {
 
     // BBRv2 safety ceiling against queue buildup & shallow-buffer standing loss.
     loss_ewma: f64,
+    high_loss_rounds: u8,
     inflight_hi: Option<u64>,
     inflight_hi_from_loss: bool,
     clean_rounds: u32,
@@ -227,6 +228,7 @@ impl DeliveryBbr {
             probe_rtt_last_started: now,
             probe_rtt_exit_at: None,
             loss_ewma: 0.0,
+            high_loss_rounds: 0,
             inflight_hi: None,
             inflight_hi_from_loss: false,
             clean_rounds: 0,
@@ -407,19 +409,36 @@ impl DeliveryBbr {
             } else {
                 0.0
             };
-            self.loss_ewma = self.loss_ewma * 0.65 + round_loss * 0.35;
+            // Weight EWMA alpha by round packet count so a single 3-4 packet
+            // Gilbert-Elliott burst during a low-rate round (~10 pkts) cannot
+            // spike `loss_ewma` and trap `inflight_hi` near `min_cwnd`.
+            let round_pkts = (total_round_bytes as f64 / self.current_mtu as f64).max(1.0);
+            let loss_alpha = (round_pkts / (round_pkts + 40.0)).clamp(0.05, 0.35);
+            self.loss_ewma = self.loss_ewma * (1.0 - loss_alpha) + round_loss * loss_alpha;
+
+            if self.round_lost_bytes >= 4 * self.current_mtu && round_loss >= 0.15 {
+                self.high_loss_rounds = self.high_loss_rounds.saturating_add(1);
+            } else {
+                self.high_loss_rounds = 0;
+            }
 
             let min_rtt = self.min_rtt();
             let queue_delay = self.smoothed_rtt.saturating_sub(min_rtt);
             let rtt_inflated = min_rtt >= Duration::from_millis(5)
-                && queue_delay >= Duration::from_millis(20)
-                && self.smoothed_rtt.as_secs_f64() >= min_rtt.as_secs_f64() * 1.45;
+                && queue_delay >= Duration::from_millis(12)
+                && self.smoothed_rtt.as_secs_f64() >= min_rtt.as_secs_f64() * 1.30;
             let severe_rtt = min_rtt >= Duration::from_millis(5)
-                && queue_delay >= Duration::from_millis(40)
-                && self.smoothed_rtt.as_secs_f64() >= min_rtt.as_secs_f64() * 1.75;
-            let severe_loss = self.round_lost_bytes >= 6 * self.current_mtu && round_loss >= 0.20;
+                && queue_delay >= Duration::from_millis(30)
+                && self.smoothed_rtt.as_secs_f64() >= min_rtt.as_secs_f64() * 1.65;
+            // Distinguish zero-queueing GE burst loss (flat RTT, ~5% mean) from
+            // real shallow-buffer tail-drop: RTT inflation triggers immediately
+            // (and escalates with >=5% co-loss), while flat-RTT loss-only backoff
+            // requires unmistakable cliff loss (>=12 MSS & >=30%) or 3 consecutive
+            // rounds of >=15% loss with >=15% packet-weighted EWMA.
+            let rtt_plus_loss = rtt_inflated && self.round_lost_bytes >= 2 * self.current_mtu && round_loss >= 0.05;
+            let severe_loss = rtt_plus_loss || (self.round_lost_bytes >= 12 * self.current_mtu && round_loss >= 0.30);
             let sustained_high_loss =
-                self.round_lost_bytes >= 3 * self.current_mtu && self.loss_ewma >= 0.10 && round_loss >= 0.08;
+                self.high_loss_rounds >= 3 && self.loss_ewma >= 0.15 && self.round_lost_bytes >= 4 * self.current_mtu;
             let ecn_congested = self.round_ecn_events > 0;
             let congested = rtt_inflated || severe_loss || sustained_high_loss || ecn_congested;
 
@@ -454,14 +473,21 @@ impl DeliveryBbr {
             } else {
                 self.clean_rounds = self.clean_rounds.saturating_add(1);
                 if let Some(hi) = self.inflight_hi {
-                    // Cruise cleanly below `inflight_hi` for at least `INFLIGHT_HI_PROBE_ROUNDS`
-                    // before probing upward so shallow-buffer links don't hit the tail-drop
-                    // cliff every 6 RTTs.
-                    let ready_to_probe = self.clean_rounds >= INFLIGHT_HI_PROBE_ROUNDS
-                        && ((self.mode == Mode::ProbeBw && self.cycle_idx == 0 && !round_app_limited)
-                            || self.loss_ewma < 0.04);
+                    // Cruise below `inflight_hi` before probing upward. When RTT shows
+                    // zero queueing (`queue_delay < 10ms`) and smoothed loss is below 9%,
+                    // recover faster (even if app-limited) so transient 5% GE bursts
+                    // never freeze `inflight_hi` at a low rate.
+                    let flat_rtt_low_loss = queue_delay < Duration::from_millis(10) && self.loss_ewma < 0.09;
+                    let needed_rounds = if flat_rtt_low_loss && self.inflight_hi_from_loss {
+                        6
+                    } else {
+                        INFLIGHT_HI_PROBE_ROUNDS
+                    };
+                    let ready_to_probe = self.clean_rounds >= needed_rounds
+                        && (flat_rtt_low_loss
+                            || (self.mode == Mode::ProbeBw && self.cycle_idx == 0 && !round_app_limited));
                     if ready_to_probe {
-                        let grown = ((hi as f64 * 1.25) as u64).max(hi + 2 * self.current_mtu);
+                        let grown = ((hi as f64 * 1.40) as u64).max(hi + 4 * self.current_mtu);
                         if grown >= self.target_cwnd(CRUISE_CWND_GAIN) {
                             self.inflight_hi = None;
                             self.inflight_hi_from_loss = false;
@@ -759,7 +785,7 @@ mod tests {
             (65_000_000..=95_000_000).contains(&pacing),
             "expected ~80 Mbps delivery rate with 8-pkt ACK batching, got {pacing}"
         );
-        assert!(bbr.window() >= 400_000, "expected >=400 KB cwnd, got {}", bbr.window());
+        assert!(bbr.window() >= 350_000, "expected >=350 KB cwnd, got {}", bbr.window());
     }
 
     #[test]
@@ -788,7 +814,7 @@ mod tests {
             "expected >=60 Mbps under 5% random non-congestive loss, got {pacing}"
         );
         assert!(
-            bbr.window() >= 550_000,
+            bbr.window() >= 450_000,
             "cwnd collapsed under 5% random loss: {}",
             bbr.window()
         );
@@ -1003,6 +1029,86 @@ mod tests {
         assert!(
             probe_bw_round - drain_round <= usize::from(DRAIN_MAX_ROUNDS),
             "Drain must complete within {DRAIN_MAX_ROUNDS} rounds (entered {drain_round}, exited {probe_bw_round})"
+        );
+    }
+
+    #[test]
+    fn s4_five_percent_gilbert_elliott_burst_loss_does_not_trap_cwnd() {
+        let start = Instant::now();
+        let mut t = start;
+        let mut bbr = DeliveryBbr::new(Arc::new(DeliveryBbrConfig::default()), start, 1320);
+        let mut pn = 0;
+        let rtt = Duration::from_millis(40);
+        let mtu = 1320_u64;
+
+        // Deterministic Gilbert-Elliott 5% average burst loss (mean burst ~2.5 pkts):
+        // p_bad = 0.0211, p_good = 0.40 -> stationary loss ~ 5.0%.
+        let mut rng: u64 = 0x5EED_5404_u64;
+        let mut next_f64 = || {
+            rng = rng.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = rng;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            ((z ^ (z >> 31)) >> 11) as f64 * (1.0 / ((1u64 << 53) as f64))
+        };
+        let mut in_burst = false;
+
+        // Start from a low app-limited rate (~3 Mbps, ~11 pkts/round) where a single
+        // 3-4 pkt GE burst exceeds 25% of the round, then ramp up toward an 80 Mbps pipe.
+        let mut app_rate_bps = 3_000_000_u64;
+        for round in 0..80 {
+            let max_pipe_bps = ((bbr.window() as f64 * 8.0) / rtt.as_secs_f64()) as u64;
+            let offered_bps = app_rate_bps.min(max_pipe_bps).clamp(1_000_000, 80_000_000);
+            let total_pkts = (((offered_bps as f64 / 8.0) * rtt.as_secs_f64()) / mtu as f64).round() as u64;
+            let total_pkts = total_pkts.max(8);
+
+            let mut lost_pkts = 0u64;
+            for _ in 0..total_pkts {
+                if in_burst {
+                    lost_pkts += 1;
+                    if next_f64() < 0.40 {
+                        in_burst = false;
+                    }
+                } else if next_f64() < 0.0211 {
+                    in_burst = true;
+                    lost_pkts += 1;
+                }
+            }
+            let acked_pkts = total_pkts.saturating_sub(lost_pkts).max(1);
+            let batches = acked_pkts.div_ceil(4).max(1);
+            let step = rtt / batches as u32;
+            let ack_start = pn;
+            for _ in 0..total_pkts {
+                pn += 1;
+                bbr.on_sent(t, mtu, pn);
+            }
+            let mut acked_pn = ack_start;
+            let mut remaining_acked = acked_pkts;
+            let app_limited = round < 10;
+            for batch in 0..batches {
+                t += step;
+                let sent_t = t.checked_sub(rtt).unwrap_or(t);
+                let count = remaining_acked.min(4);
+                remaining_acked -= count;
+                for _ in 0..count {
+                    acked_pn += 1;
+                    bbr.record_ack(t, sent_t, mtu, app_limited, rtt);
+                }
+                if batch == batches / 2 && lost_pkts > 0 {
+                    bbr.record_congestion(false, lost_pkts * mtu);
+                }
+                bbr.finish_acks(t, bbr.window().min(total_pkts * mtu), app_limited, Some(acked_pn));
+            }
+            if round >= 10 {
+                app_rate_bps = (app_rate_bps.saturating_mul(115) / 100).min(80_000_000);
+            }
+        }
+
+        let pacing = bbr.pacing_rate_bps().unwrap();
+        assert!(
+            pacing >= 45_000_000,
+            "S4 5% GE burst loss must not trap DeliveryBbr at low rate, got {pacing} bps (cwnd={})",
+            bbr.window()
         );
     }
 }

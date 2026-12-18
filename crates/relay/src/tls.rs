@@ -171,12 +171,12 @@ pub fn build_server_config(identity: ServerIdentity) -> Result<ServerConfig> {
     // EasyTier intranet RTT is typically 15–40 ms; 30 ms avoids Quinn's 333 ms
     // default stalling early pacing and loss recovery by ~10x.
     transport.initial_rtt(Duration::from_millis(30));
-    // Size flow-control windows for 100 Mbps @ 40 ms RTT (~0.5 MiB BDP) with
-    // 3x headroom for IDR bursts + recovery, while bounding memory and avoiding
-    // multi-second hidden send-buffer bloat for slow viewers.
-    transport.stream_receive_window(VarInt::from_u32(1_536 * 1024));
+    // Size flow-control windows for 80–100 Mbps @ 25–40 ms RTT (~0.4–0.5 MiB BDP)
+    // with ~2x headroom for IDR bursts + recovery, while minimizing standing
+    // hidden send-buffer latency on slow or congested viewers.
+    transport.stream_receive_window(VarInt::from_u32(1024 * 1024));
     transport.receive_window(VarInt::from_u32(6 * 1024 * 1024));
-    transport.send_window(3 * 1024 * 1024);
+    transport.send_window(2 * 1024 * 1024);
     // DeliveryBbr measures full-round delivery rate, so batching ACKs every
     // 5 packets cuts reverse-path ACK overhead by ~2.5x while keeping 5 ms tail
     // ACK latency and fast reorder detection.
