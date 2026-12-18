@@ -21,7 +21,7 @@ use loopcast_proto::scheduler::{
 };
 use loopcast_proto::video_dgram::{
     FramePacketizeMeta, LINK_FB_DATAGRAM_MAGIC, LinkFeedbackDatagram, NACK_DATAGRAM_MAGIC, NackDatagram,
-    VIDEO_DATAGRAM_MAGIC, VideoSymbolDatagram, interleave_frame_packets, packetize_frame,
+    VIDEO_DATAGRAM_MAGIC, VideoSymbolDatagram, interleave_frame_packets, packetize_frame_for_burst,
 };
 use loopcast_proto::{
     AUDIO_DATAGRAM_MAGIC, AudioCodec, AudioDatagram, AudioDatagramHeader, AudioKind, COLOR_BT709, ClientMsg,
@@ -629,6 +629,7 @@ impl BenchStreamer {
                         if frame.keyframe {
                             gop_id = gop_id.wrapping_add(1).max(1);
                             sched.evict_older_gop(gop_id);
+                            cache.clear();
                         } else if gop_id == 0 {
                             continue;
                         }
@@ -648,7 +649,8 @@ impl BenchStreamer {
                         };
                         let blocks = {
                             let mut f = fec.lock().unwrap();
-                            packetize_frame(meta, &frame.data, |k, total_blocks, depth| {
+                            let burst = f.avg_burst();
+                            packetize_frame_for_burst(meta, &frame.data, burst, |k, total_blocks, depth| {
                                 f.choose_parity_m(k, total_blocks, depth, frame.keyframe)
                             })
                         };
@@ -1285,8 +1287,9 @@ impl BenchViewer {
             tokio::spawn(async move {
                 let mut reassembler = VideoReassembler::new(streamer_id, SHARE_ID, Instant::now());
                 let mut last_frame_seq: Option<u64> = None;
-                let mut timer = tokio::time::interval(Duration::from_millis(5));
+                let mut timer = tokio::time::interval(Duration::from_millis(3));
                 timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                let mut cached_rtt = Duration::from_millis(30);
 
                 let deliver = |frames: Vec<loopcast_proto::reassembly::ReassembledFrame>,
                                now: Instant,
@@ -1382,6 +1385,11 @@ impl BenchViewer {
                                 VIDEO_DATAGRAM_MAGIC => {
                                     if let Ok(pkt) = VideoSymbolDatagram::decode(raw) {
                                         let ready = reassembler.on_datagram(pkt, now);
+                                        if enable_nack {
+                                            for nack in reassembler.poll_nacks(now, cached_rtt, true) {
+                                                let _ = conn.send_datagram(nack.encode());
+                                            }
+                                        }
                                         if !ready.is_empty() {
                                             deliver(ready, now, &mut last_frame_seq, &mut reassembler);
                                         }
@@ -1393,6 +1401,7 @@ impl BenchViewer {
                         _ = timer.tick() => {
                             let now = Instant::now();
                             let rtt = conn.stats().path.rtt;
+                            cached_rtt = rtt;
                             let actions = reassembler.poll_maintenance(now, rtt, enable_nack);
                             for nack in actions.nacks {
                                 let _ = conn.send_datagram(nack.encode());

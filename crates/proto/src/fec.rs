@@ -21,10 +21,14 @@ pub const MAX_SOURCE_SYMBOLS: usize = 32;
 pub const MAX_PARITY_SYMBOLS: usize = 32;
 
 struct GfTables {
-    exp: [u8; 512],
-    log: [u8; 256],
     inv: [u8; 256],
     mul: [[u8; 256]; 256],
+    /// Split-nibble multiplication tables for SIMD `pshufb` (`mul_lo[c][x] = c * x`,
+    /// `mul_hi[c][x] = c * (x << 4)`). Fits in 8 KiB (L1D cache).
+    mul_lo: [[u8; 16]; 256],
+    mul_hi: [[u8; 16]; 256],
+    /// Detected SIMD tier on x86_64: `2` = AVX2, `1` = SSSE3, `0` = scalar.
+    simd_mode: u8,
 }
 
 fn gf_tables() -> &'static GfTables {
@@ -51,15 +55,38 @@ fn gf_tables() -> &'static GfTables {
         }
 
         let mut mul = [[0u8; 256]; 256];
+        let mut mul_lo = [[0u8; 16]; 256];
+        let mut mul_hi = [[0u8; 16]; 256];
         for a in 1..=255usize {
             let la = log[a] as usize;
             let row = &mut mul[a];
             for b in 1..=255usize {
                 row[b] = exp[la + log[b] as usize];
             }
+            for n in 0..16usize {
+                mul_lo[a][n] = row[n];
+                mul_hi[a][n] = row[n << 4];
+            }
         }
 
-        GfTables { exp, log, inv, mul }
+        #[cfg(target_arch = "x86_64")]
+        let simd_mode = if std::arch::is_x86_feature_detected!("avx2") {
+            2
+        } else if std::arch::is_x86_feature_detected!("ssse3") {
+            1
+        } else {
+            0
+        };
+        #[cfg(not(target_arch = "x86_64"))]
+        let simd_mode = 0;
+
+        GfTables {
+            inv,
+            mul,
+            mul_lo,
+            mul_hi,
+            simd_mode,
+        }
     })
 }
 
@@ -74,22 +101,380 @@ fn gf_inv(t: &GfTables, a: u8) -> u8 {
     t.inv[a as usize]
 }
 
+#[inline]
+fn xor_slices_scalar(dst: &mut [u8], src: &[u8]) {
+    let (d_chunks, d_rem) = dst.as_chunks_mut::<8>();
+    let (s_chunks, s_rem) = src.as_chunks::<8>();
+    for (dc, sc) in d_chunks.iter_mut().zip(s_chunks.iter()) {
+        let a = u64::from_ne_bytes(*dc);
+        let b = u64::from_ne_bytes(*sc);
+        *dc = (a ^ b).to_ne_bytes();
+    }
+    for (d, &s) in d_rem.iter_mut().zip(s_rem) {
+        *d ^= s;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn xor_slices_avx2(dst: &mut [u8], src: &[u8]) {
+    use std::arch::x86_64::*;
+    let len = dst.len();
+    let d_ptr = dst.as_mut_ptr();
+    let s_ptr = src.as_ptr();
+    let mut i = 0usize;
+    // SAFETY: `i + 64 <= len == src.len()`, unaligned loads/stores on valid slices.
+    unsafe {
+        while i + 64 <= len {
+            let d0 = _mm256_loadu_si256(d_ptr.add(i).cast());
+            let s0 = _mm256_loadu_si256(s_ptr.add(i).cast());
+            let d1 = _mm256_loadu_si256(d_ptr.add(i + 32).cast());
+            let s1 = _mm256_loadu_si256(s_ptr.add(i + 32).cast());
+            _mm256_storeu_si256(d_ptr.add(i).cast(), _mm256_xor_si256(d0, s0));
+            _mm256_storeu_si256(d_ptr.add(i + 32).cast(), _mm256_xor_si256(d1, s1));
+            i += 64;
+        }
+        if i + 32 <= len {
+            let d0 = _mm256_loadu_si256(d_ptr.add(i).cast());
+            let s0 = _mm256_loadu_si256(s_ptr.add(i).cast());
+            _mm256_storeu_si256(d_ptr.add(i).cast(), _mm256_xor_si256(d0, s0));
+            i += 32;
+        }
+    }
+    if i < len {
+        xor_slices_scalar(&mut dst[i..], &src[i..]);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn gf_mul_add_avx2(dst: &mut [u8], src: &[u8], lo: &[u8; 16], hi: &[u8; 16], row: &[u8; 256]) {
+    use std::arch::x86_64::*;
+    let len = dst.len();
+    let d_ptr = dst.as_mut_ptr();
+    let s_ptr = src.as_ptr();
+    let mut i = 0usize;
+    // SAFETY: `lo`/`hi` are 16-byte arrays; all slice loads/stores stay within `len`.
+    unsafe {
+        let lo_128 = _mm_loadu_si128(lo.as_ptr().cast());
+        let hi_128 = _mm_loadu_si128(hi.as_ptr().cast());
+        let lo_v = _mm256_broadcastsi128_si256(lo_128);
+        let hi_v = _mm256_broadcastsi128_si256(hi_128);
+        let mask_0f = _mm256_set1_epi8(0x0f);
+
+        while i + 64 <= len {
+            let s0 = _mm256_loadu_si256(s_ptr.add(i).cast());
+            let s1 = _mm256_loadu_si256(s_ptr.add(i + 32).cast());
+            let d0 = _mm256_loadu_si256(d_ptr.add(i).cast());
+            let d1 = _mm256_loadu_si256(d_ptr.add(i + 32).cast());
+
+            let lo0 = _mm256_and_si256(s0, mask_0f);
+            let hi0 = _mm256_and_si256(_mm256_srli_epi16(s0, 4), mask_0f);
+            let p0 = _mm256_xor_si256(_mm256_shuffle_epi8(lo_v, lo0), _mm256_shuffle_epi8(hi_v, hi0));
+
+            let lo1 = _mm256_and_si256(s1, mask_0f);
+            let hi1 = _mm256_and_si256(_mm256_srli_epi16(s1, 4), mask_0f);
+            let p1 = _mm256_xor_si256(_mm256_shuffle_epi8(lo_v, lo1), _mm256_shuffle_epi8(hi_v, hi1));
+
+            _mm256_storeu_si256(d_ptr.add(i).cast(), _mm256_xor_si256(d0, p0));
+            _mm256_storeu_si256(d_ptr.add(i + 32).cast(), _mm256_xor_si256(d1, p1));
+            i += 64;
+        }
+        if i + 32 <= len {
+            let s0 = _mm256_loadu_si256(s_ptr.add(i).cast());
+            let d0 = _mm256_loadu_si256(d_ptr.add(i).cast());
+            let lo0 = _mm256_and_si256(s0, mask_0f);
+            let hi0 = _mm256_and_si256(_mm256_srli_epi16(s0, 4), mask_0f);
+            let p0 = _mm256_xor_si256(_mm256_shuffle_epi8(lo_v, lo0), _mm256_shuffle_epi8(hi_v, hi0));
+            _mm256_storeu_si256(d_ptr.add(i).cast(), _mm256_xor_si256(d0, p0));
+            i += 32;
+        }
+        if i + 16 <= len {
+            let mask_128 = _mm_set1_epi8(0x0f);
+            let s0 = _mm_loadu_si128(s_ptr.add(i).cast());
+            let d0 = _mm_loadu_si128(d_ptr.add(i).cast());
+            let lo0 = _mm_and_si128(s0, mask_128);
+            let hi0 = _mm_and_si128(_mm_srli_epi16(s0, 4), mask_128);
+            let p0 = _mm_xor_si128(_mm_shuffle_epi8(lo_128, lo0), _mm_shuffle_epi8(hi_128, hi0));
+            _mm_storeu_si128(d_ptr.add(i).cast(), _mm_xor_si128(d0, p0));
+            i += 16;
+        }
+    }
+    for (d, &s) in dst[i..].iter_mut().zip(&src[i..]) {
+        *d ^= row[s as usize];
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn gf_mul_write_avx2(dst: &mut [u8], src: &[u8], lo: &[u8; 16], hi: &[u8; 16], row: &[u8; 256]) {
+    use std::arch::x86_64::*;
+    let len = dst.len();
+    let d_ptr = dst.as_mut_ptr();
+    let s_ptr = src.as_ptr();
+    let mut i = 0usize;
+    // SAFETY: `lo`/`hi` are 16-byte arrays; all slice loads/stores stay within `len`.
+    unsafe {
+        let lo_128 = _mm_loadu_si128(lo.as_ptr().cast());
+        let hi_128 = _mm_loadu_si128(hi.as_ptr().cast());
+        let lo_v = _mm256_broadcastsi128_si256(lo_128);
+        let hi_v = _mm256_broadcastsi128_si256(hi_128);
+        let mask_0f = _mm256_set1_epi8(0x0f);
+
+        while i + 64 <= len {
+            let s0 = _mm256_loadu_si256(s_ptr.add(i).cast());
+            let s1 = _mm256_loadu_si256(s_ptr.add(i + 32).cast());
+
+            let lo0 = _mm256_and_si256(s0, mask_0f);
+            let hi0 = _mm256_and_si256(_mm256_srli_epi16(s0, 4), mask_0f);
+            let p0 = _mm256_xor_si256(_mm256_shuffle_epi8(lo_v, lo0), _mm256_shuffle_epi8(hi_v, hi0));
+
+            let lo1 = _mm256_and_si256(s1, mask_0f);
+            let hi1 = _mm256_and_si256(_mm256_srli_epi16(s1, 4), mask_0f);
+            let p1 = _mm256_xor_si256(_mm256_shuffle_epi8(lo_v, lo1), _mm256_shuffle_epi8(hi_v, hi1));
+
+            _mm256_storeu_si256(d_ptr.add(i).cast(), p0);
+            _mm256_storeu_si256(d_ptr.add(i + 32).cast(), p1);
+            i += 64;
+        }
+        if i + 32 <= len {
+            let s0 = _mm256_loadu_si256(s_ptr.add(i).cast());
+            let lo0 = _mm256_and_si256(s0, mask_0f);
+            let hi0 = _mm256_and_si256(_mm256_srli_epi16(s0, 4), mask_0f);
+            let p0 = _mm256_xor_si256(_mm256_shuffle_epi8(lo_v, lo0), _mm256_shuffle_epi8(hi_v, hi0));
+            _mm256_storeu_si256(d_ptr.add(i).cast(), p0);
+            i += 32;
+        }
+        if i + 16 <= len {
+            let mask_128 = _mm_set1_epi8(0x0f);
+            let s0 = _mm_loadu_si128(s_ptr.add(i).cast());
+            let lo0 = _mm_and_si128(s0, mask_128);
+            let hi0 = _mm_and_si128(_mm_srli_epi16(s0, 4), mask_128);
+            let p0 = _mm_xor_si128(_mm_shuffle_epi8(lo_128, lo0), _mm_shuffle_epi8(hi_128, hi0));
+            _mm_storeu_si128(d_ptr.add(i).cast(), p0);
+            i += 16;
+        }
+    }
+    for (d, &s) in dst[i..].iter_mut().zip(&src[i..]) {
+        *d = row[s as usize];
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn gf_mul_scale_avx2(buf: &mut [u8], lo: &[u8; 16], hi: &[u8; 16], row: &[u8; 256]) {
+    use std::arch::x86_64::*;
+    let len = buf.len();
+    let ptr = buf.as_mut_ptr();
+    let mut i = 0usize;
+    // SAFETY: `lo`/`hi` are 16-byte arrays; all slice loads/stores stay within `len`.
+    unsafe {
+        let lo_128 = _mm_loadu_si128(lo.as_ptr().cast());
+        let hi_128 = _mm_loadu_si128(hi.as_ptr().cast());
+        let lo_v = _mm256_broadcastsi128_si256(lo_128);
+        let hi_v = _mm256_broadcastsi128_si256(hi_128);
+        let mask_0f = _mm256_set1_epi8(0x0f);
+
+        while i + 32 <= len {
+            let s0 = _mm256_loadu_si256(ptr.add(i).cast());
+            let lo0 = _mm256_and_si256(s0, mask_0f);
+            let hi0 = _mm256_and_si256(_mm256_srli_epi16(s0, 4), mask_0f);
+            let p0 = _mm256_xor_si256(_mm256_shuffle_epi8(lo_v, lo0), _mm256_shuffle_epi8(hi_v, hi0));
+            _mm256_storeu_si256(ptr.add(i).cast(), p0);
+            i += 32;
+        }
+        if i + 16 <= len {
+            let mask_128 = _mm_set1_epi8(0x0f);
+            let s0 = _mm_loadu_si128(ptr.add(i).cast());
+            let lo0 = _mm_and_si128(s0, mask_128);
+            let hi0 = _mm_and_si128(_mm_srli_epi16(s0, 4), mask_128);
+            let p0 = _mm_xor_si128(_mm_shuffle_epi8(lo_128, lo0), _mm_shuffle_epi8(hi_128, hi0));
+            _mm_storeu_si128(ptr.add(i).cast(), p0);
+            i += 16;
+        }
+    }
+    for d in &mut buf[i..] {
+        *d = row[*d as usize];
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "ssse3")]
+unsafe fn gf_mul_add_ssse3(dst: &mut [u8], src: &[u8], lo: &[u8; 16], hi: &[u8; 16], row: &[u8; 256]) {
+    use std::arch::x86_64::*;
+    let len = dst.len();
+    let d_ptr = dst.as_mut_ptr();
+    let s_ptr = src.as_ptr();
+    let mut i = 0usize;
+    // SAFETY: `lo`/`hi` are 16-byte arrays; all slice loads/stores stay within `len`.
+    unsafe {
+        let lo_128 = _mm_loadu_si128(lo.as_ptr().cast());
+        let hi_128 = _mm_loadu_si128(hi.as_ptr().cast());
+        let mask_0f = _mm_set1_epi8(0x0f);
+        while i + 16 <= len {
+            let s0 = _mm_loadu_si128(s_ptr.add(i).cast());
+            let d0 = _mm_loadu_si128(d_ptr.add(i).cast());
+            let lo0 = _mm_and_si128(s0, mask_0f);
+            let hi0 = _mm_and_si128(_mm_srli_epi16(s0, 4), mask_0f);
+            let p0 = _mm_xor_si128(_mm_shuffle_epi8(lo_128, lo0), _mm_shuffle_epi8(hi_128, hi0));
+            _mm_storeu_si128(d_ptr.add(i).cast(), _mm_xor_si128(d0, p0));
+            i += 16;
+        }
+    }
+    for (d, &s) in dst[i..].iter_mut().zip(&src[i..]) {
+        *d ^= row[s as usize];
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "ssse3")]
+unsafe fn gf_mul_write_ssse3(dst: &mut [u8], src: &[u8], lo: &[u8; 16], hi: &[u8; 16], row: &[u8; 256]) {
+    use std::arch::x86_64::*;
+    let len = dst.len();
+    let d_ptr = dst.as_mut_ptr();
+    let s_ptr = src.as_ptr();
+    let mut i = 0usize;
+    // SAFETY: `lo`/`hi` are 16-byte arrays; all slice loads/stores stay within `len`.
+    unsafe {
+        let lo_128 = _mm_loadu_si128(lo.as_ptr().cast());
+        let hi_128 = _mm_loadu_si128(hi.as_ptr().cast());
+        let mask_0f = _mm_set1_epi8(0x0f);
+        while i + 16 <= len {
+            let s0 = _mm_loadu_si128(s_ptr.add(i).cast());
+            let lo0 = _mm_and_si128(s0, mask_0f);
+            let hi0 = _mm_and_si128(_mm_srli_epi16(s0, 4), mask_0f);
+            let p0 = _mm_xor_si128(_mm_shuffle_epi8(lo_128, lo0), _mm_shuffle_epi8(hi_128, hi0));
+            _mm_storeu_si128(d_ptr.add(i).cast(), p0);
+            i += 16;
+        }
+    }
+    for (d, &s) in dst[i..].iter_mut().zip(&src[i..]) {
+        *d = row[s as usize];
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "ssse3")]
+unsafe fn gf_mul_scale_ssse3(buf: &mut [u8], lo: &[u8; 16], hi: &[u8; 16], row: &[u8; 256]) {
+    use std::arch::x86_64::*;
+    let len = buf.len();
+    let ptr = buf.as_mut_ptr();
+    let mut i = 0usize;
+    // SAFETY: `lo`/`hi` are 16-byte arrays; all slice loads/stores stay within `len`.
+    unsafe {
+        let lo_128 = _mm_loadu_si128(lo.as_ptr().cast());
+        let hi_128 = _mm_loadu_si128(hi.as_ptr().cast());
+        let mask_0f = _mm_set1_epi8(0x0f);
+        while i + 16 <= len {
+            let s0 = _mm_loadu_si128(ptr.add(i).cast());
+            let lo0 = _mm_and_si128(s0, mask_0f);
+            let hi0 = _mm_and_si128(_mm_srli_epi16(s0, 4), mask_0f);
+            let p0 = _mm_xor_si128(_mm_shuffle_epi8(lo_128, lo0), _mm_shuffle_epi8(hi_128, hi0));
+            _mm_storeu_si128(ptr.add(i).cast(), p0);
+            i += 16;
+        }
+    }
+    for d in &mut buf[i..] {
+        *d = row[*d as usize];
+    }
+}
+
 /// Computes `dst[i] ^= coeff * src[i]` over GF(2^8).
 #[inline]
 fn gf_mul_add_slice(t: &GfTables, dst: &mut [u8], src: &[u8], coeff: u8) {
-    debug_assert_eq!(dst.len(), src.len());
+    assert_eq!(dst.len(), src.len());
     if coeff == 0 {
         return;
     }
     if coeff == 1 {
-        for (d, &s) in dst.iter_mut().zip(src.iter()) {
-            *d ^= s;
+        #[cfg(target_arch = "x86_64")]
+        if t.simd_mode == 2 {
+            // SAFETY: `simd_mode == 2` verified AVX2 support at init.
+            unsafe { xor_slices_avx2(dst, src) };
+            return;
         }
+        xor_slices_scalar(dst, src);
         return;
     }
-    let row = &t.mul[coeff as usize];
+    let c = coeff as usize;
+    let row = &t.mul[c];
+    #[cfg(target_arch = "x86_64")]
+    {
+        if t.simd_mode == 2 {
+            // SAFETY: `simd_mode == 2` verified AVX2 support at init.
+            unsafe { gf_mul_add_avx2(dst, src, &t.mul_lo[c], &t.mul_hi[c], row) };
+            return;
+        }
+        if t.simd_mode == 1 {
+            // SAFETY: `simd_mode == 1` verified SSSE3 support at init.
+            unsafe { gf_mul_add_ssse3(dst, src, &t.mul_lo[c], &t.mul_hi[c], row) };
+            return;
+        }
+    }
     for (d, &s) in dst.iter_mut().zip(src.iter()) {
         *d ^= row[s as usize];
+    }
+}
+
+/// Computes `dst[i] = coeff * src[i]` over GF(2^8) without requiring `dst` to be zeroed first.
+#[inline]
+fn gf_mul_write_slice(t: &GfTables, dst: &mut [u8], src: &[u8], coeff: u8) {
+    assert_eq!(dst.len(), src.len());
+    if coeff == 0 {
+        dst.fill(0);
+        return;
+    }
+    if coeff == 1 {
+        dst.copy_from_slice(src);
+        return;
+    }
+    let c = coeff as usize;
+    let row = &t.mul[c];
+    #[cfg(target_arch = "x86_64")]
+    {
+        if t.simd_mode == 2 {
+            // SAFETY: `simd_mode == 2` verified AVX2 support at init.
+            unsafe { gf_mul_write_avx2(dst, src, &t.mul_lo[c], &t.mul_hi[c], row) };
+            return;
+        }
+        if t.simd_mode == 1 {
+            // SAFETY: `simd_mode == 1` verified SSSE3 support at init.
+            unsafe { gf_mul_write_ssse3(dst, src, &t.mul_lo[c], &t.mul_hi[c], row) };
+            return;
+        }
+    }
+    for (d, &s) in dst.iter_mut().zip(src.iter()) {
+        *d = row[s as usize];
+    }
+}
+
+/// Computes `buf[i] = coeff * buf[i]` in-place over GF(2^8).
+#[inline]
+fn gf_mul_scale_in_place(t: &GfTables, buf: &mut [u8], coeff: u8) {
+    if coeff == 1 {
+        return;
+    }
+    if coeff == 0 {
+        buf.fill(0);
+        return;
+    }
+    let c = coeff as usize;
+    let row = &t.mul[c];
+    #[cfg(target_arch = "x86_64")]
+    {
+        if t.simd_mode == 2 {
+            // SAFETY: `simd_mode == 2` verified AVX2 support at init.
+            unsafe { gf_mul_scale_avx2(buf, &t.mul_lo[c], &t.mul_hi[c], row) };
+            return;
+        }
+        if t.simd_mode == 1 {
+            // SAFETY: `simd_mode == 1` verified SSSE3 support at init.
+            unsafe { gf_mul_scale_ssse3(buf, &t.mul_lo[c], &t.mul_hi[c], row) };
+            return;
+        }
+    }
+    for d in buf {
+        *d = row[*d as usize];
     }
 }
 
@@ -114,8 +499,9 @@ pub fn encode_parity_symbol(sources: &[&[u8]], parity_idx: usize, out: &mut [u8]
     }
 
     let t = gf_tables();
-    out.fill(0);
-    for (j, src) in sources.iter().enumerate() {
+    let coeff0 = cauchy_coeff(t, k, parity_idx, 0);
+    gf_mul_write_slice(t, out, sources[0], coeff0);
+    for (j, src) in sources.iter().enumerate().skip(1) {
         let coeff = cauchy_coeff(t, k, parity_idx, j);
         gf_mul_add_slice(t, out, src, coeff);
     }
@@ -137,34 +523,39 @@ pub fn encode_parity_block(sources: &[&[u8]], m: usize, sym_len: usize) -> Resul
     Ok(parities)
 }
 
-/// Recovers all missing source symbols in-place given at least `k` total symbols
-/// across `sources` (length `k`, missing slots are `None`) and `parities`
-/// (`(parity_idx, payload)` where `parity_idx = symbol_id - k`).
+/// Recovers all missing source symbols from borrowed present source & parity slices,
+/// avoiding copies of already-received source payloads.
 ///
-/// Returns the indices of source symbols that were recovered (`empty` if all
-/// `k` source symbols were already present — zero arithmetic performed).
-pub fn recover_missing_sources(
-    sources: &mut [Option<Vec<u8>>],
+/// Returns `(source_idx, recovered_bytes)` for each missing source symbol (`empty`
+/// if all `k` source symbols are already present — zero arithmetic performed).
+pub fn recover_missing_from_slices(
+    sources: &[Option<&[u8]>],
     parities: &[(usize, &[u8])],
     sym_len: usize,
-) -> Result<Vec<usize>> {
+) -> Result<Vec<(usize, Vec<u8>)>> {
     let k = sources.len();
     ensure!((1..=MAX_SOURCE_SYMBOLS).contains(&k), "invalid RS source count k={k}");
     ensure!(sym_len > 0, "symbol length must be non-zero");
 
-    let mut missing_cols = Vec::new();
-    let mut present_cols = Vec::with_capacity(k);
+    let mut missing_cols = [0usize; MAX_SOURCE_SYMBOLS];
+    let mut missing_len = 0usize;
+    let mut present_cols = [0usize; MAX_SOURCE_SYMBOLS];
+    let mut present_len = 0usize;
     for (j, slot) in sources.iter().enumerate() {
         match slot {
             Some(buf) => {
                 ensure!(buf.len() == sym_len, "present source {j} length mismatch");
-                present_cols.push(j);
+                present_cols[present_len] = j;
+                present_len += 1;
             }
-            None => missing_cols.push(j),
+            None => {
+                missing_cols[missing_len] = j;
+                missing_len += 1;
+            }
         }
     }
 
-    let r = missing_cols.len();
+    let r = missing_len;
     if r == 0 {
         return Ok(Vec::new());
     }
@@ -181,21 +572,36 @@ pub fn recover_missing_sources(
         ensure!(p_buf.len() == sym_len, "parity {p_idx} length mismatch");
     }
 
+    // Fast path for single missing source symbol (most common WAN recovery case):
+    // single allocation + in-place GF scale, zero matrix allocation or extra copy.
+    if r == 1 {
+        let (p_idx, p_buf) = chosen[0];
+        let missing_idx = missing_cols[0];
+        let mut out = p_buf.to_vec();
+        for &j in &present_cols[..present_len] {
+            let coeff = cauchy_coeff(t, k, p_idx, j);
+            gf_mul_add_slice(t, &mut out, sources[j].unwrap(), coeff);
+        }
+        let inv_coeff = gf_inv(t, cauchy_coeff(t, k, p_idx, missing_idx));
+        gf_mul_scale_in_place(t, &mut out, inv_coeff);
+        return Ok(vec![(missing_idx, out)]);
+    }
+
     // 1. Build RHS vectors: `rhs[row] = parity[p_idx] ^ sum_{j present} C[p_idx][j] * src[j]`.
     let mut rhs: Vec<Vec<u8>> = Vec::with_capacity(r);
     for &(p_idx, p_buf) in chosen {
         let mut row_vec = p_buf.to_vec();
-        for &j in &present_cols {
+        for &j in &present_cols[..present_len] {
             let coeff = cauchy_coeff(t, k, p_idx, j);
-            gf_mul_add_slice(t, &mut row_vec, sources[j].as_ref().unwrap(), coeff);
+            gf_mul_add_slice(t, &mut row_vec, sources[j].unwrap(), coeff);
         }
         rhs.push(row_vec);
     }
 
     // 2. Invert the r x r Cauchy submatrix `A[row][col] = C[chosen[row]][missing_cols[col]]`
-    //    via Gauss-Jordan elimination over GF(2^8).
-    let mut mat = vec![vec![0u8; r]; r];
-    let mut inv = vec![vec![0u8; r]; r];
+    //    via Gauss-Jordan elimination over GF(2^8) on stack storage (zero heap allocs).
+    let mut mat = [[0u8; MAX_PARITY_SYMBOLS]; MAX_PARITY_SYMBOLS];
+    let mut inv = [[0u8; MAX_PARITY_SYMBOLS]; MAX_PARITY_SYMBOLS];
     for row in 0..r {
         let p_idx = chosen[row].0;
         inv[row][row] = 1;
@@ -240,19 +646,44 @@ pub fn recover_missing_sources(
     }
 
     // 3. Reconstruct each missing source symbol: `src[missing[c]] = sum_row inv[c][row] * rhs[row]`.
-    for (c, &src_idx) in missing_cols.iter().enumerate() {
+    let mut recovered = Vec::with_capacity(r);
+    for c in 0..r {
         let mut out = vec![0u8; sym_len];
-        for (row, rhs_row) in rhs.iter().enumerate() {
+        gf_mul_write_slice(t, &mut out, &rhs[0], inv[c][0]);
+        for (row, rhs_row) in rhs.iter().enumerate().skip(1) {
             let coeff = inv[c][row];
             gf_mul_add_slice(t, &mut out, rhs_row, coeff);
         }
-        sources[src_idx] = Some(out);
+        recovered.push((missing_cols[c], out));
     }
 
-    // Verify table sanity in debug builds without dead_code warnings on `exp`/`log`.
-    let _ = (t.exp[0], t.log[1]);
+    Ok(recovered)
+}
 
-    Ok(missing_cols)
+/// Recovers all missing source symbols in-place given at least `k` total symbols
+/// across `sources` (length `k`, missing slots are `None`) and `parities`
+/// (`(parity_idx, payload)` where `parity_idx = symbol_id - k`).
+///
+/// Returns the indices of source symbols that were recovered (`empty` if all
+/// `k` source symbols were already present — zero arithmetic performed).
+pub fn recover_missing_sources(
+    sources: &mut [Option<Vec<u8>>],
+    parities: &[(usize, &[u8])],
+    sym_len: usize,
+) -> Result<Vec<usize>> {
+    let k = sources.len();
+    ensure!((1..=MAX_SOURCE_SYMBOLS).contains(&k), "invalid RS source count k={k}");
+    let mut borrowed = [None; MAX_SOURCE_SYMBOLS];
+    for (j, slot) in sources.iter().enumerate() {
+        borrowed[j] = slot.as_deref();
+    }
+    let recovered = recover_missing_from_slices(&borrowed[..k], parities, sym_len)?;
+    let mut indices = Vec::with_capacity(recovered.len());
+    for (idx, bytes) in recovered {
+        sources[idx] = Some(bytes);
+        indices.push(idx);
+    }
+    Ok(indices)
 }
 
 /// Computes the exact probability that an `RS(k + m, k)` block loses strictly
@@ -266,21 +697,28 @@ pub fn block_fail_probability(k: usize, m: usize, loss_rate: f64, avg_burst: f64
         return 0.0;
     }
     let p = loss_rate.clamp(0.0, 0.999);
+    let m_capped = m.min(MAX_PARITY_SYMBOLS);
+    let states = m_capped + 2; // 0..=m_capped exact losses, m_capped+1 absorbs ">m"
+
     if avg_burst <= 1.05 {
-        // Exact binomial tail P(X > m) via recurrence.
-        let mut dp = vec![0.0_f64; m + 2]; // dp[i] = P(i losses), dp[m+1] = P(>m losses)
+        // Exact binomial tail P(X > m) via zero-allocation stack recurrence.
+        let mut dp = [0.0_f64; MAX_PARITY_SYMBOLS + 2];
+        let mut next = [0.0_f64; MAX_PARITY_SYMBOLS + 2];
         dp[0] = 1.0;
         let q = 1.0 - p;
         for _ in 0..n {
-            let mut next = vec![0.0_f64; m + 2];
-            next[m + 1] = dp[m + 1];
-            for i in 0..=m {
-                next[i] += dp[i] * q;
-                next[(i + 1).min(m + 1)] += dp[i] * p;
+            next[..states].fill(0.0);
+            next[m_capped + 1] = dp[m_capped + 1];
+            for i in 0..=m_capped {
+                let v = dp[i];
+                if v != 0.0 {
+                    next[i] += v * q;
+                    next[i + 1] += v * p;
+                }
             }
-            dp = next;
+            dp[..states].copy_from_slice(&next[..states]);
         }
-        return dp[m + 1];
+        return dp[m_capped + 1];
     }
 
     // 2-state Gilbert-Elliott Markov chain:
@@ -310,27 +748,33 @@ pub fn block_fail_probability(k: usize, m: usize, loss_rate: f64, avg_burst: f64
         }
     }
 
-    // DP state: (prob_good[losses], prob_bad[losses]), bucket m+1 absorbs ">m".
-    let mut g = vec![0.0_f64; m + 2];
-    let mut b = vec![0.0_f64; m + 2];
+    // Stack-allocated DP state: (prob_good[losses], prob_bad[losses]), bucket m+1 absorbs ">m".
+    let mut g = [0.0_f64; MAX_PARITY_SYMBOLS + 2];
+    let mut b = [0.0_f64; MAX_PARITY_SYMBOLS + 2];
+    let mut ng = [0.0_f64; MAX_PARITY_SYMBOLS + 2];
+    let mut nb = [0.0_f64; MAX_PARITY_SYMBOLS + 2];
     // Stationary initial distribution on the first symbol of the block.
     g[0] = 1.0 - p;
-    b[1.min(m + 1)] = p;
+    b[1.min(m_capped + 1)] = p;
 
     for _ in 1..n {
-        let mut ng = vec![0.0_f64; m + 2];
-        let mut nb = vec![0.0_f64; m + 2];
-        for i in 0..=m + 1 {
-            // Transition into Good (0 new loss):
-            ng[i] += g[i] * t_gg + b[i] * t_bg;
-            // Transition into Bad (+1 loss):
-            let j = (i + 1).min(m + 1);
-            nb[j] += g[i] * t_gb + b[i] * t_bb;
+        ng[..states].fill(0.0);
+        nb[..states].fill(0.0);
+        for i in 0..states {
+            let gi = g[i];
+            let bi = b[i];
+            if gi != 0.0 || bi != 0.0 {
+                // Transition into Good (0 new loss):
+                ng[i] += gi * t_gg + bi * t_bg;
+                // Transition into Bad (+1 loss):
+                let j = (i + 1).min(m_capped + 1);
+                nb[j] += gi * t_gb + bi * t_bb;
+            }
         }
-        g = ng;
-        b = nb;
+        g[..states].copy_from_slice(&ng[..states]);
+        b[..states].copy_from_slice(&nb[..states]);
     }
-    (g[m + 1] + b[m + 1]).clamp(0.0, 1.0)
+    (g[m_capped + 1] + b[m_capped + 1]).clamp(0.0, 1.0)
 }
 
 /// Adaptive parity count parameters for one QUIC hop.
@@ -374,7 +818,9 @@ pub fn compute_adaptive_parity(input: AdaptiveFecInput) -> usize {
     }
 
     let blocks = input.total_blocks.max(1) as f64;
-    let eps_frame = if input.is_keyframe { 0.001 } else { 0.004 };
+    // Keyframes target 99.9% first-pass recovery; P-frames target ~98.8% first-pass
+    // recovery while instant tx_seq-gap NACK catches the rare residual in 1 RTT.
+    let eps_frame = if input.is_keyframe { 0.001 } else { 0.012 };
     let eps_block = (eps_frame / (2.0 * blocks)).clamp(1e-5, 0.05);
 
     // Overhead cap scales with frame importance and burst severity while
@@ -382,17 +828,17 @@ pub fn compute_adaptive_parity(input: AdaptiveFecInput) -> usize {
     let max_ratio = if input.is_keyframe {
         0.45
     } else if input.avg_burst >= 1.6 {
-        0.35
+        0.32
     } else {
-        0.28
+        0.26
     };
     let min_cap = if input.is_keyframe { 2 } else { 1 };
     let max_m = (((k as f64) * max_ratio).ceil() as usize)
         .max(min_cap)
         .min(MAX_PARITY_SYMBOLS);
 
-    // Apply a mild 1.15x safety margin on estimated loss to absorb short-term variance.
-    let p_eff = (input.loss_rate * 1.15).clamp(0.0, 0.35);
+    // Apply a mild 1.10x safety margin on estimated loss to absorb short-term variance.
+    let p_eff = (input.loss_rate * 1.10).clamp(0.0, 0.35);
     for m in 1..=max_m {
         if block_fail_probability(k, m, p_eff, input.avg_burst, input.interleave_depth) <= eps_block {
             return m;
@@ -563,5 +1009,51 @@ mod tests {
             m_ge_d4 < m_ge_d1,
             "4-block interleaving should require fewer parity symbols: d4={m_ge_d4} vs d1={m_ge_d1}"
         );
+    }
+
+    #[test]
+    fn simd_gf_kernels_match_scalar_reference_all_coeffs_and_lengths() {
+        let t = gf_tables();
+        for &len in &[1usize, 7, 15, 16, 17, 31, 32, 33, 63, 64, 65, 1112] {
+            let src: Vec<u8> = (0..len).map(|i| ((i * 29 + 7) & 0xff) as u8).collect();
+            let base: Vec<u8> = (0..len).map(|i| ((i * 53 + 11) & 0xff) as u8).collect();
+            for coeff in 0..=255u8 {
+                let mut add_got = base.clone();
+                gf_mul_add_slice(t, &mut add_got, &src, coeff);
+                let mut write_got = vec![0xAAu8; len];
+                gf_mul_write_slice(t, &mut write_got, &src, coeff);
+                let mut scale_got = src.clone();
+                gf_mul_scale_in_place(t, &mut scale_got, coeff);
+
+                for i in 0..len {
+                    let prod = gf_mul(t, coeff, src[i]);
+                    assert_eq!(write_got[i], prod, "write mismatch len={len} coeff={coeff} i={i}");
+                    assert_eq!(scale_got[i], prod, "scale mismatch len={len} coeff={coeff} i={i}");
+                    assert_eq!(add_got[i], base[i] ^ prod, "add mismatch len={len} coeff={coeff} i={i}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn single_erasure_fast_path_recovers_exact_symbol() {
+        let k = 12;
+        let m = 3;
+        let sym_len = 1112;
+        let originals: Vec<Vec<u8>> = (0..k)
+            .map(|j| (0..sym_len).map(|i| ((j * 41 + i * 17) & 0xff) as u8).collect())
+            .collect();
+        let refs: Vec<&[u8]> = originals.iter().map(Vec::as_slice).collect();
+        let parities = encode_parity_block(&refs, m, sym_len).unwrap();
+
+        for missing in 0..k {
+            let mut borrowed: Vec<Option<&[u8]>> = originals.iter().map(|v| Some(v.as_slice())).collect();
+            borrowed[missing] = None;
+            let p_idx = missing % m;
+            let rec = recover_missing_from_slices(&borrowed, &[(p_idx, parities[p_idx].as_slice())], sym_len).unwrap();
+            assert_eq!(rec.len(), 1);
+            assert_eq!(rec[0].0, missing);
+            assert_eq!(rec[0].1, originals[missing]);
+        }
     }
 }

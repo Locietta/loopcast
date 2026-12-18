@@ -30,7 +30,7 @@ use loopcast_proto::scheduler::{
 };
 use loopcast_proto::video_dgram::{
     FramePacketizeMeta, LINK_FB_DATAGRAM_MAGIC, LinkFeedbackDatagram, NACK_DATAGRAM_MAGIC, NackDatagram,
-    VIDEO_DATAGRAM_MAGIC, VideoSymbolDatagram, interleave_frame_packets, packetize_frame,
+    VIDEO_DATAGRAM_MAGIC, VideoSymbolDatagram, interleave_frame_packets, packetize_frame_for_burst,
 };
 use loopcast_proto::{
     AUDIO_DATAGRAM_MAGIC, AudioCodec, AudioDatagram, AudioDatagramHeader, AudioKind, ClientMsg, MAX_CONTROL_FRAME,
@@ -1059,8 +1059,9 @@ impl QuicSession {
             let voice = voice.clone();
             let enable_nack = fec_enabled_from_env();
             tasks.push(tokio::spawn(async move {
-                let mut timer = tokio::time::interval(Duration::from_millis(5));
+                let mut timer = tokio::time::interval(Duration::from_millis(3));
                 timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                let mut cached_rtt = Duration::from_millis(30);
                 let mut drained: Vec<((u32, AudioKind), Vec<i16>, u32)> = Vec::new();
                 loop {
                     tokio::select! {
@@ -1086,8 +1087,18 @@ impl QuicSession {
                                                 .cloned()
                                         };
                                         if let Some(stream) = stream {
-                                            let ready = stream.reassembler.lock().on_datagram(pkt, now);
-                                            deliver_reassembled_frames(&stream, ready);
+                                            let (ready, nacks) = {
+                                                let mut r = stream.reassembler.lock();
+                                                let ready = r.on_datagram(pkt, now);
+                                                let nacks = r.poll_nacks(now, cached_rtt, enable_nack);
+                                                (ready, nacks)
+                                            };
+                                            for nack in nacks {
+                                                let _ = conn.send_datagram(nack.encode());
+                                            }
+                                            if !ready.is_empty() {
+                                                deliver_reassembled_frames(&stream, ready);
+                                            }
                                         }
                                     }
                                 }
@@ -1132,6 +1143,7 @@ impl QuicSession {
                             };
                             if !streams.is_empty() {
                                 let rtt = conn.stats().path.rtt;
+                                cached_rtt = rtt;
                                 for stream in streams {
                                     let actions = stream.reassembler.lock().poll_maintenance(now, rtt, enable_nack);
                                     for nack in actions.nacks {
@@ -1592,6 +1604,7 @@ async fn drive_video_upload(
             if frame.keyframe {
                 gop_id = gop_id.wrapping_add(1).max(1);
                 sched.evict_older_gop(gop_id);
+                cache.clear();
             } else if gop_id == 0 {
                 continue;
             }
@@ -1611,7 +1624,8 @@ async fn drive_video_upload(
             };
             let blocks = {
                 let mut fec_guard = fec.lock();
-                packetize_frame(meta, &frame.data, |k, total_blocks, depth| {
+                let burst = fec_guard.avg_burst();
+                packetize_frame_for_burst(meta, &frame.data, burst, |k, total_blocks, depth| {
                     fec_guard.choose_parity_m(k, total_blocks, depth, frame.keyframe)
                 })
             };

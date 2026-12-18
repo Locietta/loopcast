@@ -5,15 +5,15 @@
 //! before PMTUD completes, with zero re-fragmentation on MTU shrink):
 //! - QUIC minimum payload at 1200 MTU: `1162` bytes (38 B QUIC framing/AEAD)
 //! - `VIDEO_SYMBOL_HEADER_LEN`: `48` bytes
-//! - `VIDEO_SYMBOL_BYTES`: `1100` bytes
-//! - Max video symbol datagram: `48 + 1100 = 1148 <= 1162` bytes.
+//! - `VIDEO_SYMBOL_BYTES`: `1112` bytes
+//! - Max video symbol datagram: `48 + 1112 = 1160 <= 1162` bytes.
 
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 
-use crate::fec::{MAX_PARITY_SYMBOLS, MAX_SOURCE_SYMBOLS, encode_parity_block};
+use crate::fec::{MAX_PARITY_SYMBOLS, MAX_SOURCE_SYMBOLS, encode_parity_symbol};
 use crate::{MAX_VIDEO_FRAME, VideoCodec};
 
 /// Leading magic byte of a Protocol v4 video symbol datagram (source or RS parity).
@@ -28,8 +28,8 @@ pub const LINK_FB_DATAGRAM_MAGIC: u8 = b'F';
 /// Fixed serialized header size of [`VideoSymbolHeader`] in bytes.
 pub const VIDEO_SYMBOL_HEADER_LEN: usize = 48;
 
-/// Fixed source/parity symbol payload size in bytes (`48 + 1100 = 1148 <= 1162`).
-pub const VIDEO_SYMBOL_BYTES: usize = 1100;
+/// Fixed source/parity symbol payload size in bytes (`48 + 1112 = 1160 <= 1162`).
+pub const VIDEO_SYMBOL_BYTES: usize = 1112;
 
 /// Maximum serialized size of a video symbol datagram.
 pub const MAX_VIDEO_DATAGRAM: usize = VIDEO_SYMBOL_HEADER_LEN + VIDEO_SYMBOL_BYTES;
@@ -245,6 +245,7 @@ impl VideoSymbolDatagram {
 
     /// Rewrites `streamer_id`, `m`, `repair` flag, and `tx_seq` on an encoded
     /// symbol datagram in-place when uniquely owned, or clones into a new buffer.
+    /// Zero-copy no-op when all four fields already match.
     pub fn restamp(raw: Bytes, streamer_id: u32, m: u8, repair: bool, tx_seq: u32) -> Result<Bytes> {
         ensure!(
             raw.len() > VIDEO_SYMBOL_HEADER_LEN && raw.len() <= MAX_VIDEO_DATAGRAM,
@@ -252,6 +253,12 @@ impl VideoSymbolDatagram {
             raw.len()
         );
         ensure!(raw[0] == VIDEO_DATAGRAM_MAGIC, "invalid video datagram magic");
+        let id_bytes = streamer_id.to_be_bytes();
+        let seq_bytes = tx_seq.to_be_bytes();
+        let has_repair = (raw[1] & VIDEO_FLAG_REPAIR) != 0;
+        if has_repair == repair && raw[2..6] == id_bytes && raw[38] == m && raw[44..48] == seq_bytes {
+            return Ok(raw);
+        }
         let mut out = match raw.try_into_mut() {
             Ok(buf) => buf,
             Err(shared) => BytesMut::from(&shared[..]),
@@ -261,9 +268,9 @@ impl VideoSymbolDatagram {
         } else {
             out[1] &= !VIDEO_FLAG_REPAIR;
         }
-        out[2..6].copy_from_slice(&streamer_id.to_be_bytes());
+        out[2..6].copy_from_slice(&id_bytes);
         out[38] = m;
-        out[44..48].copy_from_slice(&tx_seq.to_be_bytes());
+        out[44..48].copy_from_slice(&seq_bytes);
         Ok(out.freeze())
     }
 }
@@ -396,12 +403,34 @@ impl LinkFeedbackDatagram {
 /// Computes `(total_blocks, base_k)` for splitting a frame of `frame_len` bytes
 /// into balanced FEC blocks with `k <= MAX_SOURCE_SYMBOLS`.
 pub fn plan_frame_blocks(frame_len: usize) -> Result<(usize, usize)> {
+    plan_frame_blocks_for_burst(frame_len, 1.0)
+}
+
+/// Computes `(total_blocks, base_k)` with burst-aware intra-frame interleaving:
+/// under Gilbert-Elliott burst loss (`avg_burst >= 1.5`), splits medium frames
+/// across 2–4 interleaved blocks so consecutive packet drops spread across
+/// independent RS blocks instead of overwhelming a single block.
+pub fn plan_frame_blocks_for_burst(frame_len: usize, avg_burst: f64) -> Result<(usize, usize)> {
     ensure!(
         frame_len > 0 && frame_len <= MAX_VIDEO_FRAME,
         "invalid video frame_len {frame_len}"
     );
     let total_symbols = frame_len.div_ceil(VIDEO_SYMBOL_BYTES);
-    let total_blocks = total_symbols.div_ceil(MAX_SOURCE_SYMBOLS);
+    let base_blocks = total_symbols.div_ceil(MAX_SOURCE_SYMBOLS);
+    let min_blocks = if avg_burst >= 1.5 {
+        if total_symbols >= 40 {
+            4
+        } else if total_symbols >= 30 {
+            3
+        } else if total_symbols >= 20 {
+            2
+        } else {
+            1
+        }
+    } else {
+        1
+    };
+    let total_blocks = base_blocks.max(min_blocks).min(total_symbols);
     ensure!(
         total_blocks <= MAX_BLOCKS_PER_FRAME,
         "frame requires {total_blocks} blocks (max {MAX_BLOCKS_PER_FRAME})"
@@ -467,10 +496,22 @@ pub struct PacketizedBlock {
 pub fn packetize_frame(
     meta: FramePacketizeMeta,
     frame_data: &[u8],
+    choose_m: impl FnMut(usize, usize, usize) -> usize,
+) -> Result<Vec<PacketizedBlock>> {
+    packetize_frame_for_burst(meta, frame_data, 1.0, choose_m)
+}
+
+/// Burst-aware variant of [`packetize_frame`] that splits medium frames into
+/// 2–4 interleaved blocks when `avg_burst >= 1.5`, encoding source and RS parity
+/// symbols directly into wire `BytesMut` buffers with zero intermediate copies.
+pub fn packetize_frame_for_burst(
+    meta: FramePacketizeMeta,
+    frame_data: &[u8],
+    avg_burst: f64,
     mut choose_m: impl FnMut(usize, usize, usize) -> usize,
 ) -> Result<Vec<PacketizedBlock>> {
     let frame_len = frame_data.len();
-    let (total_blocks, _base_k) = plan_frame_blocks(frame_len)?;
+    let (total_blocks, _base_k) = plan_frame_blocks_for_burst(frame_len, avg_burst)?;
     let interleave_depth = total_blocks.min(4);
     let mut blocks = Vec::with_capacity(total_blocks);
 
@@ -480,85 +521,65 @@ pub fn packetize_frame(
         let k = block_k(frame_len, block_idx, total_blocks);
         let sym_len = block_symbol_len(frame_len, block_idx, total_blocks);
         let m = choose_m(k, total_blocks, interleave_depth).min(MAX_PARITY_SYMBOLS);
+        let wire_len = VIDEO_SYMBOL_HEADER_LEN + sym_len;
 
-        let mut sources_raw: Vec<Vec<u8>> = Vec::with_capacity(k);
-        for _ in 0..k {
-            let take = (frame_len - offset).min(sym_len);
-            let mut sym = vec![0u8; sym_len];
-            if take > 0 {
-                sym[..take].copy_from_slice(&frame_data[offset..offset + take]);
-                offset += take;
-            }
-            sources_raw.push(sym);
-        }
-
-        let parities_raw = if m > 0 {
-            let refs: Vec<&[u8]> = sources_raw.iter().map(Vec::as_slice).collect();
-            encode_parity_block(&refs, m, sym_len)?
-        } else {
-            Vec::new()
+        let mut hdr = VideoSymbolHeader {
+            streamer_id: meta.streamer_id,
+            share_id: meta.share_id,
+            gop_id: meta.gop_id,
+            frame_id: meta.frame_id,
+            timestamp_us: meta.timestamp_us,
+            frame_len: frame_len as u32,
+            block_id: block_idx as u8,
+            total_blocks: total_blocks as u8,
+            symbol_id: 0,
+            k: k as u8,
+            m: m as u8,
+            fps: meta.fps,
+            width: meta.width,
+            height: meta.height,
+            tx_seq: 0,
+            codec: meta.codec,
+            color_flags: meta.color_flags,
+            keyframe: meta.keyframe,
+            parity: false,
+            repair: false,
+            discardable: false,
         };
+        let mut hdr_bytes = hdr.encode();
 
         let mut sources = Vec::with_capacity(k);
-        for (sym_idx, payload) in sources_raw.into_iter().enumerate() {
-            let hdr = VideoSymbolHeader {
-                streamer_id: meta.streamer_id,
-                share_id: meta.share_id,
-                gop_id: meta.gop_id,
-                frame_id: meta.frame_id,
-                timestamp_us: meta.timestamp_us,
-                frame_len: frame_len as u32,
-                block_id: block_idx as u8,
-                total_blocks: total_blocks as u8,
-                symbol_id: sym_idx as u8,
-                k: k as u8,
-                m: m as u8,
-                fps: meta.fps,
-                width: meta.width,
-                height: meta.height,
-                tx_seq: 0,
-                codec: meta.codec,
-                color_flags: meta.color_flags,
-                keyframe: meta.keyframe,
-                parity: false,
-                repair: false,
-                discardable: false,
-            };
-            let mut wire = BytesMut::with_capacity(VIDEO_SYMBOL_HEADER_LEN + payload.len());
-            wire.extend_from_slice(&hdr.encode());
-            wire.extend_from_slice(&payload);
+        for sym_idx in 0..k {
+            hdr_bytes[36] = sym_idx as u8;
+            let take = (frame_len - offset).min(sym_len);
+            let mut wire = BytesMut::with_capacity(wire_len);
+            wire.extend_from_slice(&hdr_bytes);
+            if take > 0 {
+                wire.extend_from_slice(&frame_data[offset..offset + take]);
+                offset += take;
+            }
+            if take < sym_len {
+                wire.put_bytes(0, sym_len - take);
+            }
             sources.push(wire.freeze());
         }
 
         let mut parities = Vec::with_capacity(m);
-        for (p_idx, payload) in parities_raw.into_iter().enumerate() {
-            let hdr = VideoSymbolHeader {
-                streamer_id: meta.streamer_id,
-                share_id: meta.share_id,
-                gop_id: meta.gop_id,
-                frame_id: meta.frame_id,
-                timestamp_us: meta.timestamp_us,
-                frame_len: frame_len as u32,
-                block_id: block_idx as u8,
-                total_blocks: total_blocks as u8,
-                symbol_id: (k + p_idx) as u8,
-                k: k as u8,
-                m: m as u8,
-                fps: meta.fps,
-                width: meta.width,
-                height: meta.height,
-                tx_seq: 0,
-                codec: meta.codec,
-                color_flags: meta.color_flags,
-                keyframe: meta.keyframe,
-                parity: true,
-                repair: false,
-                discardable: false,
-            };
-            let mut wire = BytesMut::with_capacity(VIDEO_SYMBOL_HEADER_LEN + payload.len());
-            wire.extend_from_slice(&hdr.encode());
-            wire.extend_from_slice(&payload);
-            parities.push(wire.freeze());
+        if m > 0 {
+            let mut src_slices: [&[u8]; MAX_SOURCE_SYMBOLS] = [&[]; MAX_SOURCE_SYMBOLS];
+            for (j, src_wire) in sources.iter().enumerate() {
+                src_slices[j] = &src_wire[VIDEO_SYMBOL_HEADER_LEN..];
+            }
+            hdr.parity = true;
+            hdr_bytes = hdr.encode();
+            for p_idx in 0..m {
+                hdr_bytes[36] = (k + p_idx) as u8;
+                let mut wire = BytesMut::with_capacity(wire_len);
+                wire.extend_from_slice(&hdr_bytes);
+                wire.resize(wire_len, 0);
+                encode_parity_symbol(&src_slices[..k], p_idx, &mut wire[VIDEO_SYMBOL_HEADER_LEN..])?;
+                parities.push(wire.freeze());
+            }
         }
 
         blocks.push(PacketizedBlock {
@@ -676,15 +697,17 @@ impl HopLossEstimator {
         }
         let delta = seq.wrapping_sub(self.max_seq) as i32;
         if delta > 0 {
+            const REORDER_WINDOW: usize = 32;
             let shift = (delta as u32).min(128) as usize;
-            // Retire oldest populated bits falling off the 64-packet reorder window so
-            // mild UDP reordering (<64 pkts) is never miscounted as loss.
+            // Retire oldest populated bits falling off the 32-packet reorder window so
+            // mild UDP reordering (<32 pkts) is never miscounted as loss while reacting
+            // 2x faster at 6-15 Mbps.
             for step in 0..shift {
-                if self.window_filled < 64 {
+                if (self.window_filled as usize) < REORDER_WINDOW {
                     self.window_filled += 1;
                 } else {
-                    let retired_pos = 63usize.saturating_sub(step);
-                    let received = if step < 64 {
+                    let retired_pos = (REORDER_WINDOW - 1).saturating_sub(step);
+                    let received = if step < REORDER_WINDOW {
                         ((self.window_bits >> retired_pos) & 1) != 0
                     } else {
                         false
@@ -692,15 +715,15 @@ impl HopLossEstimator {
                     self.retire_bit(received);
                 }
             }
-            if shift >= 64 {
+            if shift >= REORDER_WINDOW {
                 self.window_bits = 1;
             } else {
-                self.window_bits = (self.window_bits << shift) | 1;
+                self.window_bits = ((self.window_bits << shift) | 1) & ((1u64 << REORDER_WINDOW) - 1);
             }
             self.max_seq = seq;
         } else if delta <= 0 {
             let age = (-delta) as usize;
-            if age < 64 {
+            if age < 32 {
                 self.window_bits |= 1u64 << age;
             }
         }
@@ -877,6 +900,18 @@ mod tests {
             .map(|(_, b)| VideoSymbolHeader::decode(b).unwrap().block_id)
             .collect();
         assert_eq!(first_blocks, vec![0, 1, 2, 3]);
+
+        // Under GE burst loss (avg_burst >= 1.5), medium 24 KB P-frame (>=20 sym) splits into 2 blocks
+        // instead of 1, spreading consecutive bursts across independent RS blocks without tiny-k tax.
+        let med = vec![0x5Au8; 24_000];
+        assert_eq!(plan_frame_blocks_for_burst(med.len(), 1.0).unwrap().0, 1);
+        assert_eq!(plan_frame_blocks_for_burst(med.len(), 2.5).unwrap().0, 2);
+        let med_blocks = packetize_frame_for_burst(meta, &med, 2.5, |k, _, _| (k / 3).max(1)).unwrap();
+        assert_eq!(med_blocks.len(), 2);
+        let med_interleaved = interleave_frame_packets(&med_blocks, 3);
+        let b0 = VideoSymbolHeader::decode(&med_interleaved[0].1).unwrap().block_id;
+        let b1 = VideoSymbolHeader::decode(&med_interleaved[1].1).unwrap().block_id;
+        assert_eq!((b0, b1), (0, 1));
     }
 
     #[test]
