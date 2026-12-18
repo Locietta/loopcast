@@ -31,7 +31,8 @@ const GOP_INTERVAL: Duration = Duration::from_secs(4);
 const STREAMER_PLI_COOLDOWN: Duration = Duration::from_millis(750);
 const OUTBOUND_VIDEO_QUEUE_CAP: usize = 12;
 const UPLOAD_WRITE_DEADLINE: Duration = Duration::from_millis(500);
-const MIN_UPLOAD_BACKLOG_BYTES: u64 = 32 * 1024;
+const MIN_UPLOAD_BACKLOG_BYTES: u64 = 128 * 1024;
+const UPLOAD_IDR_BURST_GRACE: Duration = Duration::from_millis(400);
 const DECODER_MAX_QUEUE: usize = 12;
 const DECODER_MAX_AGE: Duration = Duration::from_millis(140);
 const DECODER_OVERFLOW_PLI_COOLDOWN: Duration = Duration::from_millis(750);
@@ -242,6 +243,43 @@ async fn read_ctrl(rx: &mut RecvStream) -> Result<Option<ServerMsg>> {
 fn connect_endpoint(cert_sha256: &str) -> Result<Endpoint> {
     let (client_cfg, _) = tls::build_client_config(Some(cert_sha256))?;
     tls::bind_client_endpoint("127.0.0.1:0".parse()?, client_cfg)
+}
+
+struct VideoBacklogTracker {
+    prev_udp_tx: u64,
+    prev_lost_bytes: u64,
+    prev_audio_bytes: u64,
+    estimated_buffered: u64,
+    total_net_video_tx: u64,
+}
+
+impl VideoBacklogTracker {
+    fn new(udp_tx: u64, lost_bytes: u64, audio_bytes: u64) -> Self {
+        Self {
+            prev_udp_tx: udp_tx,
+            prev_lost_bytes: lost_bytes,
+            prev_audio_bytes: audio_bytes,
+            estimated_buffered: 0,
+            total_net_video_tx: 0,
+        }
+    }
+
+    fn record_write(&mut self, bytes: u64) {
+        self.estimated_buffered = self.estimated_buffered.saturating_add(bytes);
+    }
+
+    fn sample(&mut self, udp_tx: u64, lost_bytes: u64, audio_bytes: u64) -> (u64, u64) {
+        let step_udp = udp_tx.saturating_sub(self.prev_udp_tx);
+        let step_lost = lost_bytes.saturating_sub(self.prev_lost_bytes);
+        let step_audio = audio_bytes.saturating_sub(self.prev_audio_bytes);
+        self.prev_udp_tx = udp_tx;
+        self.prev_lost_bytes = lost_bytes;
+        self.prev_audio_bytes = audio_bytes;
+        let step_net = step_udp.saturating_sub(step_lost).saturating_sub(step_audio);
+        self.total_net_video_tx = self.total_net_video_tx.saturating_add(step_net);
+        self.estimated_buffered = self.estimated_buffered.saturating_sub(step_net);
+        (self.estimated_buffered, self.total_net_video_tx)
+    }
 }
 
 fn estimate_upload_backlog_delay(
@@ -488,6 +526,7 @@ impl BenchStreamer {
         let voice_sent = Arc::new(AtomicU64::new(0));
         let screen_audio_sent = Arc::new(AtomicU64::new(0));
         let audio_send_failures = Arc::new(AtomicU64::new(0));
+        let audio_tx_bytes = Arc::new(AtomicU64::new(0));
 
         let start_stats = self.conn.stats();
 
@@ -559,17 +598,22 @@ impl BenchStreamer {
             })
         };
 
-        // 3. GOP upload task (exact mirror of core/quic/mod.rs:1495-1629).
+        // 3. GOP upload task (exact mirror of core/quic/mod.rs).
         let upload_task = {
             let conn = self.conn.clone();
             let queue = queue.clone();
             let keyframe_requested = keyframe_requested.clone();
             let upload_write_resets = upload_write_resets.clone();
+            let audio_tx_bytes = audio_tx_bytes.clone();
             tokio::spawn(async move {
                 let mut current: Option<SendStream> = None;
                 let mut gop_started = Instant::now();
-                let mut start_udp_tx = conn.stats().udp_tx.bytes;
-                let mut stream_bytes_written: u64 = 0;
+                let init_st = conn.stats();
+                let mut backlog = VideoBacklogTracker::new(
+                    init_st.udp_tx.bytes,
+                    init_st.path.lost_bytes,
+                    audio_tx_bytes.load(Ordering::Relaxed),
+                );
                 while let Some(frame) = queue.pop().await {
                     if conn.close_reason().is_some() || queue.closed.load(Ordering::Acquire) {
                         break;
@@ -606,25 +650,37 @@ impl BenchStreamer {
                         };
                         let _ = stream.set_priority(PRIORITY_VIDEO_ACTIVE);
                         gop_started = Instant::now();
-                        start_udp_tx = conn.stats().udp_tx.bytes;
-                        stream_bytes_written = 0;
+                        let st = conn.stats();
+                        backlog = VideoBacklogTracker::new(
+                            st.udp_tx.bytes,
+                            st.path.lost_bytes,
+                            audio_tx_bytes.load(Ordering::Relaxed),
+                        );
                         current = Some(stream);
                     }
 
                     {
                         let st = conn.stats();
                         let metrics = conn.congestion_state().metrics();
-                        let udp_tx_delta = st.udp_tx.bytes.saturating_sub(start_udp_tx);
-                        let elapsed_secs = gop_started.elapsed().as_secs_f64().max(0.01);
-                        let observed_tx_bps = udp_tx_delta as f64 * 8.0 / elapsed_secs;
-                        let quinn_buffered = stream_bytes_written.saturating_sub(udp_tx_delta);
-                        queue.set_quinn_backlog(estimate_upload_backlog_delay(
-                            quinn_buffered,
-                            metrics.congestion_window,
-                            metrics.pacing_rate,
-                            observed_tx_bps,
-                            st.path.rtt,
-                        ));
+                        let (quinn_buffered, net_video_tx) = backlog.sample(
+                            st.udp_tx.bytes,
+                            st.path.lost_bytes,
+                            audio_tx_bytes.load(Ordering::Relaxed),
+                        );
+                        let gop_elapsed = gop_started.elapsed();
+                        let quinn_delay = if gop_elapsed < UPLOAD_IDR_BURST_GRACE {
+                            Duration::ZERO
+                        } else {
+                            let observed_tx_bps = net_video_tx as f64 * 8.0 / gop_elapsed.as_secs_f64().max(0.01);
+                            estimate_upload_backlog_delay(
+                                quinn_buffered,
+                                metrics.congestion_window,
+                                metrics.pacing_rate,
+                                observed_tx_bps,
+                                st.path.rtt,
+                            )
+                        };
+                        queue.set_quinn_backlog(quinn_delay);
                     }
 
                     let mut hdr = Vec::with_capacity(GOP_HEADER_LEN + VIDEO_FRAME_HEADER_LEN);
@@ -678,7 +734,7 @@ impl BenchStreamer {
                     };
                     queue.set_in_flight(None);
                     if written {
-                        stream_bytes_written += write_bytes;
+                        backlog.record_write(write_bytes);
                     } else {
                         let _ = stream.reset(GOP_RESET_CODE.into());
                         current = None;
@@ -706,6 +762,7 @@ impl BenchStreamer {
             let voice_sent = voice_sent.clone();
             let screen_audio_sent = screen_audio_sent.clone();
             let audio_send_failures = audio_send_failures.clone();
+            let audio_tx_bytes = audio_tx_bytes.clone();
             tokio::spawn(async move {
                 let voice_seq = AtomicU16::new(0);
                 let screen_seq = AtomicU16::new(0);
@@ -741,7 +798,9 @@ impl BenchStreamer {
                         payload: v_payload.into(),
                     };
                     if let Ok(wire) = v_pkt.encode() {
+                        let wire_len = wire.len() as u64;
                         if conn.send_datagram(wire).is_ok() {
+                            audio_tx_bytes.fetch_add(wire_len, Ordering::Relaxed);
                             if in_window {
                                 voice_sent.fetch_add(1, Ordering::Relaxed);
                             }
@@ -766,7 +825,9 @@ impl BenchStreamer {
                         payload: s_payload.into(),
                     };
                     if let Ok(wire) = s_pkt.encode() {
+                        let wire_len = wire.len() as u64;
                         if conn.send_datagram(wire).is_ok() {
+                            audio_tx_bytes.fetch_add(wire_len, Ordering::Relaxed);
                             if in_window {
                                 screen_audio_sent.fetch_add(1, Ordering::Relaxed);
                             }
