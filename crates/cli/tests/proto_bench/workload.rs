@@ -16,8 +16,9 @@ use loopcast_core::quic::tls;
 use loopcast_proto::link::{Counters, LinkSample};
 use loopcast_proto::{
     AudioCodec, AudioDatagram, AudioDatagramHeader, AudioKind, COLOR_BT709, ClientMsg, FRAME_FLAG_KEYFRAME,
-    GOP_HEADER_LEN, GOP_RESET_CODE, GopHeader, MAX_CONTROL_FRAME, PROTOCOL_VERSION, ServerMsg, VIDEO_FRAME_HEADER_LEN,
-    VideoCodec, VideoFrameHeader, decode_control, encode_control,
+    GOP_HEADER_LEN, GOP_RESET_CODE, GopHeader, MAX_CONTROL_FRAME, PRIORITY_CONTROL, PRIORITY_VIDEO_ACTIVE,
+    PRIORITY_VIDEO_DRAINING, PROTOCOL_VERSION, ServerMsg, VIDEO_FRAME_HEADER_LEN, VideoCodec, VideoFrameHeader,
+    decode_control, encode_control,
 };
 use quinn::{Connection, Endpoint, RecvStream, SendStream, VarInt};
 use tokio::sync::{Notify, mpsc};
@@ -28,8 +29,9 @@ const SHARE_ID: u64 = 1;
 const VIDEO_FPS: u32 = 60;
 const GOP_INTERVAL: Duration = Duration::from_secs(4);
 const STREAMER_PLI_COOLDOWN: Duration = Duration::from_millis(750);
-const OUTBOUND_VIDEO_QUEUE_CAP: usize = 8;
+const OUTBOUND_VIDEO_QUEUE_CAP: usize = 12;
 const UPLOAD_WRITE_DEADLINE: Duration = Duration::from_millis(500);
+const MIN_UPLOAD_BACKLOG_BYTES: u64 = 128 * 1024;
 const DECODER_MAX_QUEUE: usize = 6;
 const DECODER_MAX_AGE: Duration = Duration::from_millis(80);
 const DECODER_OVERFLOW_PLI_COOLDOWN: Duration = Duration::from_millis(750);
@@ -239,9 +241,19 @@ async fn read_ctrl(rx: &mut RecvStream) -> Result<Option<ServerMsg>> {
 
 fn connect_endpoint(cert_sha256: &str) -> Result<Endpoint> {
     let (client_cfg, _) = tls::build_client_config(Some(cert_sha256))?;
-    let mut ep = Endpoint::client("127.0.0.1:0".parse()?)?;
-    ep.set_default_client_config(client_cfg);
-    Ok(ep)
+    tls::bind_client_endpoint("127.0.0.1:0".parse()?, client_cfg)
+}
+
+fn estimate_upload_backlog_delay(buffered_bytes: u64, cwnd: u64, pacing_bps: Option<u64>, rtt: Duration) -> Duration {
+    if buffered_bytes <= cwnd.max(MIN_UPLOAD_BACKLOG_BYTES) {
+        return Duration::ZERO;
+    }
+    let window_bps = cwnd as f64 * 8.0 / rtt.as_secs_f64().max(0.005);
+    let rate_bps = pacing_bps
+        .filter(|&p| p > 0)
+        .map_or(window_bps, |p| p as f64)
+        .max(100_000.0);
+    Duration::from_secs_f64((buffered_bytes as f64 * 8.0) / rate_bps)
 }
 
 struct OutboundFrame {
@@ -255,11 +267,13 @@ struct OutboundFrame {
 struct QueueState {
     frames: VecDeque<OutboundFrame>,
     waiting_for_keyframe: bool,
-    in_flight_since: Option<Instant>,
 }
 
 struct OutboundVideoQueue {
+    created: Instant,
     state: Mutex<QueueState>,
+    in_flight_since_us: AtomicU64,
+    quinn_backlog_ms: AtomicU32,
     gop_epoch: AtomicU64,
     closed: AtomicBool,
     notify: Notify,
@@ -268,11 +282,13 @@ struct OutboundVideoQueue {
 impl OutboundVideoQueue {
     fn new() -> Arc<Self> {
         Arc::new(Self {
+            created: Instant::now(),
             state: Mutex::new(QueueState {
                 frames: VecDeque::with_capacity(OUTBOUND_VIDEO_QUEUE_CAP),
                 waiting_for_keyframe: true,
-                in_flight_since: None,
             }),
+            in_flight_since_us: AtomicU64::new(0),
+            quinn_backlog_ms: AtomicU32::new(0),
             gop_epoch: AtomicU64::new(0),
             closed: AtomicBool::new(false),
             notify: Notify::new(),
@@ -314,14 +330,38 @@ impl OutboundVideoQueue {
     }
 
     fn age(&self) -> Duration {
-        let q = self.state.lock().unwrap();
-        let queued = q.frames.front().map_or(Duration::ZERO, |f| f.enqueued.elapsed());
-        let in_flight = q.in_flight_since.map_or(Duration::ZERO, |t| t.elapsed());
-        queued.max(in_flight)
+        let queued = self
+            .state
+            .lock()
+            .unwrap()
+            .frames
+            .front()
+            .map_or(Duration::ZERO, |f| f.enqueued.elapsed());
+        let in_flight_raw = self.in_flight_since_us.load(Ordering::Acquire);
+        let in_flight = if in_flight_raw == 0 {
+            Duration::ZERO
+        } else {
+            let now_us = self.created.elapsed().as_micros().min(u64::MAX as u128) as u64;
+            Duration::from_micros(now_us.saturating_sub(in_flight_raw - 1))
+        };
+        let quinn_backlog = Duration::from_millis(u64::from(self.quinn_backlog_ms.load(Ordering::Relaxed)));
+        queued.max(in_flight).max(quinn_backlog)
     }
 
     fn set_in_flight(&self, since: Option<Instant>) {
-        self.state.lock().unwrap().in_flight_since = since;
+        let raw = since.map_or(0, |t| {
+            let us = t
+                .saturating_duration_since(self.created)
+                .as_micros()
+                .min((u64::MAX - 1) as u128) as u64;
+            us + 1
+        });
+        self.in_flight_since_us.store(raw, Ordering::Release);
+    }
+
+    fn set_quinn_backlog(&self, delay: Duration) {
+        self.quinn_backlog_ms
+            .store(delay.as_millis().min(u32::MAX as u128) as u32, Ordering::Relaxed);
     }
 
     fn close(&self) {
@@ -369,6 +409,7 @@ impl BenchStreamer {
             .await
             .context("streamer QUIC connect timeout")??;
         let (mut ctrl_tx, mut ctrl_rx) = conn.open_bi().await?;
+        let _ = ctrl_tx.set_priority(PRIORITY_CONTROL);
         write_ctrl(
             &mut ctrl_tx,
             &ClientMsg::Hello {
@@ -511,7 +552,7 @@ impl BenchStreamer {
             })
         };
 
-        // 3. GOP upload task (exact mirror of core/quic/mod.rs:1361-1464).
+        // 3. GOP upload task (exact mirror of core/quic/mod.rs:1495-1629).
         let upload_task = {
             let conn = self.conn.clone();
             let queue = queue.clone();
@@ -519,7 +560,8 @@ impl BenchStreamer {
             let upload_write_resets = upload_write_resets.clone();
             tokio::spawn(async move {
                 let mut current: Option<SendStream> = None;
-                let mut frame_buf = Vec::with_capacity(256 * 1024);
+                let mut start_udp_tx = conn.stats().udp_tx.bytes;
+                let mut stream_bytes_written: u64 = 0;
                 while let Some(frame) = queue.pop().await {
                     if conn.close_reason().is_some() || queue.closed.load(Ordering::Acquire) {
                         break;
@@ -531,6 +573,7 @@ impl BenchStreamer {
                     queue.set_in_flight(Some(frame.enqueued));
                     if frame.keyframe {
                         if let Some(mut old) = current.take() {
+                            let _ = old.set_priority(PRIORITY_VIDEO_DRAINING);
                             let _ = old.finish();
                         }
                         let open = tokio::select! {
@@ -543,6 +586,7 @@ impl BenchStreamer {
                         };
                         let Ok(Ok(stream)) = open else {
                             queue.set_in_flight(None);
+                            queue.set_quinn_backlog(Duration::ZERO);
                             if window.contains(Instant::now()) {
                                 upload_write_resets.fetch_add(1, Ordering::Relaxed);
                             }
@@ -552,12 +596,28 @@ impl BenchStreamer {
                             }
                             continue;
                         };
+                        let _ = stream.set_priority(PRIORITY_VIDEO_ACTIVE);
+                        start_udp_tx = conn.stats().udp_tx.bytes;
+                        stream_bytes_written = 0;
                         current = Some(stream);
                     }
 
-                    frame_buf.clear();
+                    {
+                        let st = conn.stats();
+                        let metrics = conn.congestion_state().metrics();
+                        let udp_tx_delta = st.udp_tx.bytes.saturating_sub(start_udp_tx);
+                        let quinn_buffered = stream_bytes_written.saturating_sub(udp_tx_delta);
+                        queue.set_quinn_backlog(estimate_upload_backlog_delay(
+                            quinn_buffered,
+                            metrics.congestion_window,
+                            metrics.pacing_rate,
+                            st.path.rtt,
+                        ));
+                    }
+
+                    let mut hdr = Vec::with_capacity(GOP_HEADER_LEN + VIDEO_FRAME_HEADER_LEN);
                     if frame.keyframe {
-                        frame_buf.extend_from_slice(
+                        hdr.extend_from_slice(
                             &GopHeader {
                                 streamer_id: 0,
                                 share_id: SHARE_ID,
@@ -572,7 +632,7 @@ impl BenchStreamer {
                             .encode(),
                         );
                     }
-                    frame_buf.extend_from_slice(
+                    hdr.extend_from_slice(
                         &VideoFrameHeader {
                             timestamp_us: frame.timestamp_us,
                             flags: if frame.keyframe { FRAME_FLAG_KEYFRAME } else { 0 },
@@ -580,7 +640,8 @@ impl BenchStreamer {
                         }
                         .encode(),
                     );
-                    frame_buf.extend_from_slice(&frame.data);
+                    let write_bytes = (hdr.len() + frame.data.len()) as u64;
+                    let mut chunks = [hdr.into(), frame.data.into()];
 
                     let Some(stream) = current.as_mut() else {
                         queue.set_in_flight(None);
@@ -593,15 +654,23 @@ impl BenchStreamer {
                         tokio::select! {
                             biased;
                             _ = queue.wait_newer_keyframe(epoch) => false,
-                            res = tokio::time::timeout(remaining, stream.write_all(&frame_buf)) => {
-                                matches!(res, Ok(Ok(())))
-                            }
+                            res = tokio::time::timeout(remaining, async {
+                                let mut slice = chunks.as_mut_slice();
+                                while !slice.is_empty() {
+                                    let w = stream.write_chunks(slice).await?;
+                                    slice = &mut slice[w.chunks..];
+                                }
+                                Ok::<(), quinn::WriteError>(())
+                            }) => matches!(res, Ok(Ok(()))),
                         }
                     };
                     queue.set_in_flight(None);
-                    if !written {
+                    if written {
+                        stream_bytes_written += write_bytes;
+                    } else {
                         let _ = stream.reset(GOP_RESET_CODE.into());
                         current = None;
+                        queue.set_quinn_backlog(Duration::ZERO);
                         if window.contains(Instant::now()) {
                             upload_write_resets.fetch_add(1, Ordering::Relaxed);
                         }
@@ -611,6 +680,7 @@ impl BenchStreamer {
                         }
                     }
                 }
+                queue.set_quinn_backlog(Duration::ZERO);
                 if let Some(mut old) = current {
                     let _ = old.reset(GOP_RESET_CODE.into());
                 }
@@ -956,6 +1026,7 @@ impl BenchViewer {
             .await
             .context("viewer QUIC connect timeout")??;
         let (mut ctrl_tx, mut ctrl_rx) = conn.open_bi().await?;
+        let _ = ctrl_tx.set_priority(PRIORITY_CONTROL);
         write_ctrl(
             &mut ctrl_tx,
             &ClientMsg::Hello {
@@ -1181,6 +1252,7 @@ impl BenchViewer {
 
                         let mut first = true;
                         let mut last_frame_seq: Option<u64> = None;
+                        let mut read_buf = Vec::<u8>::with_capacity(64 * 1024);
                         loop {
                             if stop.load(Ordering::Relaxed) {
                                 break;
@@ -1196,7 +1268,7 @@ impl BenchViewer {
                                     let _ = recv.stop(GOP_RESET_CODE.into());
                                     break;
                                 }
-                                res = read_video_frame(&mut recv) => res,
+                                res = read_video_frame(&mut recv, &mut read_buf) => res,
                             };
                             let (fhdr, data) = match frame {
                                 Ok(Some(f)) => f,
@@ -1369,15 +1441,28 @@ impl ViewerRawResult {
     }
 }
 
-async fn read_video_frame(recv: &mut RecvStream) -> Result<Option<(VideoFrameHeader, Vec<u8>)>> {
-    let mut bytes = [0u8; VIDEO_FRAME_HEADER_LEN];
-    match recv.read_exact(&mut bytes).await {
-        Ok(()) => {}
-        Err(quinn::ReadExactError::FinishedEarly(0)) => return Ok(None),
-        Err(e) => return Err(e.into()),
+async fn read_video_frame(recv: &mut RecvStream, buf: &mut Vec<u8>) -> Result<Option<(VideoFrameHeader, Vec<u8>)>> {
+    loop {
+        if buf.len() >= VIDEO_FRAME_HEADER_LEN {
+            let header = VideoFrameHeader::decode(&buf[..VIDEO_FRAME_HEADER_LEN])?;
+            let total = VIDEO_FRAME_HEADER_LEN + header.payload_len as usize;
+            if buf.len() >= total {
+                let tail = buf.split_off(total);
+                let mut packet = std::mem::replace(buf, tail);
+                packet.drain(..VIDEO_FRAME_HEADER_LEN);
+                return Ok(Some((header, packet)));
+            }
+            let need = (total - buf.len()).min(256 * 1024);
+            buf.reserve(need);
+        }
+        match recv.read_chunk(usize::MAX, true).await? {
+            Some(chunk) => buf.extend_from_slice(&chunk.bytes),
+            None => {
+                if buf.is_empty() {
+                    return Ok(None);
+                }
+                bail!("truncated video frame ({} trailing bytes)", buf.len());
+            }
+        }
     }
-    let header = VideoFrameHeader::decode(&bytes)?;
-    let mut data = vec![0u8; header.payload_len as usize];
-    recv.read_exact(&mut data).await?;
-    Ok(Some((header, data)))
 }
