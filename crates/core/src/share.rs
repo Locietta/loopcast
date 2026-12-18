@@ -56,12 +56,20 @@ pub struct Thumbnailer {
 
 impl Thumbnailer {
     pub fn new() -> Result<Self> {
+        Self::with_gpu(None)
+    }
+
+    pub fn with_gpu(preferred_gpu: Option<&str>) -> Result<Self> {
         // Keep WinRT and its compositor connection warm between targets.
         let mta = MtaUsage::acquire()?;
-        Ok(Self {
-            gpu: Gpu::new(None)?,
-            _mta: mta,
-        })
+        let gpu = match crate::gpu::resolve_preferred_luid(preferred_gpu) {
+            Some(luid) => Gpu::new(Some(luid)).or_else(|e| {
+                log::warn!("thumbnailer: preferred GPU failed ({e:#}); falling back to default");
+                Gpu::new(None)
+            })?,
+            None => Gpu::new(None)?,
+        };
+        Ok(Self { gpu, _mta: mta })
     }
 
     pub fn capture(&mut self, target: CaptureTarget, max_width: u32, max_height: u32) -> Result<VideoFrame> {

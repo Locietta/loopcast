@@ -34,8 +34,8 @@ use quinn::{Connection, Endpoint, RecvStream, SendStream, VarInt};
 use tokio::sync::{Notify, mpsc};
 
 use crate::audio::AudioCapture;
-use crate::decoder::{EncodedVideoPacket, HardwareVideoPlayer, detect_hardware_decode_codecs};
-use crate::encoder::{EncodedFrame, detect_hardware_encode_codecs};
+use crate::decoder::{EncodedVideoPacket, HardwareVideoPlayer, detect_hardware_decode_codecs_for_gpu};
+use crate::encoder::{EncodedFrame, detect_hardware_encode_codecs_for_gpu};
 use crate::share::{ShareEnd, ShareOptions, ShareStats};
 use crate::video::{PreviewControl, VideoInfo, VideoPipeline, VideoSink};
 use crate::view::{FrameMailbox, RemoteVideo};
@@ -817,6 +817,7 @@ pub struct QuicSession {
     voice: Option<VoiceEngine>,
     encode_codecs: Vec<VideoCodec>,
     decode_codecs: Vec<VideoCodec>,
+    preferred_gpu: Mutex<Option<String>>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
@@ -862,7 +863,7 @@ impl QuicSession {
         voice: Option<VoiceEngine>,
     ) -> Result<Self> {
         let secret = Zeroizing::new(room_secret);
-        Self::connect_borrowed(server, cert_sha256, room, &secret, display_name, voice).await
+        Self::connect_borrowed(server, cert_sha256, room, &secret, display_name, voice, None).await
     }
 
     pub(crate) async fn connect_borrowed(
@@ -872,6 +873,7 @@ impl QuicSession {
         room_secret: &str,
         display_name: String,
         voice: Option<VoiceEngine>,
+        preferred_gpu: Option<String>,
     ) -> Result<Self> {
         ensure!(
             !room.trim().is_empty()
@@ -896,12 +898,16 @@ impl QuicSession {
 
         let (mut ctrl_send, mut ctrl_recv) = conn.open_bi().await.context("open control stream")?;
         let _ = ctrl_send.set_priority(PRIORITY_CONTROL);
-        let encode_codecs = tokio::task::spawn_blocking(detect_hardware_encode_codecs)
-            .await
-            .unwrap_or_else(|_| vec![VideoCodec::H264]);
-        let decode_codecs = tokio::task::spawn_blocking(detect_hardware_decode_codecs)
-            .await
-            .unwrap_or_else(|_| vec![VideoCodec::H264]);
+        let gpu_pref = preferred_gpu.clone();
+        let (encode_codecs, decode_codecs) = tokio::task::spawn_blocking(move || {
+            let luid = crate::gpu::resolve_preferred_luid(gpu_pref.as_deref());
+            (
+                detect_hardware_encode_codecs_for_gpu(luid),
+                detect_hardware_decode_codecs_for_gpu(luid),
+            )
+        })
+        .await
+        .unwrap_or_else(|_| (vec![VideoCodec::H264], vec![VideoCodec::H264]));
         info!(
             "quic: connected to {} ({addr}, encode={encode_codecs:?}, decode={decode_codecs:?})",
             parsed.display()
@@ -1173,8 +1179,13 @@ impl QuicSession {
             voice,
             encode_codecs,
             decode_codecs,
+            preferred_gpu: Mutex::new(preferred_gpu),
             tasks,
         })
+    }
+
+    pub fn set_preferred_gpu(&self, gpu: Option<String>) {
+        *self.preferred_gpu.lock() = gpu;
     }
 
     pub fn send(&self, msg: ClientMsg) {
@@ -1264,9 +1275,11 @@ impl QuicSession {
             peer.share_id
         };
         let request_keyframe = keyframe_requester(self.ctrl_tx.clone(), streamer_id, share_id);
-        let player = Arc::new(HardwareVideoPlayer::start_with_pli(
+        let preferred_gpu = crate::gpu::resolve_preferred_luid(self.preferred_gpu.lock().as_deref());
+        let player = Arc::new(HardwareVideoPlayer::start_with_pli_and_gpu(
             format!("peer-{streamer_id}"),
             request_keyframe.clone(),
+            preferred_gpu,
         )?);
         let remote = RemoteVideo::from_hardware(player.clone());
         let mut media = self.media.lock();

@@ -33,11 +33,72 @@ pub struct Gpu {
     pub name: String,
 }
 
+/// A non-software DXGI hardware adapter enumerated on this machine.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AdapterSummary {
+pub struct GpuAdapter {
     pub luid: u64,
     pub vendor_id: u32,
     pub name: String,
+}
+
+/// Alias retained for internal adapter ordering callers.
+pub type AdapterSummary = GpuAdapter;
+
+/// Stable reboot-safe identifier for `adapters[index]`.
+///
+/// DXGI LUIDs are regenerated on every Windows boot, so preferences persist the
+/// adapter's exact DXGI description (appending ` #2`, ` #3`, ... only when
+/// multiple identical GPUs share the same name).
+pub fn adapter_key(adapters: &[GpuAdapter], index: usize) -> String {
+    let adapter = &adapters[index];
+    let occurrence = adapters[..index]
+        .iter()
+        .filter(|other| other.name == adapter.name)
+        .count();
+    if occurrence == 0 {
+        adapter.name.clone()
+    } else {
+        format!("{} #{}", adapter.name, occurrence + 1)
+    }
+}
+
+/// Resolves a persisted GPU preference (from [`adapter_key`]) to a live adapter
+/// on this boot, returning `None` if the adapter is absent.
+pub fn resolve_adapter<'a>(adapters: &'a [GpuAdapter], preference: &str) -> Option<&'a GpuAdapter> {
+    let pref = preference.trim();
+    if pref.is_empty() {
+        return None;
+    }
+    adapters
+        .iter()
+        .enumerate()
+        .find(|(i, _)| adapter_key(adapters, *i) == pref)
+        .map(|(_, a)| a)
+}
+
+/// Resolves an optional persisted GPU preference against current DXGI hardware
+/// adapters, warning and returning `None` if an explicitly selected GPU is missing.
+pub fn resolve_preferred_adapter(preference: Option<&str>) -> Option<GpuAdapter> {
+    let pref = preference.map(str::trim).filter(|s| !s.is_empty())?;
+    let adapters = match hardware_adapters() {
+        Ok(list) => list,
+        Err(e) => {
+            log::warn!("gpu: failed to enumerate DXGI adapters for preference '{pref}': {e:#}");
+            return None;
+        }
+    };
+    match resolve_adapter(&adapters, pref) {
+        Some(adapter) => Some(adapter.clone()),
+        None => {
+            log::warn!("gpu: preferred adapter '{pref}' is not connected; falling back to automatic selection");
+            None
+        }
+    }
+}
+
+/// Convenience wrapper returning only the resolved adapter LUID for this boot.
+pub fn resolve_preferred_luid(preference: Option<&str>) -> Option<u64> {
+    resolve_preferred_adapter(preference).map(|a| a.luid)
 }
 
 /// Infers PCI vendor ID from an MFT friendly name when `MFT_ENUM_ADAPTER_LUID` is absent
@@ -81,8 +142,8 @@ pub fn order_adapter_luids(adapters: &[AdapterSummary], preferred_luid: Option<u
     out
 }
 
-/// Enumerates non-software DXGI hardware adapters on this system.
-pub fn hardware_adapters() -> Result<Vec<AdapterSummary>> {
+/// Enumerates non-software DXGI hardware adapters on this system in stable DXGI order.
+pub fn hardware_adapters() -> Result<Vec<GpuAdapter>> {
     unsafe {
         let factory: IDXGIFactory4 = CreateDXGIFactory1()?;
         let mut out = Vec::new();
@@ -100,8 +161,9 @@ pub fn hardware_adapters() -> Result<Vec<AdapterSummary>> {
             }
             let name = String::from_utf16_lossy(&desc.Description)
                 .trim_end_matches('\0')
+                .trim()
                 .to_string();
-            out.push(AdapterSummary {
+            out.push(GpuAdapter {
                 luid: luid_to_u64(desc.AdapterLuid),
                 vendor_id: desc.VendorId,
                 name,
@@ -214,5 +276,74 @@ mod tests {
             order_adapter_luids(&adapters, None, "Hardware H.264 MFT"),
             vec![100, 200]
         );
+    }
+
+    #[test]
+    fn adapter_keys_survive_reboot_luid_changes_and_fallback_when_absent() {
+        let boot1 = vec![
+            GpuAdapter {
+                luid: 0x1001,
+                vendor_id: 0x1002,
+                name: "AMD Radeon(TM) Graphics".into(),
+            },
+            GpuAdapter {
+                luid: 0x1002,
+                vendor_id: 0x10DE,
+                name: "NVIDIA GeForce RTX 4070 Laptop GPU".into(),
+            },
+        ];
+        let saved = adapter_key(&boot1, 1);
+        assert_eq!(saved, "NVIDIA GeForce RTX 4070 Laptop GPU");
+
+        // Windows assigns brand-new LUIDs after reboot; name match resolves the new LUID.
+        let boot2 = vec![
+            GpuAdapter {
+                luid: 0x9001,
+                vendor_id: 0x1002,
+                name: "AMD Radeon(TM) Graphics".into(),
+            },
+            GpuAdapter {
+                luid: 0x9002,
+                vendor_id: 0x10DE,
+                name: "NVIDIA GeForce RTX 4070 Laptop GPU".into(),
+            },
+        ];
+        let resolved = resolve_adapter(&boot2, &saved).expect("matches across reboot");
+        assert_eq!(resolved.luid, 0x9002);
+        assert_eq!(resolved.vendor_id, 0x10DE);
+
+        // Unplugged eGPU or missing adapter resolves to None (graceful fallback to automatic).
+        let igpu_only = vec![boot2[0].clone()];
+        assert_eq!(resolve_adapter(&igpu_only, &saved), None);
+        assert_eq!(resolve_adapter(&boot2, ""), None);
+        assert_eq!(resolve_adapter(&boot2, "   "), None);
+    }
+
+    #[test]
+    fn duplicate_identical_gpu_names_are_disambiguated() {
+        let dual = vec![
+            GpuAdapter {
+                luid: 10,
+                vendor_id: 0x10DE,
+                name: "NVIDIA GeForce RTX 4090".into(),
+            },
+            GpuAdapter {
+                luid: 20,
+                vendor_id: 0x10DE,
+                name: "NVIDIA GeForce RTX 4090".into(),
+            },
+        ];
+        assert_eq!(adapter_key(&dual, 0), "NVIDIA GeForce RTX 4090");
+        assert_eq!(adapter_key(&dual, 1), "NVIDIA GeForce RTX 4090 #2");
+        assert_eq!(
+            resolve_adapter(&dual, "NVIDIA GeForce RTX 4090").map(|a| a.luid),
+            Some(10)
+        );
+        assert_eq!(
+            resolve_adapter(&dual, "NVIDIA GeForce RTX 4090 #2").map(|a| a.luid),
+            Some(20)
+        );
+        // Removing the second card makes the #2 preference absent rather than silently binding #1.
+        assert_eq!(resolve_adapter(&dual[..1], "NVIDIA GeForce RTX 4090 #2"), None);
     }
 }

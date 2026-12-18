@@ -147,6 +147,7 @@ pub fn client_config(settings: &Settings) -> ClientConfig {
         input_gain: settings.audio.input_gain,
         volumes: settings.volumes.clone(),
         cues: settings.ui.notification_sounds,
+        video_gpu: settings.share.gpu.clone(),
     }
 }
 
@@ -191,7 +192,12 @@ impl LoopcastApp {
             })
         };
         let relay_input = input(&settings.relay_addr, DEFAULT_RELAY_SERVER, window, cx);
-        let room_input = input(&settings.last_relay_room, "房间名或邀请链接", window, cx);
+        let room_input = input(
+            &settings.last_relay_room,
+            "输入或创建房间名，或粘贴邀请链接",
+            window,
+            cx,
+        );
         let relay_secret = cx.new(|cx| InputState::new(window, cx).masked(true).placeholder("选填"));
         let name_input = input(&settings.display_name, "", window, cx);
         let chat = cx.new(|cx| ChatPanel::new(client.clone(), settings.ui.chat_open, window, cx));
@@ -831,7 +837,14 @@ impl LoopcastApp {
                 pid: Some(w.pid),
             };
             let preset = &PRESETS[preset_index("720p30")];
-            let options = share_options(&source, preset, None, true, loopcast_core::settings::ShareAudio::None);
+            let options = share_options(
+                &source,
+                preset,
+                None,
+                true,
+                loopcast_core::settings::ShareAudio::None,
+                self.settings.share.gpu.clone(),
+            );
             self.client.send(Command::StartShare(options));
         }
         match dev_env("LOOPCAST_DEV_DIALOG").as_deref() {
@@ -1303,6 +1316,9 @@ impl LoopcastApp {
                 self.client.send(Command::ApplyAudio(b));
             }
         }
+        if old.share.gpu != new.share.gpu {
+            self.client.send(Command::ApplyVideoGpu(new.share.gpu.clone()));
+        }
         if old.ui.auto_update != new.ui.auto_update
             && let Some(updates) = &self.updates
         {
@@ -1507,6 +1523,7 @@ mod tests {
         app.remember_relay_room("游戏");
         // Edits in the dialog.
         dialog.share.audio = loopcast_core::settings::ShareAudio::None;
+        dialog.share.gpu = Some("NVIDIA GeForce RTX 4070 Laptop GPU".into());
         dialog.display_name = "新名字".into();
         dialog.audio.noise_suppression = false;
         dialog.hotkeys.toggle_mute = Some("Ctrl+M".into());
@@ -1522,6 +1539,7 @@ mod tests {
         assert!(app.ui.tray_notice_shown);
         assert!(app.volumes.contains_key("小明"));
         assert_eq!(app.share.audio, loopcast_core::settings::ShareAudio::None);
+        assert_eq!(app.share.gpu.as_deref(), Some("NVIDIA GeForce RTX 4070 Laptop GPU"));
     }
 
     #[test]

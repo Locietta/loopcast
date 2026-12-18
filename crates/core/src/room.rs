@@ -37,6 +37,8 @@ pub struct ClientConfig {
     /// Per-person volumes keyed by display name.
     pub volumes: BTreeMap<String, VolumeSettings>,
     pub cues: bool,
+    /// Preferred DXGI hardware adapter key (`None` = automatic).
+    pub video_gpu: Option<String>,
 }
 
 impl Default for ClientConfig {
@@ -46,6 +48,7 @@ impl Default for ClientConfig {
             input_gain: 1.0,
             volumes: BTreeMap::new(),
             cues: true,
+            video_gpu: None,
         }
     }
 }
@@ -81,6 +84,7 @@ pub enum Command {
         text: String,
     },
     ApplyAudio(VoiceConfig),
+    ApplyVideoGpu(Option<String>),
     SetInputGain(f32),
     /// Microphone self-test; starts the audio engine outside a room if needed.
     SetMicTest(bool),
@@ -742,6 +746,12 @@ impl Actor {
                     && let Err(e) = v.set_config(cfg)
                 {
                     self.emit(Event::Error(format!("音频设置未能生效：{e:#}")));
+                }
+            }
+            Command::ApplyVideoGpu(gpu) => {
+                self.config.video_gpu = gpu.clone();
+                if let Some(quic) = &self.quic {
+                    quic.set_preferred_gpu(gpu);
                 }
             }
             Command::SetInputGain(g) => {

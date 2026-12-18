@@ -2,8 +2,9 @@
 //! Quick Sync all ship one), fed with NV12 D3D11 textures.
 
 mod nvenc;
+use std::collections::HashMap;
 use std::mem::ManuallyDrop;
-use std::sync::{Arc, Once};
+use std::sync::{Arc, Mutex, Once, OnceLock};
 
 use anyhow::{Context, Result, bail};
 use log::{debug, info, warn};
@@ -29,33 +30,109 @@ pub(crate) fn mf_subtype(codec: VideoCodec) -> GUID {
     }
 }
 
+/// Match priority for pairing an encoder MFT with a specific DXGI adapter.
+/// Returns `None` when the encoder explicitly belongs to a different adapter or vendor.
+pub(crate) fn encoder_priority_for_adapter(
+    adapter_luid: Option<u64>,
+    mft_name: &str,
+    target_luid: u64,
+    target_vendor_id: u32,
+) -> Option<u8> {
+    if adapter_luid == Some(target_luid) {
+        Some(0)
+    } else if adapter_luid.is_some() {
+        None
+    } else {
+        match crate::gpu::vendor_id_from_name(mft_name) {
+            Some(vid) if vid == target_vendor_id => Some(1),
+            Some(_) => None,
+            None => Some(2),
+        }
+    }
+}
+
+fn encode_codec_cache() -> &'static Mutex<HashMap<Option<u64>, Vec<VideoCodec>>> {
+    static CACHE: OnceLock<Mutex<HashMap<Option<u64>, Vec<VideoCodec>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Returns cached hardware encode codecs for `luid` if already probed.
+pub(crate) fn cached_hardware_encode_codecs_for_gpu(luid: u64) -> Option<Vec<VideoCodec>> {
+    encode_codec_cache().lock().unwrap().get(&Some(luid)).cloned()
+}
+
 /// Probes available hardware encoder codecs in preferred order (`AV1 > HEVC > H.264`).
 pub fn detect_hardware_encode_codecs() -> Vec<VideoCodec> {
-    static CODECS: std::sync::OnceLock<Vec<VideoCodec>> = std::sync::OnceLock::new();
-    CODECS
-        .get_or_init(|| {
-            VideoCodec::PREFERRED_ORDER
-                .into_iter()
-                .filter(|&codec| {
-                    let cfg = EncoderConfig {
-                        width: 1280,
-                        height: 720,
-                        fps: 30,
-                        bitrate_bps: 3_000_000,
-                    };
-                    encoder_candidates(codec).is_ok_and(|list| {
-                        list.iter().any(|info| {
-                            crate::gpu::candidate_adapter_luids(info.adapter_luid, &info.name)
+    detect_hardware_encode_codecs_for_gpu(None)
+}
+
+/// Probes available hardware encoder codecs, restricting to `preferred_luid` when set
+/// (falling back to automatic probing if that GPU cannot encode any supported codec).
+pub fn detect_hardware_encode_codecs_for_gpu(preferred_luid: Option<u64>) -> Vec<VideoCodec> {
+    if let Some(cached) = encode_codec_cache().lock().unwrap().get(&preferred_luid).cloned() {
+        return cached;
+    }
+    let cfg = EncoderConfig {
+        width: 1280,
+        height: 720,
+        fps: 30,
+        bitrate_bps: 3_000_000,
+    };
+    let probed = if let Some(luid) = preferred_luid {
+        let on_gpu = Gpu::new(Some(luid))
+            .map(|gpu| {
+                VideoCodec::PREFERRED_ORDER
+                    .into_iter()
+                    .filter(|&codec| {
+                        encoder_candidates(codec).is_ok_and(|list| {
+                            let mut matching: Vec<_> = list
                                 .into_iter()
-                                .any(|luid| {
-                                    Gpu::new(luid).is_ok_and(|gpu| HardwareEncoder::new(info, &gpu, cfg).is_ok())
+                                .filter_map(|info| {
+                                    let prio = encoder_priority_for_adapter(
+                                        info.adapter_luid,
+                                        &info.name,
+                                        gpu.luid,
+                                        gpu.vendor_id,
+                                    )?;
+                                    Some((prio, info))
                                 })
+                                .collect();
+                            matching.sort_by_key(|(prio, _)| *prio);
+                            matching
+                                .into_iter()
+                                .any(|(_, info)| HardwareEncoder::new(&info, &gpu, cfg).is_ok())
                         })
                     })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        if on_gpu.is_empty() {
+            warn!(
+                "encoder: preferred GPU (luid={luid:#x}) supports no hardware encode codecs; falling back to automatic probing"
+            );
+            detect_hardware_encode_codecs_for_gpu(None)
+        } else {
+            on_gpu
+        }
+    } else {
+        VideoCodec::PREFERRED_ORDER
+            .into_iter()
+            .filter(|&codec| {
+                encoder_candidates(codec).is_ok_and(|list| {
+                    list.iter().any(|info| {
+                        crate::gpu::candidate_adapter_luids(info.adapter_luid, &info.name)
+                            .into_iter()
+                            .any(|luid| Gpu::new(luid).is_ok_and(|gpu| HardwareEncoder::new(info, &gpu, cfg).is_ok()))
+                    })
                 })
-                .collect()
-        })
-        .clone()
+            })
+            .collect()
+    };
+    encode_codec_cache()
+        .lock()
+        .unwrap()
+        .insert(preferred_luid, probed.clone());
+    probed
 }
 
 /// Rate-control parameters derived from a congestion-control target bitrate.
@@ -741,6 +818,33 @@ mod tests {
         assert_eq!(scale_bitrate_for_codec(8_000_000, VideoCodec::Hevc), 6_240_000);
         assert_eq!(scale_bitrate_for_codec(8_000_000, VideoCodec::Av1), 5_200_000);
         assert_eq!(scale_bitrate_for_codec(0, VideoCodec::Av1), 0);
+    }
+
+    #[test]
+    fn encoder_priority_strictly_matches_selected_adapter_and_vendor() {
+        // Exact LUID match wins (0), different LUID is rejected (None).
+        assert_eq!(
+            encoder_priority_for_adapter(Some(200), "NVIDIA H.264 Encoder MFT", 200, 0x10DE),
+            Some(0)
+        );
+        assert_eq!(
+            encoder_priority_for_adapter(Some(100), "Intel Quick Sync H.264", 200, 0x10DE),
+            None
+        );
+        // Optimus-style MFT with no LUID matches by vendor (1) and rejects other vendors.
+        assert_eq!(
+            encoder_priority_for_adapter(None, "NVIDIA H.264 Encoder MFT", 200, 0x10DE),
+            Some(1)
+        );
+        assert_eq!(
+            encoder_priority_for_adapter(None, "Intel Quick Sync H.264", 200, 0x10DE),
+            None
+        );
+        // Generic MFT with neither LUID nor vendor name is tried last (2).
+        assert_eq!(
+            encoder_priority_for_adapter(None, "Hardware H.264 MFT", 200, 0x10DE),
+            Some(2)
+        );
     }
 
     #[test]

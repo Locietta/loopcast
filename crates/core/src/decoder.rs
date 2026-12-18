@@ -2,7 +2,7 @@
 //! transforms, converting decoded NV12 directly on the GPU into BGRA frames for
 //! [`FrameMailbox`].
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -91,19 +91,49 @@ pub fn hardware_decoders(codec: VideoCodec) -> Result<Vec<DecoderInfo>> {
     }
 }
 
+fn decode_codec_cache() -> &'static Mutex<HashMap<Option<u64>, Vec<VideoCodec>>> {
+    static CACHE: OnceLock<Mutex<HashMap<Option<u64>, Vec<VideoCodec>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 /// Probes available hardware decoder codecs in preferred order (`AV1 > HEVC > H.264`).
 /// Require both a working D3D11-aware transform and an NV12 decoder profile.
 pub fn detect_hardware_decode_codecs() -> Vec<VideoCodec> {
-    static CODECS: OnceLock<Vec<VideoCodec>> = OnceLock::new();
-    CODECS
-        .get_or_init(|| {
-            let mut gpu = None;
-            VideoCodec::PREFERRED_ORDER
-                .into_iter()
-                .filter(|&codec| build_decoder(&mut gpu, codec, 1280, 720, 30).is_ok())
-                .collect()
-        })
-        .clone()
+    detect_hardware_decode_codecs_for_gpu(None)
+}
+
+/// Probes available hardware decoder codecs, restricting to `preferred_luid` when set
+/// (falling back to automatic probing if that GPU cannot decode any supported codec).
+pub fn detect_hardware_decode_codecs_for_gpu(preferred_luid: Option<u64>) -> Vec<VideoCodec> {
+    if let Some(cached) = decode_codec_cache().lock().unwrap().get(&preferred_luid).cloned() {
+        return cached;
+    }
+    let probed = if let Some(luid) = preferred_luid {
+        let mut gpu = None;
+        let on_gpu: Vec<VideoCodec> = VideoCodec::PREFERRED_ORDER
+            .into_iter()
+            .filter(|&codec| build_decoder_strict(&mut gpu, luid, codec, 1280, 720, 30).is_ok())
+            .collect();
+        if on_gpu.is_empty() {
+            warn!(
+                "decoder: preferred GPU (luid={luid:#x}) supports no hardware decode codecs; falling back to automatic probing"
+            );
+            detect_hardware_decode_codecs_for_gpu(None)
+        } else {
+            on_gpu
+        }
+    } else {
+        let mut gpu = None;
+        VideoCodec::PREFERRED_ORDER
+            .into_iter()
+            .filter(|&codec| build_decoder(&mut gpu, codec, 1280, 720, 30).is_ok())
+            .collect()
+    };
+    decode_codec_cache()
+        .lock()
+        .unwrap()
+        .insert(preferred_luid, probed.clone());
+    probed
 }
 
 fn supports_dxva(gpu: &Gpu, codec: VideoCodec) -> Result<bool> {
@@ -296,12 +326,13 @@ impl HardwareDecoder {
                 None
             };
             info!(
-                "decoder: {} ({} {}x{}, {})",
+                "decoder: {} ({} {}x{}, {}) on {}",
                 info.name,
                 info.codec.name(),
                 out_w,
                 out_h,
-                if is_async { "async" } else { "sync" }
+                if is_async { "async" } else { "sync" },
+                gpu.name
             );
             Ok(Self {
                 name: info.name.clone(),
@@ -973,10 +1004,18 @@ pub struct HardwareVideoPlayer {
 
 impl HardwareVideoPlayer {
     pub fn start(name: impl Into<String>) -> Result<Self> {
-        Self::start_with_pli(name, Arc::new(|| {}))
+        Self::start_with_pli_and_gpu(name, Arc::new(|| {}), None)
     }
 
     pub fn start_with_pli(name: impl Into<String>, on_need_keyframe: Arc<dyn Fn() + Send + Sync>) -> Result<Self> {
+        Self::start_with_pli_and_gpu(name, on_need_keyframe, None)
+    }
+
+    pub fn start_with_pli_and_gpu(
+        name: impl Into<String>,
+        on_need_keyframe: Arc<dyn Fn() + Send + Sync>,
+        preferred_gpu: Option<u64>,
+    ) -> Result<Self> {
         let mailbox = FrameMailbox::new_gpu_capable();
         let mta = MtaUsage::acquire()?;
         let shared = Arc::new(PlayerShared {
@@ -998,7 +1037,7 @@ impl HardwareVideoPlayer {
             .name(format!("loopcast-hwdec-{label}"))
             .spawn(move || {
                 let _mta = mta;
-                player_loop(mb, &sh);
+                player_loop(mb, &sh, preferred_gpu);
                 sh.ended.store(true, Ordering::Release);
             })?;
         Ok(Self {
@@ -1161,20 +1200,26 @@ impl PlayerDecoder for HardwareDecoder {
     }
 }
 
-fn player_loop(mailbox: FrameMailbox, shared: &PlayerShared) {
+fn player_loop(mailbox: FrameMailbox, shared: &PlayerShared, preferred_gpu: Option<u64>) {
     let mut gpu = None;
-    run_player_loop(mailbox, shared, &mut gpu, build_decoder, |gpu, err| {
-        if device_lost(err)
-            || gpu
-                .as_ref()
-                .is_some_and(|g| unsafe { g.device.GetDeviceRemovedReason() }.is_err())
-        {
-            *gpu = None;
-            true
-        } else {
-            false
-        }
-    });
+    run_player_loop(
+        mailbox,
+        shared,
+        &mut gpu,
+        |gpu_slot, codec, w, h, fps| build_decoder_on(gpu_slot, preferred_gpu, codec, w, h, fps),
+        |gpu, err| {
+            if device_lost(err)
+                || gpu
+                    .as_ref()
+                    .is_some_and(|g| unsafe { g.device.GetDeviceRemovedReason() }.is_err())
+            {
+                *gpu = None;
+                true
+            } else {
+                false
+            }
+        },
+    );
 }
 
 fn run_player_loop<S, D: PlayerDecoder>(
@@ -1350,6 +1395,107 @@ fn run_player_loop<S, D: PlayerDecoder>(
     }
 }
 
+/// Match priority for pairing a decoder MFT with an explicitly selected DXGI adapter.
+/// `0` = exact LUID, `1` = matching vendor name, `2` = generic/inbox DXVA MFT, `None` = other GPU/vendor.
+fn decoder_priority_for_adapter(
+    adapter_luid: Option<u64>,
+    mft_name: &str,
+    target_luid: u64,
+    target_vendor_id: u32,
+) -> Option<u8> {
+    if adapter_luid == Some(target_luid) {
+        Some(0)
+    } else if adapter_luid.is_some() {
+        None
+    } else {
+        match crate::gpu::vendor_id_from_name(mft_name) {
+            Some(vid) if vid == target_vendor_id => Some(1),
+            Some(_) => None,
+            None => Some(2),
+        }
+    }
+}
+
+fn build_decoder_strict(
+    gpu_slot: &mut Option<Gpu>,
+    target_luid: u64,
+    codec: VideoCodec,
+    width: u32,
+    height: u32,
+    fps: u32,
+) -> Result<HardwareDecoder> {
+    let decoders = preferred_decoders(codec)?;
+    if decoders.is_empty() {
+        bail!("no Media Foundation decoder available for {}", codec.name());
+    }
+    let gpu = if let Some(existing) = gpu_slot.as_ref()
+        && existing.luid == target_luid
+    {
+        existing.clone()
+    } else {
+        Gpu::new(Some(target_luid))?
+    };
+    anyhow::ensure!(
+        supports_dxva(&gpu, codec).unwrap_or(false),
+        "GPU '{}' does not support {} DXVA decode",
+        gpu.name,
+        codec.name()
+    );
+    let mut matching: Vec<_> = decoders
+        .into_iter()
+        .filter_map(|info| {
+            let prio = decoder_priority_for_adapter(info.adapter_luid, &info.name, gpu.luid, gpu.vendor_id)?;
+            Some((prio, info))
+        })
+        .collect();
+    matching.sort_by_key(|(prio, _)| *prio);
+    let mut last_err = None;
+    for (_, info) in matching {
+        match HardwareDecoder::new(&info, &gpu, width, height, fps) {
+            Ok(dec) => {
+                *gpu_slot = Some(gpu);
+                return Ok(dec);
+            }
+            Err(e) => {
+                warn!(
+                    "decoder '{}' failed on selected GPU '{}' (luid={:#x}): {e:#}",
+                    info.name, gpu.name, gpu.luid
+                );
+                last_err = Some(e);
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        anyhow::anyhow!(
+            "no compatible {} decoder found on selected GPU '{}'",
+            codec.name(),
+            gpu.name
+        )
+    }))
+}
+
+fn build_decoder_on(
+    gpu_slot: &mut Option<Gpu>,
+    preferred_gpu: Option<u64>,
+    codec: VideoCodec,
+    width: u32,
+    height: u32,
+    fps: u32,
+) -> Result<HardwareDecoder> {
+    if let Some(target_luid) = preferred_gpu {
+        match build_decoder_strict(gpu_slot, target_luid, codec, width, height, fps) {
+            Ok(dec) => return Ok(dec),
+            Err(e) => {
+                warn!(
+                    "decoder: selected GPU (luid={target_luid:#x}) could not decode {} ({e:#}); falling back to automatic selection",
+                    codec.name()
+                );
+            }
+        }
+    }
+    build_decoder(gpu_slot, codec, width, height, fps)
+}
+
 fn build_decoder(
     gpu_slot: &mut Option<Gpu>,
     codec: VideoCodec,
@@ -1460,6 +1606,31 @@ mod tests {
         }
         assert!(!q.push(now, packet(false)));
         assert!(q.packets.is_empty());
+    }
+
+    #[test]
+    fn decoder_priority_prefers_selected_gpu_and_allows_inbox_dxva_mft() {
+        assert_eq!(
+            decoder_priority_for_adapter(Some(200), "NVIDIA H.264 Decoder", 200, 0x10DE),
+            Some(0)
+        );
+        assert_eq!(
+            decoder_priority_for_adapter(Some(100), "Intel H.264 Decoder", 200, 0x10DE),
+            None
+        );
+        assert_eq!(
+            decoder_priority_for_adapter(None, "NVIDIA HEVC Decoder", 200, 0x10DE),
+            Some(1)
+        );
+        assert_eq!(
+            decoder_priority_for_adapter(None, "AMD Video Decoder", 200, 0x10DE),
+            None
+        );
+        // Microsoft inbox DXVA decoders have no adapter LUID or vendor string and run on the chosen D3D11 device.
+        assert_eq!(
+            decoder_priority_for_adapter(None, "Microsoft H264 Video Decoder MFT", 200, 0x10DE),
+            Some(2)
+        );
     }
 
     #[test]

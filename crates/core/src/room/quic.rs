@@ -63,6 +63,7 @@ impl Actor {
     pub(super) fn start_join(&mut self) {
         let Some(target) = self.target.clone() else { return };
         let voice = self.ensure_voice();
+        let video_gpu = self.config.video_gpu.clone();
         // Keeping the future on the actor makes leaving cancel the handshake
         // and release its copy of the target synchronously.
         self.connecting = Some(Box::pin(async move {
@@ -75,6 +76,7 @@ impl Actor {
                     &target.secret,
                     target.name.clone(),
                     voice,
+                    video_gpu,
                 ),
             )
             .await

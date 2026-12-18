@@ -249,6 +249,7 @@ fn video_options(src: &SourceArgs) -> Result<VideoOptions> {
         min_bitrate_bps: 300_000.min(max),
         cursor: !src.no_cursor,
         encoder: src.encoder,
+        gpu: None,
     })
 }
 

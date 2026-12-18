@@ -145,9 +145,9 @@ impl LoopcastApp {
                                 gpui_kit::component::tooltip::Tooltip::new(if prefill {
                                     "填入房间名"
                                 } else if muted {
-                                    "静音加入此房间"
+                                    "静音进入此房间"
                                 } else {
-                                    "开麦加入此房间"
+                                    "开麦进入此房间"
                                 })
                                 .build(window, cx)
                             })
@@ -189,12 +189,12 @@ impl LoopcastApp {
                         .flex_1()
                         .loading(true)
                         .disabled(true)
-                        .label("正在加入…"),
+                        .label("正在进入…"),
                 )
                 .child(
                     Button::new("cancel-join")
                         .label("取消")
-                        .tooltip("取消加入（Esc）")
+                        .tooltip("取消进入（Esc）")
                         .on_click(cx.listener(|this, _, _, cx| this.cancel_join(cx))),
                 )
         } else {
@@ -209,9 +209,9 @@ impl LoopcastApp {
                             Icon::from(IconName::Mic)
                         })
                         .tooltip(if muted {
-                            "改为开麦加入"
+                            "改为开麦进入"
                         } else {
-                            "改为静音加入"
+                            "改为静音进入"
                         })
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.settings.ui.join_muted = !this.settings.ui.join_muted;
@@ -223,8 +223,8 @@ impl LoopcastApp {
                     Button::new("join")
                         .primary()
                         .flex_1()
-                        .label(if muted { "静音加入" } else { "加入房间" })
-                        .tooltip("加入房间（Enter）")
+                        .label(if muted { "静音进入" } else { "进入房间" })
+                        .tooltip("进入或创建房间（Enter）")
                         .on_click(cx.listener(|this, _, window, cx| this.join(window, cx))),
                 )
         };

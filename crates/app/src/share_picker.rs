@@ -86,7 +86,13 @@ pub struct SharePicker {
 
 impl SharePicker {
     pub fn new(settings: ShareSettings, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        Self::with_scanner(settings, Arc::new(enumerate), window, cx)
+        let gpu = settings.gpu.clone();
+        Self::with_scanner(
+            settings,
+            Arc::new(move |generation, tx| enumerate(generation, tx, gpu.as_deref())),
+            window,
+            cx,
+        )
     }
 
     fn with_scanner(
@@ -261,6 +267,7 @@ impl SharePicker {
             self.settings.bitrate_mbps,
             self.settings.cursor,
             audio,
+            self.settings.gpu.clone(),
         );
         cx.emit(PickerEvent::Start {
             options,
@@ -537,7 +544,7 @@ fn playback_ancestors(mut pid: u32, parents: &HashMap<u32, u32>) -> HashSet<u32>
 }
 
 /// Worker thread: list sources, then capture thumbnails.
-fn enumerate(generation: u64, tx: futures::channel::mpsc::UnboundedSender<Msg>) {
+fn enumerate(generation: u64, tx: futures::channel::mpsc::UnboundedSender<Msg>, preferred_gpu: Option<&str>) {
     let own = std::process::id();
     let mut list = Vec::new();
     for (i, m) in sources::monitors().into_iter().enumerate() {
@@ -573,7 +580,7 @@ fn enumerate(generation: u64, tx: futures::channel::mpsc::UnboundedSender<Msg>) 
     if tx.unbounded_send(Msg::Sources { generation, list }).is_err() {
         return;
     }
-    match Thumbnailer::new() {
+    match Thumbnailer::with_gpu(preferred_gpu) {
         Ok(mut thumbs) => {
             for (index, target) in targets.into_iter().enumerate() {
                 match thumbs.capture(target, THUMB_W, THUMB_H) {

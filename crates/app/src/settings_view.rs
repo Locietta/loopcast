@@ -15,6 +15,7 @@ use gpui_kit::component::{ActiveTheme, IndexPath, Sizable, h_flex, v_flex};
 use gpui_kit::component::{WindowExt, notification::Notification};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use loopcast_core::gpu::{self, GpuAdapter};
 use loopcast_core::room::{Command, RoomClient};
 use loopcast_core::settings::{HotkeySettings, Settings, VoiceMode};
 use loopcast_core::voice::{self, AudioDevice};
@@ -218,6 +219,8 @@ pub struct SettingsView {
     mic_test: bool,
 
     advanced_video: bool,
+    gpus: Vec<GpuAdapter>,
+    gpu_select: Choice,
     preset_select: Choice,
     share_audio: Choice,
     bitrate: Entity<InputState>,
@@ -273,6 +276,32 @@ fn device_choices(devices: &[AudioDevice], pinned: Option<&str>) -> (Vec<SharedS
     (labels, selected.unwrap_or(0))
 }
 
+fn gpu_choices(adapters: &[GpuAdapter], pinned: Option<&str>) -> (Vec<SharedString>, usize) {
+    let mut labels = vec![SharedString::from("自动（推荐）")];
+    let mut selected = None;
+    let pinned = pinned.map(str::trim).filter(|s| !s.is_empty());
+    for (i, adapter) in adapters.iter().enumerate() {
+        let key = gpu::adapter_key(adapters, i);
+        let label = if adapters.iter().filter(|a| a.name == adapter.name).count() > 1 {
+            let n = adapters[..=i].iter().filter(|a| a.name == adapter.name).count();
+            format!("{} · {n}", adapter.name)
+        } else {
+            adapter.name.clone()
+        };
+        if Some(key.as_str()) == pinned {
+            selected = Some(labels.len());
+        }
+        labels.push(label.into());
+    }
+    if let Some(saved) = pinned
+        && selected.is_none()
+    {
+        selected = Some(labels.len());
+        labels.push(format!("{saved}（未连接）").into());
+    }
+    (labels, selected.unwrap_or(0))
+}
+
 impl SettingsView {
     pub fn new(
         settings: Settings,
@@ -300,6 +329,7 @@ impl SettingsView {
                 .step(1.0)
                 .default_value(v.vad_threshold_db)
         });
+        let gpu_select = select(vec!["自动（推荐）".into()], 0, window, cx);
         let preset_select = select(
             PRESETS.iter().map(|p| p.title.into()).collect(),
             preset_index(&settings.share.preset),
@@ -371,6 +401,18 @@ impl SettingsView {
             this.settings.audio.vad_threshold_db = v;
             this.changed(persist, cx);
         }));
+        subs.push(cx.subscribe_in(
+            &gpu_select,
+            window,
+            |this, _, _: &SelectEvent<Vec<SharedString>>, _, cx| {
+                let ix = selected(&this.gpu_select, cx);
+                if ix > this.gpus.len() {
+                    return;
+                }
+                this.settings.share.gpu = ix.checked_sub(1).map(|i| gpu::adapter_key(&this.gpus, i));
+                this.changed(true, cx);
+            },
+        ));
         subs.push(cx.subscribe_in(
             &preset_select,
             window,
@@ -459,6 +501,8 @@ impl SettingsView {
             level: 0.0,
             mic_test: false,
             advanced_video: false,
+            gpus: Vec::new(),
+            gpu_select,
             preset_select,
             share_audio,
             bitrate,
@@ -476,7 +520,7 @@ impl SettingsView {
         }
     }
 
-    /// Audio device enumeration off the UI thread.
+    /// Audio and GPU device enumeration off the UI thread.
     fn load_devices(window: &mut Window, cx: &mut Context<Self>) -> Task<()> {
         let work = cx.background_spawn(async move {
             let inputs = voice::input_devices().unwrap_or_else(|e| {
@@ -487,10 +531,14 @@ impl SettingsView {
                 log::warn!("output devices: {e:#}");
                 Vec::new()
             });
-            (inputs, outputs)
+            let gpus = gpu::hardware_adapters().unwrap_or_else(|e| {
+                log::warn!("gpu adapters: {e:#}");
+                Vec::new()
+            });
+            (inputs, outputs, gpus)
         });
         cx.spawn_in(window, async move |this, cx| {
-            let (inputs, outputs) = work.await;
+            let (inputs, outputs, gpus) = work.await;
             let _ = this.update_in(cx, |this, window, cx| {
                 let mut fill = |sel: &Choice, (labels, ix): (Vec<SharedString>, usize)| {
                     sel.update(cx, |s, cx| {
@@ -506,8 +554,10 @@ impl SettingsView {
                     &this.output_select,
                     device_choices(&outputs, this.settings.audio.output_device.as_deref()),
                 );
+                fill(&this.gpu_select, gpu_choices(&gpus, this.settings.share.gpu.as_deref()));
                 this.inputs = inputs;
                 this.outputs = outputs;
+                this.gpus = gpus;
                 this.refreshing = false;
                 cx.notify();
             });
@@ -847,7 +897,7 @@ impl SettingsView {
         let cursor = self.settings.share.cursor;
         v_flex()
             .gap_3()
-            .child(Self::section("直播画面", "下次直播生效", cx))
+            .child(Self::section("直播画面", "下次直播或观看生效", cx))
             .child(Self::row("默认画质", Select::new(&self.preset_select), cx))
             .child(Self::row(
                 "",
@@ -874,6 +924,7 @@ impl SettingsView {
                     }),
                 cx,
             ))
+            .child(Self::row("图形处理器", Select::new(&self.gpu_select), cx))
             .child(Self::row("默认共享声音", Select::new(&self.share_audio), cx))
             .child(Self::row(
                 "鼠标指针",
@@ -1185,6 +1236,57 @@ mod tests {
         assert_eq!(labels[0].as_ref(), "系统默认 · USB · 1");
         assert_eq!(super::device_choices(&devices, None).1, 0);
         assert_eq!(super::device_choices(&devices, Some("missing")).1, 3);
+    }
+
+    #[test]
+    fn gpu_selection_lists_auto_adapters_duplicates_and_disconnected() {
+        let adapters = vec![
+            super::GpuAdapter {
+                luid: 100,
+                vendor_id: 0x1002,
+                name: "AMD Radeon(TM) Graphics".into(),
+            },
+            super::GpuAdapter {
+                luid: 200,
+                vendor_id: 0x10DE,
+                name: "NVIDIA GeForce RTX 4070 Laptop GPU".into(),
+            },
+        ];
+        let (labels, ix) = super::gpu_choices(&adapters, None);
+        assert_eq!(ix, 0);
+        assert_eq!(
+            labels.iter().map(|s| s.as_ref()).collect::<Vec<_>>(),
+            vec![
+                "自动（推荐）",
+                "AMD Radeon(TM) Graphics",
+                "NVIDIA GeForce RTX 4070 Laptop GPU"
+            ]
+        );
+        let (_, ix) = super::gpu_choices(&adapters, Some("NVIDIA GeForce RTX 4070 Laptop GPU"));
+        assert_eq!(ix, 2);
+
+        // Disconnected GPU is preserved with （未连接） label.
+        let (labels, ix) = super::gpu_choices(&adapters, Some("NVIDIA GeForce RTX 4090"));
+        assert_eq!(ix, 3);
+        assert_eq!(labels[3].as_ref(), "NVIDIA GeForce RTX 4090（未连接）");
+
+        // Identical dual GPUs get numbered labels and match the #2 key.
+        let dual = vec![
+            super::GpuAdapter {
+                luid: 1,
+                vendor_id: 0x10DE,
+                name: "NVIDIA GeForce RTX 4090".into(),
+            },
+            super::GpuAdapter {
+                luid: 2,
+                vendor_id: 0x10DE,
+                name: "NVIDIA GeForce RTX 4090".into(),
+            },
+        ];
+        let (labels, ix) = super::gpu_choices(&dual, Some("NVIDIA GeForce RTX 4090 #2"));
+        assert_eq!(ix, 2);
+        assert_eq!(labels[1].as_ref(), "NVIDIA GeForce RTX 4090 · 1");
+        assert_eq!(labels[2].as_ref(), "NVIDIA GeForce RTX 4090 · 2");
     }
 
     #[test]

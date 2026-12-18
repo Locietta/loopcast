@@ -159,6 +159,7 @@ pub fn share_options(
     bitrate_mbps: Option<f32>,
     cursor: bool,
     audio: ShareAudio,
+    gpu: Option<String>,
 ) -> ShareOptions {
     let mbps = bitrate_cap(preset, bitrate_mbps);
     let max = (mbps * 1_000_000.0) as u32;
@@ -172,6 +173,7 @@ pub fn share_options(
             min_bitrate_bps: 300_000.min(max),
             cursor,
             encoder: None,
+            gpu,
         },
         // The QUIC sender encodes screen audio as 96 kbps Opus.
         audio: audio_target(audio, source, std::process::id()),
@@ -238,13 +240,22 @@ mod tests {
             pid: None,
         };
         let p = &PRESETS[preset_index("720p60")];
-        let o = share_options(&src, p, None, false, ShareAudio::None);
+        let o = share_options(&src, p, None, false, ShareAudio::None, None);
         assert_eq!((o.video.max_width, o.video.fps), (1280, 60));
         assert_eq!(o.video.max_bitrate_bps, 6_000_000);
         assert_eq!(o.video.encoder, None);
+        assert_eq!(o.video.gpu, None);
         assert!(!o.video.cursor && o.audio.is_none());
-        let o = share_options(&src, p, Some(12.0), true, ShareAudio::System);
+        let o = share_options(
+            &src,
+            p,
+            Some(12.0),
+            true,
+            ShareAudio::System,
+            Some("NVIDIA GeForce RTX 4070 Laptop GPU".into()),
+        );
         assert_eq!(o.video.max_bitrate_bps, 12_000_000);
+        assert_eq!(o.video.gpu.as_deref(), Some("NVIDIA GeForce RTX 4070 Laptop GPU"));
         assert_eq!(PRESETS[2].key, "1080p30");
         assert_eq!(preset_index("bogus"), preset_index("1080p30"));
         assert_eq!(preset_index("source"), preset_index("source60"));

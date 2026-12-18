@@ -122,6 +122,9 @@ pub struct ShareSettings {
     pub bitrate_mbps: Option<f32>,
     pub cursor: bool,
     pub audio: ShareAudio,
+    /// Preferred DXGI hardware adapter key (see [`crate::gpu::adapter_key`]);
+    /// `None` selects automatically.
+    pub gpu: Option<String>,
 }
 
 impl Default for ShareSettings {
@@ -131,6 +134,7 @@ impl Default for ShareSettings {
             bitrate_mbps: None,
             cursor: true,
             audio: ShareAudio::App,
+            gpu: None,
         }
     }
 }
@@ -471,9 +475,11 @@ mod tests {
         assert_eq!(settings, Settings::default());
         settings.remember_relay_room("周末");
         settings.audio.input_device = Some("麦克风 A".into());
+        settings.share.gpu = Some("NVIDIA GeForce RTX 4070 Laptop GPU".into());
         settings.save_to(&path).unwrap();
         assert_eq!(Settings::load_from(&path), settings);
         settings.audio.input_device = None;
+        settings.share.gpu = None;
         settings.save_to(&path).unwrap();
         assert_eq!(Settings::load_from(&path), settings);
     }

@@ -18,8 +18,8 @@ use self::ladder::QualityLadder;
 use crate::capture::{self, Capture};
 use crate::convert::{BgraReadback, Converter, DirectSwapChain, device_lost, fit_bgra, fit_size};
 use crate::encoder::{
-    EncodedFrame, EncoderConfig, EncoderInfo, HardwareEncoder, VideoCodec, encoder_candidates, hardware_encoders,
-    scale_bitrate_for_codec,
+    EncodedFrame, EncoderConfig, EncoderInfo, HardwareEncoder, VideoCodec, cached_hardware_encode_codecs_for_gpu,
+    encoder_candidates, encoder_priority_for_adapter, hardware_encoders, scale_bitrate_for_codec,
 };
 use crate::gpu::Gpu;
 use crate::sources::CaptureTarget;
@@ -150,6 +150,9 @@ pub struct VideoOptions {
     pub cursor: bool,
     /// Index into [`hardware_h264_encoders`]; `None` picks the best one.
     pub encoder: Option<usize>,
+    /// Preferred DXGI hardware adapter key (see [`crate::gpu::adapter_key`]);
+    /// `None` selects automatically.
+    pub gpu: Option<String>,
 }
 
 /// Receives encoded access units on the encoder thread.
@@ -409,6 +412,17 @@ impl CodecBackoff {
     }
 }
 
+fn codec_probe_order(initial_codec: VideoCodec) -> Vec<VideoCodec> {
+    let mut order = Vec::with_capacity(VideoCodec::PREFERRED_ORDER.len());
+    order.push(initial_codec);
+    for codec in VideoCodec::PREFERRED_ORDER {
+        if !order.contains(&codec) {
+            order.push(codec);
+        }
+    }
+    order
+}
+
 fn candidate_encoders(codec: VideoCodec, preferred_index: Option<usize>) -> Result<Vec<EncoderInfo>> {
     if let Some(idx) = preferred_index
         && codec == VideoCodec::H264
@@ -434,6 +448,12 @@ fn encoder_matches_gpu(e: &EncoderInfo, gpu: &Gpu) -> bool {
 }
 
 fn supported_codecs_for_gpu(gpu: &Gpu, active_codec: VideoCodec) -> Vec<VideoCodec> {
+    if let Some(probed) = cached_hardware_encode_codecs_for_gpu(gpu.luid) {
+        return VideoCodec::PREFERRED_ORDER
+            .into_iter()
+            .filter(|&codec| codec == active_codec || probed.contains(&codec))
+            .collect();
+    }
     VideoCodec::PREFERRED_ORDER
         .into_iter()
         .filter(|&codec| {
@@ -459,8 +479,17 @@ fn pick_encoder_for_gpu(codec: VideoCodec, gpu: &Gpu, preferred_index: Option<us
     {
         return Ok(encoders.swap_remove(pos));
     }
-    let idx = preferred_index.unwrap_or(0).min(encoders.len() - 1);
-    Ok(encoders.swap_remove(idx))
+    if let Some(idx) = preferred_index {
+        let idx = idx.min(encoders.len() - 1);
+        return Ok(encoders.swap_remove(idx));
+    }
+    if let Some(pos) = encoders
+        .iter()
+        .position(|e| encoder_priority_for_adapter(e.adapter_luid, &e.name, gpu.luid, gpu.vendor_id).is_some())
+    {
+        return Ok(encoders.swap_remove(pos));
+    }
+    bail!("no compatible {} encoder on GPU '{}'", codec.name(), gpu.name)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -475,10 +504,80 @@ fn run<S: VideoSink>(
     preview_control: PreviewControl,
 ) -> Result<()> {
     let setup = || -> Result<(EncoderInfo, Gpu, Capture, HardwareEncoder)> {
-        let encoders = candidate_encoders(initial_codec, opts.encoder)?;
         let src = capture::target_size(opts.target)?;
         let (w, h) = fit_size(src, (opts.max_width, opts.max_height));
         let mut last_err = None;
+
+        // Pass 1: if the user explicitly selected a GPU, prioritize it across all
+        // codecs it supports before falling back to automatic GPU selection.
+        if opts.encoder.is_none()
+            && let Some(pref) = crate::gpu::resolve_preferred_adapter(opts.gpu.as_deref())
+        {
+            match Gpu::new(Some(pref.luid)) {
+                Ok(gpu) => {
+                    for codec in codec_probe_order(initial_codec) {
+                        let Ok(list) = encoder_candidates(codec) else { continue };
+                        let mut matching: Vec<_> = list
+                            .into_iter()
+                            .filter_map(|e| {
+                                let prio =
+                                    encoder_priority_for_adapter(e.adapter_luid, &e.name, gpu.luid, gpu.vendor_id)?;
+                                Some((prio, e))
+                            })
+                            .collect();
+                        matching.sort_by_key(|(prio, _)| *prio);
+                        for (_, enc_info) in matching {
+                            let enc_cfg = EncoderConfig {
+                                width: w,
+                                height: h,
+                                fps: opts.fps,
+                                bitrate_bps: scale_bitrate_for_codec(opts.max_bitrate_bps, enc_info.codec),
+                            };
+                            match HardwareEncoder::new(&enc_info, &gpu, enc_cfg) {
+                                Ok(encoder) => match Capture::start(&gpu, opts.target, opts.cursor, opts.fps) {
+                                    Ok(capture) => {
+                                        info!(
+                                            "video: matched encoder '{}' to selected GPU '{}' (luid={:#x})",
+                                            enc_info.name, gpu.name, gpu.luid
+                                        );
+                                        return Ok((enc_info, gpu, capture, encoder));
+                                    }
+                                    Err(e) => {
+                                        warn!(
+                                            "video: capture init failed on selected GPU '{}' for '{}': {e:#}",
+                                            gpu.name, enc_info.name
+                                        );
+                                        drop(encoder);
+                                        last_err = Some(e);
+                                    }
+                                },
+                                Err(e) => {
+                                    warn!(
+                                        "video: encoder '{}' rejected selected GPU '{}' (luid={:#x}): {e:#}",
+                                        enc_info.name, gpu.name, gpu.luid
+                                    );
+                                    last_err = Some(e);
+                                }
+                            }
+                        }
+                    }
+                    warn!(
+                        "video: selected GPU '{}' (luid={:#x}) could not encode or capture; falling back to automatic selection",
+                        pref.name, pref.luid
+                    );
+                }
+                Err(e) => {
+                    warn!(
+                        "video: failed to open selected GPU '{}' (luid={:#x}): {e:#}; falling back to automatic selection",
+                        pref.name, pref.luid
+                    );
+                    last_err = Some(e.context("creating D3D11 device for selected GPU"));
+                }
+            }
+        }
+
+        // Pass 2: automatic encoder/GPU pairing.
+        let encoders = candidate_encoders(initial_codec, opts.encoder)?;
         for enc_info in encoders {
             let enc_cfg = EncoderConfig {
                 width: w,
@@ -1097,6 +1196,22 @@ mod tests {
         assert_eq!(preview_interval(None, true), Duration::from_millis(200));
         assert_eq!(preview_interval(Some((640, 360)), false), Duration::from_millis(200));
         assert_eq!(preview_interval(Some((640, 360)), true), Duration::from_millis(200));
+    }
+
+    #[test]
+    fn codec_probe_order_prioritizes_initial_then_preferred_order() {
+        assert_eq!(
+            codec_probe_order(VideoCodec::Av1),
+            vec![VideoCodec::Av1, VideoCodec::Hevc, VideoCodec::H264]
+        );
+        assert_eq!(
+            codec_probe_order(VideoCodec::Hevc),
+            vec![VideoCodec::Hevc, VideoCodec::Av1, VideoCodec::H264]
+        );
+        assert_eq!(
+            codec_probe_order(VideoCodec::H264),
+            vec![VideoCodec::H264, VideoCodec::Av1, VideoCodec::Hevc]
+        );
     }
 
     #[test]
