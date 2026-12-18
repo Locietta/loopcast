@@ -611,7 +611,12 @@ mod tests {
                     }
                     .await;
                     let _ = sent.send(outcome);
-                    cx.update(|cx| cx.quit());
+                    cx.update(|cx| {
+                        for handle in cx.windows() {
+                            let _ = handle.update(cx, |_, window, _| window.remove_window());
+                        }
+                        cx.quit();
+                    });
                 })
                 .detach();
             });

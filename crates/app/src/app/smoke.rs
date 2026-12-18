@@ -98,10 +98,9 @@ fn run_simulated_window(join_only: bool) {
                         handle.update(cx, |_, w, cx| {
                             app.update(cx, |a, cx| {
                                 a.pending_join = true;
-                                a.on_event(Event::Error("房间密钥不匹配".into()), w, cx);
                                 a.on_event(
                                     Event::Left {
-                                        error: Some("中继连接已关闭".into()),
+                                        error: Some("房间密钥不匹配".into()),
                                     },
                                     w,
                                     cx,
@@ -181,7 +180,12 @@ fn run_simulated_window(join_only: bool) {
                 }
                 .await;
                 let _ = tx.send(result);
-                cx.update(|cx| cx.quit());
+                cx.update(|cx| {
+                    for handle in cx.windows() {
+                        let _ = handle.update(cx, |_, window, _| window.remove_window());
+                    }
+                    cx.quit();
+                });
             })
             .detach();
         });

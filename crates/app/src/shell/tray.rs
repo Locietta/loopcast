@@ -14,8 +14,8 @@ thread_local! {
 }
 
 fn send(event: TrayEvent) {
-    EVENTS.with_borrow(|tx| {
-        if let Some(tx) = tx {
+    let _ = EVENTS.try_with(|cell| {
+        if let Some(tx) = cell.borrow().as_ref() {
             let _ = tx.unbounded_send(event);
         }
     });
@@ -152,6 +152,8 @@ impl Tray {
 
 impl Drop for Tray {
     fn drop(&mut self) {
-        EVENTS.set(None);
+        let _ = EVENTS.try_with(|cell| {
+            *cell.borrow_mut() = None;
+        });
     }
 }

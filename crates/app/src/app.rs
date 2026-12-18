@@ -645,12 +645,7 @@ impl LoopcastApp {
             }
             Event::Left { error } => {
                 let pending = std::mem::take(&mut self.pending_join);
-                // A relay rejection can be followed by a generic transport disconnect.
-                self.join_error = error.map(|e| {
-                    self.join_error
-                        .take()
-                        .unwrap_or_else(|| join::disconnect_message(pending, e))
-                });
+                self.join_error = error.map(|e| join::disconnect_message(pending, e));
                 self.relay_secret.update(cx, |i, cx| i.set_value("", window, cx));
                 self.close_all_popouts(cx);
                 self.input_level = 0.;
@@ -930,6 +925,8 @@ impl LoopcastApp {
         }
         info!("main window close requested");
         self.quitting = true;
+        self.tray = None;
+        self.close_all_popouts(cx);
         self.client.send(Command::Leave);
         true
     }
@@ -988,8 +985,18 @@ impl LoopcastApp {
     fn quit(&mut self, cx: &mut Context<Self>) {
         info!("quit requested");
         self.quitting = true;
+        self.tray = None;
         self.client.send(Command::Leave);
-        cx.quit();
+        // Destroy every GPUI window before exiting the event loop so
+        // gpui-fast's popup host releases its pooled Win32 popup HWNDs while
+        // thread-local storage is still alive (avoids a WM_NCDESTROY panic
+        // during ExitProcess / LdrShutdownProcess).
+        cx.defer(|cx| {
+            for handle in cx.windows() {
+                let _ = handle.update(cx, |_, window, _| window.remove_window());
+            }
+            cx.quit();
+        });
     }
 
     /// Queues the settings for writing (latest wins, see [`SettingsWriter`]).
