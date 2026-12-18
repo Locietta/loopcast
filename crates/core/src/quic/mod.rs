@@ -779,13 +779,15 @@ fn play_pcm(
     }
 }
 
-fn send_audio(conn: &Connection, pkt: AudioDatagram, failures: &AtomicU64) {
+fn send_audio(conn: &Connection, pkt: AudioDatagram, failures: &AtomicU64, audio_tx_bytes: &AtomicU64) {
     let result = pkt.encode().and_then(|raw| {
         ensure!(
             conn.max_datagram_size().is_some_and(|max| raw.len() <= max),
             "audio datagram exceeds path MTU"
         );
+        let len = raw.len() as u64;
         conn.send_datagram(raw)?;
+        audio_tx_bytes.fetch_add(len, Ordering::Relaxed);
         Ok(())
     });
     if let Err(e) = result {
@@ -811,6 +813,8 @@ pub struct QuicSession {
     publication: Arc<Publication>,
     session_epoch: Instant,
     mic_attached: bool,
+    /// Exact audio datagram payload bytes queued onto `conn` (voice + screen audio).
+    audio_tx_bytes: Arc<AtomicU64>,
     /// Always locked before `media` when both locks are required.
     audio_decoders: Arc<AudioDecoders>,
     media: Arc<Mutex<RemoteMedia>>,
@@ -1174,6 +1178,7 @@ impl QuicSession {
             publication,
             session_epoch,
             mic_attached: false,
+            audio_tx_bytes: Arc::new(AtomicU64::new(0)),
             audio_decoders,
             media,
             voice,
@@ -1196,6 +1201,7 @@ impl QuicSession {
         // Hook microphone PCM into QUIC voice datagrams (Opus 32 kbps VBR + DTX + FEC).
         if let Some(v) = &self.voice {
             let conn = self.conn.clone();
+            let audio_tx_bytes = self.audio_tx_bytes.clone();
             let seq = Arc::new(AtomicU16::new(0));
             let started = self.session_epoch;
             let failures = AtomicU64::new(0);
@@ -1216,7 +1222,7 @@ impl QuicSession {
                     },
                     payload: Bytes::from(payload),
                 };
-                send_audio(&conn, pkt, &failures);
+                send_audio(&conn, pkt, &failures, &audio_tx_bytes);
             })));
             self.mic_attached = true;
         }
@@ -1357,6 +1363,8 @@ impl QuicSession {
         let session_epoch = self.session_epoch;
         let conn_audio = self.conn.clone();
         let conn = self.conn.clone();
+        let audio_tx_bytes = self.audio_tx_bytes.clone();
+        let upload_audio_tx_bytes = self.audio_tx_bytes.clone();
         let has_audio = Arc::new(AtomicBool::new(opts.audio.is_some()));
         let audio_active = has_audio.clone();
         async move {
@@ -1431,7 +1439,7 @@ impl QuicSession {
                                         },
                                         payload: Bytes::from(payload),
                                     };
-                                    send_audio(&conn_audio, pkt, &failures);
+                                    send_audio(&conn_audio, pkt, &failures, &audio_tx_bytes);
                                     Ok(())
                                 },
                                 move |err| {
@@ -1456,6 +1464,7 @@ impl QuicSession {
                 share_id,
                 upload_feedback,
                 video.stats.clone(),
+                upload_audio_tx_bytes,
             ));
             let stats = &video.stats;
             let previous = std::sync::Mutex::new((
@@ -1514,17 +1523,34 @@ fn estimate_upload_backlog_delay(
     Duration::from_secs_f64((buffered_bytes as f64 * 8.0) / rate_bps)
 }
 
+/// Conservative minimum QUIC packet framing overhead per UDP datagram
+/// (short header + AEAD tag + STREAM header). Strictly below actual wire
+/// overhead so it never over-subtracts on high-bitrate links.
+const MIN_QUIC_PACKET_OVERHEAD_BYTES: u64 = 32;
+
+fn net_video_tx_bytes(udp_tx_delta: u64, lost_bytes_delta: u64, udp_dgrams_delta: u64, audio_bytes_delta: u64) -> u64 {
+    udp_tx_delta
+        .saturating_sub(lost_bytes_delta)
+        .saturating_sub(udp_dgrams_delta.saturating_mul(MIN_QUIC_PACKET_OVERHEAD_BYTES))
+        .saturating_sub(audio_bytes_delta)
+}
+
 async fn drive_gop_upload(
     conn: Connection,
     queue: Arc<OutboundVideoQueue>,
     share_id: u64,
     feedback: Arc<ShareFeedbackState>,
     stats: Arc<crate::video::VideoStats>,
+    audio_tx_bytes: Arc<AtomicU64>,
 ) {
     let mut current: Option<SendStream> = None;
     let mut hdr_slab = BytesMut::with_capacity(4096);
     let mut gop_started = Instant::now();
-    let mut start_udp_tx = conn.stats().udp_tx.bytes;
+    let start_stats = conn.stats();
+    let mut start_udp_tx = start_stats.udp_tx.bytes;
+    let mut start_lost_bytes = start_stats.path.lost_bytes;
+    let mut start_udp_dgrams = start_stats.udp_tx.datagrams;
+    let mut start_audio_bytes = audio_tx_bytes.load(Ordering::Relaxed);
     let mut stream_bytes_written: u64 = 0;
 
     while let Some(frame) = queue.pop().await {
@@ -1564,7 +1590,11 @@ async fn drive_gop_upload(
             };
             let _ = stream.set_priority(PRIORITY_VIDEO_ACTIVE);
             gop_started = Instant::now();
-            start_udp_tx = conn.stats().udp_tx.bytes;
+            let st = conn.stats();
+            start_udp_tx = st.udp_tx.bytes;
+            start_lost_bytes = st.path.lost_bytes;
+            start_udp_dgrams = st.udp_tx.datagrams;
+            start_audio_bytes = audio_tx_bytes.load(Ordering::Relaxed);
             stream_bytes_written = 0;
             current = Some(stream);
         }
@@ -1575,9 +1605,13 @@ async fn drive_gop_upload(
             let st = conn.stats();
             let metrics = conn.congestion_state().metrics();
             let udp_tx_delta = st.udp_tx.bytes.saturating_sub(start_udp_tx);
+            let lost_bytes_delta = st.path.lost_bytes.saturating_sub(start_lost_bytes);
+            let udp_dgrams_delta = st.udp_tx.datagrams.saturating_sub(start_udp_dgrams);
+            let audio_delta = audio_tx_bytes.load(Ordering::Relaxed).saturating_sub(start_audio_bytes);
+            let net_video_tx = net_video_tx_bytes(udp_tx_delta, lost_bytes_delta, udp_dgrams_delta, audio_delta);
             let elapsed_secs = gop_started.elapsed().as_secs_f64().max(0.01);
-            let observed_tx_bps = udp_tx_delta as f64 * 8.0 / elapsed_secs;
-            let quinn_buffered = stream_bytes_written.saturating_sub(udp_tx_delta);
+            let observed_tx_bps = net_video_tx as f64 * 8.0 / elapsed_secs;
+            let quinn_buffered = stream_bytes_written.saturating_sub(net_video_tx);
             queue.set_quinn_backlog(estimate_upload_backlog_delay(
                 quinn_buffered,
                 metrics.congestion_window,
@@ -2033,6 +2067,11 @@ mod tests {
             ),
             Duration::from_millis(40)
         );
+
+        // Retransmits, audio datagrams, and QUIC framing must not mask unsent video backlog.
+        let net = net_video_tx_bytes(375_000, 25_000, 400, 32_000);
+        assert_eq!(net, 305_200);
+        assert_eq!(370_000u64.saturating_sub(net), 64_800);
     }
 
     #[test]

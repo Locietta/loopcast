@@ -138,11 +138,29 @@ impl FrameBoundaryValidator {
     }
 }
 
+/// Conservative minimum QUIC packet framing overhead per UDP datagram
+/// (short header + AEAD tag + STREAM header). Strictly below actual wire
+/// overhead so it never over-subtracts on high-bitrate links.
+const MIN_QUIC_PACKET_OVERHEAD_BYTES: u64 = 32;
+
+fn net_video_tx_bytes(udp_tx_delta: u64, lost_bytes_delta: u64, udp_dgrams_delta: u64, audio_bytes_delta: u64) -> u64 {
+    udp_tx_delta
+        .saturating_sub(lost_bytes_delta)
+        .saturating_sub(udp_dgrams_delta.saturating_mul(MIN_QUIC_PACKET_OVERHEAD_BYTES))
+        .saturating_sub(audio_bytes_delta)
+}
+
+#[derive(Clone)]
+struct AudioTarget {
+    conn: Connection,
+    tx_bytes: Arc<AtomicU64>,
+}
+
 #[derive(Default)]
 struct AudioRouteSnapshot {
-    peers: Arc<[(u32, Connection)]>,
-    /// `streamer_id -> (active share_id when stream_audio is enabled, subscribed viewer connections)`.
-    screen_audio: HashMap<u32, (u64, Arc<[Connection]>)>,
+    peers: Arc<[(u32, AudioTarget)]>,
+    /// `streamer_id -> (active share_id when stream_audio is enabled, subscribed viewer targets)`.
+    screen_audio: HashMap<u32, (u64, Arc<[AudioTarget]>)>,
 }
 
 /// Minimum interval between PLI keyframe requests on a single-viewer stream.
@@ -192,6 +210,8 @@ struct PeerHandle {
     conn: Connection,
     control_tx: mpsc::Sender<ServerMsg>,
     link: LinkSample,
+    /// Exact audio datagram payload bytes queued onto `conn` (voice + screen audio).
+    audio_tx_bytes: Arc<AtomicU64>,
 }
 
 impl PeerHandle {
@@ -240,10 +260,18 @@ struct Room {
 
 impl Room {
     fn sync_audio_routes(&self) {
-        let peers: Arc<[(u32, Connection)]> = self
+        let peers: Arc<[(u32, AudioTarget)]> = self
             .peers
             .iter()
-            .map(|(&id, p)| (id, p.conn.clone()))
+            .map(|(&id, p)| {
+                (
+                    id,
+                    AudioTarget {
+                        conn: p.conn.clone(),
+                        tx_bytes: p.audio_tx_bytes.clone(),
+                    },
+                )
+            })
             .collect::<Vec<_>>()
             .into();
         let mut screen_audio = HashMap::new();
@@ -254,9 +282,14 @@ impl Room {
             if !streamer.snapshot.sharing || streamer.snapshot.share_id == 0 || !streamer.snapshot.stream_audio {
                 continue;
             }
-            let targets: Arc<[Connection]> = viewer_ids
+            let targets: Arc<[AudioTarget]> = viewer_ids
                 .iter()
-                .filter_map(|vid| self.peers.get(vid).map(|p| p.conn.clone()))
+                .filter_map(|vid| {
+                    self.peers.get(vid).map(|p| AudioTarget {
+                        conn: p.conn.clone(),
+                        tx_bytes: p.audio_tx_bytes.clone(),
+                    })
+                })
                 .collect::<Vec<_>>()
                 .into();
             if !targets.is_empty() {
@@ -771,6 +804,7 @@ async fn handle_connection(conn: Connection, state: Arc<RelayState>) -> Result<(
                     conn: conn.clone(),
                     control_tx: control_tx.clone(),
                     link: LinkSample::default(),
+                    audio_tx_bytes: Arc::new(AtomicU64::new(0)),
                 },
             );
             room.sync_audio_routes();
@@ -838,6 +872,7 @@ async fn handle_connection(conn: Connection, state: Arc<RelayState>) -> Result<(
                 let Ok(stamped) = AudioDatagram::stamp_sender_bytes(raw, peer_id) else {
                     continue;
                 };
+                let dgram_len = stamped.len() as u64;
                 match hdr.kind {
                     AudioKind::Voice => {
                         let peers = audio_routes.read().peers.clone();
@@ -845,8 +880,8 @@ async fn handle_connection(conn: Connection, state: Arc<RelayState>) -> Result<(
                             break;
                         }
                         for (id, target) in peers.iter() {
-                            if *id != peer_id {
-                                let _ = target.send_datagram(stamped.clone());
+                            if *id != peer_id && target.conn.send_datagram(stamped.clone()).is_ok() {
+                                target.tx_bytes.fetch_add(dgram_len, Ordering::Relaxed);
                             }
                         }
                     }
@@ -861,7 +896,9 @@ async fn handle_connection(conn: Connection, state: Arc<RelayState>) -> Result<(
                         };
                         if let Some(targets) = targets {
                             for target in targets.iter() {
-                                let _ = target.send_datagram(stamped.clone());
+                                if target.conn.send_datagram(stamped.clone()).is_ok() {
+                                    target.tx_bytes.fetch_add(dgram_len, Ordering::Relaxed);
+                                }
                             }
                         }
                     }
@@ -1184,11 +1221,11 @@ async fn forward_gop_stream(
             .map(|s| s.iter().copied().collect())
             .unwrap_or_default();
         for vid in viewer_ids {
-            let Some(viewer_conn) = room
+            let Some((viewer_conn, viewer_audio_tx_bytes)) = room
                 .peers
                 .get(&vid)
                 .filter(|p| p.snapshot.decode_codecs.contains(&header.codec))
-                .map(|p| p.conn.clone())
+                .map(|p| (p.conn.clone(), p.audio_tx_bytes.clone()))
             else {
                 continue;
             };
@@ -1208,7 +1245,7 @@ async fn forward_gop_stream(
             let state = state.clone();
             let name = room_name.clone();
             tokio::spawn(async move {
-                if drive_viewer_gop_stream(viewer_conn, hdr, rx, cancel_rx, writer_telemetry)
+                if drive_viewer_gop_stream(viewer_conn, hdr, rx, cancel_rx, writer_telemetry, viewer_audio_tx_bytes)
                     .await
                     .is_err()
                     && let Some(room) = state.rooms.lock().get_mut(&name)
@@ -1305,6 +1342,7 @@ async fn drive_viewer_gop_stream(
     mut rx: mpsc::Receiver<QueuedChunk>,
     mut cancel_rx: mpsc::Receiver<ViewerCancel>,
     telemetry: Arc<ViewerQueueTelemetry>,
+    audio_tx_bytes: Arc<AtomicU64>,
 ) -> Result<()> {
     let mut send = tokio::select! {
         biased;
@@ -1313,7 +1351,11 @@ async fn drive_viewer_gop_stream(
     };
     let _ = send.set_priority(PRIORITY_VIDEO_ACTIVE);
     let gop_started = Instant::now();
-    let start_udp_tx = conn.stats().udp_tx.bytes;
+    let start_stats = conn.stats();
+    let start_udp_tx = start_stats.udp_tx.bytes;
+    let start_lost_bytes = start_stats.path.lost_bytes;
+    let start_udp_dgrams = start_stats.udp_tx.datagrams;
+    let start_audio_bytes = audio_tx_bytes.load(Ordering::Relaxed);
     let mut stream_bytes_written: u64 = 0;
     let mut backlog_exceeded_since: Option<Instant> = None;
     let mut batch: Vec<Bytes> = Vec::with_capacity(MAX_WRITE_BATCH + 1);
@@ -1381,9 +1423,13 @@ async fn drive_viewer_gop_stream(
                 let age_limit = viewer_queue_age_limit(st.path.rtt);
                 let rx_age = now.saturating_duration_since(oldest_enqueued);
                 let udp_tx_delta = st.udp_tx.bytes.saturating_sub(start_udp_tx);
+                let lost_bytes_delta = st.path.lost_bytes.saturating_sub(start_lost_bytes);
+                let udp_dgrams_delta = st.udp_tx.datagrams.saturating_sub(start_udp_dgrams);
+                let audio_delta = audio_tx_bytes.load(Ordering::Relaxed).saturating_sub(start_audio_bytes);
+                let net_video_tx = net_video_tx_bytes(udp_tx_delta, lost_bytes_delta, udp_dgrams_delta, audio_delta);
                 let elapsed_secs = now.saturating_duration_since(gop_started).as_secs_f64().max(0.01);
-                let observed_tx_bps = udp_tx_delta as f64 * 8.0 / elapsed_secs;
-                let quinn_buffered = stream_bytes_written.saturating_sub(udp_tx_delta);
+                let observed_tx_bps = net_video_tx as f64 * 8.0 / elapsed_secs;
+                let quinn_buffered = stream_bytes_written.saturating_sub(net_video_tx);
                 let quinn_threshold = metrics.congestion_window.max(MIN_QUINN_BACKLOG_BYTES);
                 let quinn_delay = if quinn_buffered > quinn_threshold {
                     estimate_quinn_backlog_delay(
@@ -2067,6 +2113,27 @@ mod tests {
             Duration::from_millis(25),
         );
         assert_eq!(fast_observed, Duration::from_millis(20));
+
+        // 3 Mbps link with 5% retransmits + 32 KB/s audio + QUIC framing:
+        // raw `udp_tx_delta` (375 KB) would mask a 100 KB backlog if not stripped,
+        // whereas `net_video_tx_bytes` reveals the true unsent video backlog.
+        let stream_written = 370_000u64;
+        let udp_tx = 375_000u64;
+        let lost_bytes = 25_000u64;
+        let udp_dgrams = 400u64;
+        let audio_bytes = 32_000u64;
+        assert_eq!(stream_written.saturating_sub(udp_tx), 0);
+        let net_video = net_video_tx_bytes(udp_tx, lost_bytes, udp_dgrams, audio_bytes);
+        let buffered = stream_written.saturating_sub(net_video);
+        assert_eq!(buffered, 64_800);
+        let delay = estimate_quinn_backlog_delay(
+            buffered,
+            25_000,
+            Some(2_500_000),
+            2_400_000.0,
+            Duration::from_millis(80),
+        );
+        assert!(delay > Duration::from_millis(200), "delay={delay:?}");
     }
 
     #[test]
