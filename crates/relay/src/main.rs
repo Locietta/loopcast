@@ -12,7 +12,7 @@ use loopcast_relay::server::{RelayConfig, RelayServer};
     about = "Headless zero-transcode QUIC media relay for loopcast"
 )]
 struct Args {
-    /// QUIC UDP listen address (e.g. 172.27.73.6:7885 on EasyTier et0).
+    /// QUIC UDP listen address (e.g. 10.0.0.1:7885 on EasyTier et0).
     #[arg(long, env = "LOOPCAST_RELAY_LISTEN", default_value = "127.0.0.1:7885")]
     listen: SocketAddr,
 

@@ -65,7 +65,7 @@ pub struct RelayEndpoint {
 impl RelayEndpoint {
     /// Parses a relay server address such as `relay.wg.locietta.xyz`,
     /// `relay.wg.locietta.xyz:7885`, `https://relay.wg.locietta.xyz`,
-    /// `quic://relay.wg.locietta.xyz:7885`, `172.27.73.6:7885`, or `[::1]:7885`.
+    /// `quic://relay.wg.locietta.xyz:7885`, `10.0.0.1:7885`, or `[::1]:7885`.
     pub fn parse(raw: &str) -> Result<Self> {
         // Chinese input methods easily produce full-width separators.
         let normalized: String = raw
@@ -1878,10 +1878,7 @@ mod tests {
             normalize_relay_server("quic://relay.wg.locietta.xyz:8443").as_deref(),
             Some("relay.wg.locietta.xyz:8443")
         );
-        assert_eq!(
-            normalize_relay_server("172.27.73.6:7885").as_deref(),
-            Some("172.27.73.6")
-        );
+        assert_eq!(normalize_relay_server("10.0.0.1:7885").as_deref(), Some("10.0.0.1"));
         assert_eq!(normalize_relay_server("[::1]:7885").as_deref(), Some("[::1]"));
         assert_eq!(normalize_relay_server("[::1]:9000").as_deref(), Some("[::1]:9000"));
         assert!(RelayEndpoint::parse("中文中继服务器").is_err());
@@ -1914,7 +1911,7 @@ mod tests {
             Some(("relay.wg.locietta.xyz".to_string(), room.to_string()))
         );
         // Legacy `loopcast://relay/<server>/<room>` format is rejected.
-        assert_eq!(parse_relay_invite("loopcast://relay/172.27.73.6:7885/room1"), None);
+        assert_eq!(parse_relay_invite("loopcast://relay/10.0.0.1:7885/room1"), None);
         assert_eq!(parse_relay_invite("loopcast://bad host/room"), None);
         let expected = Some(("relay.wg.locietta.xyz".to_string(), room.to_string()));
         assert_eq!(parse_relay_invite(&format!("{link}/")), expected);
