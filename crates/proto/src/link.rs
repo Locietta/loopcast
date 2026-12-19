@@ -47,9 +47,10 @@ pub struct LinkSample {
     /// which probing stays strictly bounded below BBR pacing to prevent
     /// cyclic overshoot on shallow-buffer links.
     recent_congestion_ticks: u8,
-    /// Leaky congestion score (+2 on queueing/stall, -1 on clean, max 8):
-    /// a single 30 ms IDR burst scores 2 (< 3, keeping FEC active on WAN),
-    /// while recurring shallow-buffer queueing (S6) scores >= 3 and keeps FEC off.
+    /// Leaky congestion score (+2 on real queueing/stall, -2 on clean or -1 on
+    /// marginal ticks, max 8): isolated route-flip RTT spikes or flat-RTT random
+    /// loss bursts stay below 4 (keeping FEC active on lossy WAN links), while
+    /// recurring shallow-buffer queueing (S6) reaches >= 4 and keeps FEC off.
     congestion_score: u8,
 }
 
@@ -63,9 +64,9 @@ pub struct Budget {
 impl LinkSample {
     /// Returns `true` when this hop is experiencing recurring router queueing
     /// so adaptive FEC stays disabled on shallow-buffer links without disabling
-    /// FEC during a single isolated IDR burst.
+    /// FEC during isolated IDR bursts, route-flip RTT blips, or flat-RTT random loss.
     pub fn is_queueing_congested(&self) -> bool {
-        self.congestion_score >= 3
+        self.congestion_score >= 4
     }
 
     fn update_min_rtt(&mut self, now: Instant, rtt: Duration) -> Duration {
@@ -156,7 +157,9 @@ impl LinkSample {
         // or heavy sustained tail-drop loss) from isolated random UDP loss.
         let estimate = if severe_stall || severe_rtt || self.loss_ewma > 0.14 {
             self.recent_congestion_ticks = 6;
-            self.congestion_score = (self.congestion_score + 2).min(8);
+            if severe_stall || severe_rtt || self.loss_ewma > 0.16 || queue_delay >= Duration::from_millis(12) {
+                self.congestion_score = (self.congestion_score + 2).min(8);
+            }
             let target = (goodput * 0.70).max(1.0);
             self.smooth_bps.map_or(target, |prev_bps| prev_bps.min(target))
         } else if stalled {
@@ -171,7 +174,13 @@ impl LinkSample {
             self.smooth_bps.map_or(target, |prev_bps| prev_bps.min(target))
         } else if self.loss_ewma > 0.105 {
             self.recent_congestion_ticks = 7;
-            self.congestion_score = (self.congestion_score + 2).min(8);
+            // Only treat 10.5-14% loss as queueing congestion when accompanied by
+            // measurable RTT/queue growth; flat-RTT random loss bursts keep FEC active.
+            if queue_delay >= Duration::from_millis(12) || queue_age >= Duration::from_millis(25) {
+                self.congestion_score = (self.congestion_score + 2).min(8);
+            } else {
+                self.congestion_score = self.congestion_score.saturating_sub(1);
+            }
             // Sustained high loss without RTT inflation (e.g. shallow-buffer policer):
             // back off smoothly without a multiplicative death spiral to zero.
             let factor = (1.0 - self.loss_ewma).clamp(0.65, 0.90);
@@ -179,13 +188,15 @@ impl LinkSample {
             self.smooth_bps.map_or(target, |prev_bps| prev_bps.min(target))
         } else {
             self.recent_congestion_ticks = self.recent_congestion_ticks.saturating_sub(1);
-            self.congestion_score = self.congestion_score.saturating_sub(1);
             // Discount gross wire-rate ceilings ONCE by smoothed loss; `goodput`
             // already excludes retransmissions and must not be double-discounted.
             let net_scale = (1.0 - self.loss_ewma).max(0.5);
             let net_window = window_bps * net_scale;
             let net_pacing = pacing.map(|p| p * net_scale);
             let clean_uncongested = queue_delay < Duration::from_millis(10) && queue_age < Duration::from_millis(25);
+            self.congestion_score = self
+                .congestion_score
+                .saturating_sub(if clean_uncongested { 2 } else { 1 });
             let target = if self.loss_ewma > 0.080 {
                 // Elevated-loss hold band (8.0-10.5%): taper probing to 1.0x goodput
                 // so shallow-buffer bottlenecks stabilize without standing loss.
@@ -471,5 +482,59 @@ mod tests {
             send_bps >= 42_000_000.0,
             "5.8% flat-RTT loss with 50 Mbps pacing should reach >=42 Mbps, got {send_bps}"
         );
+    }
+
+    #[test]
+    fn isolated_rtt_blip_and_flat_loss_burst_keep_fec_enabled_while_queueing_disables_it() {
+        let mut link = LinkSample::default();
+        let mut c = Counters {
+            at: Instant::now(),
+            sent: 0,
+            lost: 0,
+            bytes: 0,
+        };
+        link.update(c, 400_000, Some(40_000_000), Duration::from_millis(25), Duration::ZERO);
+
+        // Baseline clean ticks establish 25 ms min-RTT.
+        for _ in 0..3 {
+            c.at += Duration::from_millis(250);
+            c.sent += 200;
+            c.bytes += 240_000;
+            link.update(c, 400_000, Some(40_000_000), Duration::from_millis(25), Duration::ZERO);
+        }
+        assert!(!link.is_queueing_congested());
+
+        // Single route-flip RTT spike (+25 ms) must not disable FEC.
+        c.at += Duration::from_millis(250);
+        c.sent += 200;
+        c.bytes += 240_000;
+        link.update(c, 400_000, Some(40_000_000), Duration::from_millis(50), Duration::ZERO);
+        assert!(!link.is_queueing_congested());
+
+        // Flat-RTT 12% random loss bursts must also keep FEC enabled.
+        for _ in 0..6 {
+            c.at += Duration::from_millis(250);
+            c.sent += 200;
+            c.lost += 24;
+            c.bytes += 240_000;
+            link.update(c, 400_000, Some(40_000_000), Duration::from_millis(25), Duration::ZERO);
+            assert!(!link.is_queueing_congested());
+        }
+
+        // Sustained queueing delay (2+ consecutive ticks) must trigger queueing_congested.
+        for _ in 0..2 {
+            c.at += Duration::from_millis(250);
+            c.sent += 200;
+            c.bytes += 240_000;
+            link.update(c, 400_000, Some(40_000_000), Duration::from_millis(55), Duration::ZERO);
+        }
+        assert!(link.is_queueing_congested());
+
+        // Clean ticks recover rapidly.
+        c.at += Duration::from_millis(250);
+        c.sent += 200;
+        c.bytes += 240_000;
+        link.update(c, 400_000, Some(40_000_000), Duration::from_millis(25), Duration::ZERO);
+        assert!(!link.is_queueing_congested());
     }
 }

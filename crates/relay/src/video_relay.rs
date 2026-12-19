@@ -168,7 +168,7 @@ impl ViewerVideoHandle {
             let avail_bytes = cap.saturating_sub(queued_in_quinn);
 
             batch.clear();
-            let mut waiting_for_space = {
+            let waiting_for_space = {
                 let mut sched = self.sched.lock();
                 if sched.is_empty() {
                     self.queue_age_ms.store(0, Ordering::Relaxed);
@@ -188,7 +188,11 @@ impl ViewerVideoHandle {
             };
 
             let mut sent_any = false;
+            let max_dgram = conn.max_datagram_size();
             for pkt in batch.drain(..) {
+                if max_dgram.is_some_and(|max| pkt.bytes.len() > max) {
+                    continue;
+                }
                 let seq = self.next_tx_seq();
                 let wire = VideoSymbolDatagram::stamp_tx_seq(pkt.bytes, seq);
                 if conn.send_datagram(wire).is_err() {
@@ -196,8 +200,7 @@ impl ViewerVideoHandle {
                         self.queue_age_ms.store(0, Ordering::Relaxed);
                         return;
                     }
-                    waiting_for_space = true;
-                    break;
+                    continue;
                 }
                 sent_any = true;
             }

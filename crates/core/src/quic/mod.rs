@@ -805,6 +805,7 @@ pub struct QuicSession {
     decode_codecs: Vec<VideoCodec>,
     preferred_gpu: Mutex<Option<String>>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
+    _timer_guard: crate::timer::HighResTimerGuard,
 }
 
 impl Drop for QuicSession {
@@ -1226,6 +1227,7 @@ impl QuicSession {
             decode_codecs,
             preferred_gpu: Mutex::new(preferred_gpu),
             tasks,
+            _timer_guard: crate::timer::HighResTimerGuard::acquire(),
         })
     }
 
@@ -1675,17 +1677,21 @@ async fn drive_video_upload(
             waiting_for_space = !sched.is_empty() && batch.len() < 96;
         }
         let mut sent_any = false;
+        let max_dgram = conn.max_datagram_size();
         for pkt in batch.drain(..) {
-            tx_seq = tx_seq.wrapping_add(1);
-            let wire = VideoSymbolDatagram::stamp_tx_seq(pkt.bytes, tx_seq);
+            if max_dgram.is_some_and(|max| pkt.bytes.len() > max) {
+                continue;
+            }
+            let next_seq = tx_seq.wrapping_add(1);
+            let wire = VideoSymbolDatagram::stamp_tx_seq(pkt.bytes, next_seq);
             if conn.send_datagram(wire).is_err() {
                 if conn.close_reason().is_some() {
                     queue.set_sched_age(Duration::ZERO);
                     return;
                 }
-                waiting_for_space = true;
-                break;
+                continue;
             }
+            tx_seq = next_seq;
             sent_any = true;
         }
         queue.set_sched_age(sched.queue_age(now));

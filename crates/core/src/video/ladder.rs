@@ -25,7 +25,10 @@ const MAX_DOWNGRADE_RATIO: f64 = 0.85;
 const UPGRADE_MULTIPLIER_PCT: u64 = 135;
 
 pub(super) const DOWNGRADE_HOLD: Duration = Duration::from_secs(4);
-pub(super) const UPGRADE_HOLD: Duration = Duration::from_secs(15);
+pub(super) const UPGRADE_HOLD: Duration = Duration::from_secs(10);
+/// Brief deadband dips (e.g. a single 250–500 ms WAN jitter tick) do not reset
+/// upgrade progress; sustained dips (>= 750 ms) still reset cleanly.
+const UPGRADE_DIP_GRACE: Duration = Duration::from_millis(750);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct QualityTier {
@@ -46,6 +49,7 @@ pub(super) struct QualityLadder {
     current: usize,
     below_since: Option<Instant>,
     above_since: Option<Instant>,
+    above_dip_since: Option<Instant>,
 }
 
 impl QualityLadder {
@@ -107,6 +111,7 @@ impl QualityLadder {
             current: 0,
             below_since: None,
             above_since: None,
+            above_dip_since: None,
         }
     }
 
@@ -135,6 +140,7 @@ impl QualityLadder {
         self.current = index.min(self.tiers.len() - 1);
         self.below_since = None;
         self.above_since = None;
+        self.above_dip_since = None;
     }
 
     /// Evaluates the ladder at `now`. Returns `Some(tier)` only when a tier
@@ -144,12 +150,14 @@ impl QualityLadder {
         if idle || target_bps == 0 {
             self.below_since = None;
             self.above_since = None;
+            self.above_dip_since = None;
             return None;
         }
 
         let cur = self.tiers[self.current];
         if self.current + 1 < self.tiers.len() && target_bps < cur.downgrade_below_bps {
             self.above_since = None;
+            self.above_dip_since = None;
             let since = *self.below_since.get_or_insert(now);
             if now.saturating_duration_since(since) >= DOWNGRADE_HOLD {
                 self.current += 1;
@@ -161,6 +169,11 @@ impl QualityLadder {
 
         if self.current > 0 && target_bps >= self.tiers[self.current - 1].upgrade_above_bps {
             self.below_since = None;
+            if let Some(dip_at) = self.above_dip_since.take()
+                && now.saturating_duration_since(dip_at) >= UPGRADE_DIP_GRACE
+            {
+                self.above_since = None;
+            }
             let since = *self.above_since.get_or_insert(now);
             if now.saturating_duration_since(since) >= UPGRADE_HOLD {
                 self.current -= 1;
@@ -171,7 +184,13 @@ impl QualityLadder {
         }
 
         self.below_since = None;
-        self.above_since = None;
+        if self.above_since.is_some() {
+            let dip_at = *self.above_dip_since.get_or_insert(now);
+            if now.saturating_duration_since(dip_at) >= UPGRADE_DIP_GRACE {
+                self.above_since = None;
+                self.above_dip_since = None;
+            }
+        }
         None
     }
 }
@@ -345,15 +364,45 @@ mod tests {
             l.evaluate(t3 + UPGRADE_HOLD - Duration::from_millis(100), high, false),
             None
         );
-        // A brief drop into deadband resets the 15s upgrade timer.
+        // A sustained >= 1s drop into deadband resets the upgrade timer.
         let t4 = t3 + UPGRADE_HOLD;
         assert_eq!(l.evaluate(t4, deadband, false), None);
         assert_eq!(l.evaluate(t4 + Duration::from_secs(1), high, false), None);
-        assert_eq!(l.evaluate(t4 + Duration::from_secs(15), high, false), None);
+        assert_eq!(
+            l.evaluate(
+                t4 + Duration::from_secs(1) + UPGRADE_HOLD - Duration::from_millis(100),
+                high,
+                false
+            ),
+            None
+        );
         let back_up = l
             .evaluate(t4 + Duration::from_secs(1) + UPGRADE_HOLD, high, false)
             .unwrap();
         assert_eq!((back_up.width, back_up.height, back_up.fps), (1920, 1080, 60));
+    }
+
+    #[test]
+    fn brief_deadband_jitter_does_not_reset_upgrade_progress() {
+        let mut l = QualityLadder::new((1920, 1080), 60, 8_000_000);
+        let t0 = Instant::now();
+        let low = l.tiers()[0].downgrade_below_bps - 1;
+        let deadband = l.tiers()[0].downgrade_below_bps;
+        let high = l.tiers()[0].upgrade_above_bps;
+
+        assert_eq!(l.evaluate(t0, low, false), None);
+        assert!(l.evaluate(t0 + DOWNGRADE_HOLD, low, false).is_some());
+
+        let t1 = t0 + DOWNGRADE_HOLD + Duration::from_secs(1);
+        assert_eq!(l.evaluate(t1, high, false), None);
+        // Transient 250 ms deadband dip midway through recovery must not reset progress.
+        assert_eq!(l.evaluate(t1 + Duration::from_secs(5), deadband, false), None);
+        assert_eq!(
+            l.evaluate(t1 + Duration::from_secs(5) + Duration::from_millis(250), high, false),
+            None
+        );
+        let up = l.evaluate(t1 + UPGRADE_HOLD, high, false).unwrap();
+        assert_eq!((up.width, up.height, up.fps), (1920, 1080, 60));
     }
 
     #[test]

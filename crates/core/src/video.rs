@@ -270,6 +270,9 @@ impl VideoPipeline {
                 .name("loopcast-video".into())
                 .spawn(move || {
                     unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok()? };
+                    // Request 1 ms timer resolution while encoding so 60 fps pacing
+                    // is never quantized to Windows' 15.625 ms default tick.
+                    let _timer_guard = crate::timer::HighResTimerGuard::acquire();
                     // Give the capture clock its media scheduling class even when the
                     // UI is in the background. MMCSS can be disabled by local policy.
                     let mmcss = unsafe { AvSetMmThreadCharacteristicsW(w!("Capture"), &mut 0) };
@@ -381,6 +384,17 @@ impl KeyframeGate {
 
     fn needs_encoder_reset(&self) -> bool {
         self.misses >= 2
+    }
+}
+
+fn advance_frame_deadline(now: Instant, next_due: Instant, interval: Duration) -> Instant {
+    // Preserve frame phase during steady active capture (avoiding +1-2 ms drift
+    // per frame), while re-anchoring to `now` after idle/static gaps so waking
+    // up never triggers a catch-up burst.
+    if now >= next_due && now.saturating_duration_since(next_due) < interval {
+        next_due + interval
+    } else {
+        now + interval
     }
 }
 
@@ -941,7 +955,7 @@ fn run<S: VideoSink>(
         let cooldown = if target_bps < effective_min_bps {
             Duration::from_secs(2)
         } else {
-            Duration::from_millis(750)
+            Duration::from_millis(350)
         };
         let want_key = target_bps > 0 && keyframes.due(now, cooldown);
         let visible = preview.as_ref().filter(|m| !m.is_direct_hidden());
@@ -997,11 +1011,10 @@ fn run<S: VideoSink>(
             continue;
         }
 
-        // Frame-driven pacing: anchor the next deadline to `now` when a fresh
-        // frame wakes us from idle/static so WGC arrival phase never adds half a
-        // frame of artificial wait.
+        // Phase-preserving pacing while active; re-anchor to `now` after idle
+        // gaps so WGC wakeups never emit a catch-up burst or add drift.
         let frame_time = now;
-        next_due = now + active_interval;
+        next_due = advance_frame_deadline(now, next_due, active_interval);
         let mut changed = false;
         if let Some(frame) = capture.slot.take_latest()
             && (raw.is_none() || !frame.dirty_regions_empty || want_key)
@@ -1245,5 +1258,17 @@ mod tests {
             bitrate_bps: 4_500_000,
         };
         assert!(needs_encoder_rebuild(cfg_1080_30, 1920, 1080, 60));
+    }
+
+    #[test]
+    fn frame_deadline_preserves_phase_without_idle_burst() {
+        let interval = Duration::from_micros(16_667);
+        let due = Instant::now();
+        // Small 2 ms scheduling overshoot preserves exact phase.
+        let slightly_late = due + Duration::from_millis(2);
+        assert_eq!(advance_frame_deadline(slightly_late, due, interval), due + interval);
+        // Long idle gap re-anchors to `now + interval` (no catch-up burst).
+        let after_idle = due + Duration::from_millis(250);
+        assert_eq!(advance_frame_deadline(after_idle, due, interval), after_idle + interval);
     }
 }

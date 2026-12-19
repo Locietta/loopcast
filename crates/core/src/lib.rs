@@ -16,6 +16,7 @@ pub mod room;
 pub mod settings;
 pub mod share;
 pub mod sources;
+pub(crate) mod timer;
 pub mod video;
 pub mod view;
 pub mod voice;
