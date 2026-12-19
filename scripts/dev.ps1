@@ -28,22 +28,22 @@ if ($rustupCmd) {
     }
 }
 
-# Prefer a Forge install at the project's drive root (e.g. E:\.forge) so caches
-# stay off C: and are shared across projects/worktrees on the same volume.
+# Locally, prefer a Forge install/store at the project's drive root (e.g. E:\.forge)
+# so caches stay off C: and are shared across projects/worktrees on the same volume.
 $driveRoot = Split-Path -Qualifier $repoRoot
 $driveForgeHome = Join-Path "$driveRoot\" '.forge'
 $driveForgeBin = Join-Path $driveForgeHome 'bin'
 if (!$env:FORGE_HOME) {
-    if (Test-Path -LiteralPath (Join-Path $driveForgeBin 'forge.exe') -PathType Leaf) {
+    if (!$env:CI -and (Test-Path -LiteralPath (Join-Path $driveForgeBin 'forge.exe') -PathType Leaf)) {
         $env:FORGE_HOME = $driveForgeHome
         $env:PATH = "$driveForgeBin;$env:PATH"
     } elseif (Get-Command forge.exe -CommandType Application -ErrorAction SilentlyContinue) {
-        if (!$env:FORGE_STORE -and $driveRoot -ine 'C:') {
+        if (!$env:CI -and !$env:FORGE_STORE -and $driveRoot -ine 'C:') {
             $env:FORGE_STORE = Join-Path $driveForgeHome 'store'
         }
     } elseif (Test-Path -LiteralPath (Join-Path $HOME '.forge\bin\forge.exe') -PathType Leaf) {
         $env:PATH = "$(Join-Path $HOME '.forge\bin');$env:PATH"
-        if (!$env:FORGE_STORE -and $driveRoot -ine 'C:') {
+        if (!$env:CI -and !$env:FORGE_STORE -and $driveRoot -ine 'C:') {
             $env:FORGE_STORE = Join-Path $driveForgeHome 'store'
         }
     } else {

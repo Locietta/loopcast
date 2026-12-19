@@ -52,7 +52,7 @@ jobs:
         run: ./scripts/dev.ps1 verify
       - name: Trim Forge store
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.forge-store.outputs.cache-hit != 'true'
-        run: forge store gc --max-size 2G
+        run: forge store gc --max-size 4G
       - name: Save Forge store
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.forge-store.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
@@ -110,7 +110,7 @@ jobs:
         run: forge build --locked --release -p loopcast -p loopcast-cli
       - name: Trim Forge release store
         if: github.ref == 'refs/heads/main' && steps.forge-store.outputs.cache-hit != 'true'
-        run: forge store gc --max-size 2G
+        run: forge store gc --max-size 4G
       - name: Save Forge release store
         if: github.ref == 'refs/heads/main' && steps.forge-store.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
