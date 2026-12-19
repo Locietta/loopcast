@@ -61,9 +61,17 @@ windows = { version = "0.62.2", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+[profile.dev]
+debug = "line-tables-only"
+
 [profile.dev.package."*"]
 # Avoid MSVC link.exe 4 GB PDB limit (LNK1140) when linking GPUI in debug builds.
 debug = 0
 
 [profile.release]
 debug = "line-tables-only"
+
+[profile.release.package."*"]
+# Keep line-table backtraces for workspace crates while shrinking third-party
+# release codegen, link time, and CI rust-cache size.
+debug = 0

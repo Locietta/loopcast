@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Version to rehearse (e.g. v0.3.0)
+        description: Version to rehearse (e.g. v0.4.1)
         required: true
         type: string
   push:
@@ -20,8 +20,9 @@ jobs:
       contents: read
     outputs:
       rehearsal: ${{ steps.lookup.outputs.rehearsal }}
+      ci_passed: ${{ steps.lookup.outputs.ci_passed }}
     steps:
-      - name: Find a successful rehearsal of the tagged commit
+      - name: Check existing rehearsal and Windows CI status for this commit
         id: lookup
         env:
           GH_TOKEN: ${{ github.token }}
@@ -34,12 +35,20 @@ jobs:
             if gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run/artifacts" | \
               jq -e --arg name "$name" '.artifacts[] | select(.name == $name and .expired == false)' >/dev/null; then
               echo "rehearsal=$run" >> "$GITHUB_OUTPUT"
+              exit 0
             fi
+          fi
+
+          ci_run=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml \
+            --commit "$GITHUB_SHA" --status success --limit 1 --json databaseId,conclusion \
+            --jq 'map(select(.conclusion == "success")) | .[0].databaseId // empty')
+          if [[ -n "$ci_run" ]]; then
+            echo "ci_passed=true" >> "$GITHUB_OUTPUT"
           fi
 
   ci:
     needs: prepare
-    if: needs.prepare.outputs.rehearsal == ''
+    if: needs.prepare.outputs.rehearsal == '' && needs.prepare.outputs.ci_passed != 'true'
     uses: ./.github/workflows/ci.yml
 
   package:
@@ -48,6 +57,7 @@ jobs:
     runs-on: windows-latest
     env:
       TAG: ${{ inputs.tag || github.ref_name }}
+      CARGO_INCREMENTAL: '0'
     steps:
       - uses: actions/checkout@v4
         with:
@@ -55,7 +65,16 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Check version and notes
         run: ./scripts/release.ps1 -Tag $env:TAG
+      - name: Tune runner (Defender exclusions & lld-link)
+        run: |
+          Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, $env:CARGO_HOME
+          if (Get-Command lld-link -ErrorAction SilentlyContinue) {
+            "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=lld-link" >> $env:GITHUB_ENV
+          }
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-win64
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo build --locked --release -p loopcast -p loopcast-cli
       - name: Package, extract and test binaries
         run: ./scripts/release.ps1 -Tag $env:TAG -Mode Package
@@ -73,10 +92,11 @@ jobs:
       always() && !cancelled() && github.event_name == 'push' &&
       needs.prepare.result == 'success' &&
       (needs.prepare.outputs.rehearsal != '' ||
-       (needs.ci.result == 'success' && needs.package.result == 'success'))
+       ((needs.prepare.outputs.ci_passed == 'true' || needs.ci.result == 'success') &&
+        needs.package.result == 'success'))
     outputs:
       sha256: ${{ steps.verify.outputs.sha256 }}
-    runs-on: windows-latest
+    runs-on: ubuntu-latest
     permissions:
       actions: read
       contents: write
@@ -87,29 +107,49 @@ jobs:
         with:
           persist-credentials: false
       - name: Check tag and notes
-        run: ./scripts/release.ps1 -Tag $env:TAG
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, tomllib
+          tag = os.environ["TAG"]
+          data = tomllib.loads(pathlib.Path("Cargo.toml").read_text("utf-8"))
+          version = data["workspace"]["package"]["version"]
+          if tag != f"v{version}":
+              raise SystemExit(f"{tag} does not match workspace v{version}")
+          notes = pathlib.Path(f"release-notes/{tag}.md").read_text("utf-8").strip()
+          if not notes:
+              raise SystemExit(f"Empty release notes for {tag}")
+          PY
       - name: Fetch the tested bundle for this commit
         env:
           GH_TOKEN: ${{ github.token }}
           SOURCE_RUN: ${{ needs.prepare.outputs.rehearsal || github.run_id }}
         run: |
-          gh run download $env:SOURCE_RUN --repo $env:GITHUB_REPOSITORY --name "loopcast-$env:TAG-windows-x64" --dir target/dist
+          gh run download "$SOURCE_RUN" --repo "$GITHUB_REPOSITORY" --name "loopcast-${TAG}-windows-x64" --dir target/dist
       - name: Verify SHA-256
         id: verify
         run: |
-          ./scripts/release.ps1 -Tag $env:TAG -Mode Verify
-          $hash = (Get-FileHash "target/dist/loopcast-$env:TAG-windows-x64.7z").Hash.ToLowerInvariant()
-          "sha256=$hash" >> $env:GITHUB_OUTPUT
+          set -euo pipefail
+          name="loopcast-${TAG}-windows-x64.7z"
+          archive="target/dist/${name}"
+          actual="$(sha256sum "$archive" | awk '{print $1}')"
+          expected="$(tr -d '\r\n' < "${archive}.sha256")"
+          if [[ "$expected" != "${actual}  ${name}" ]]; then
+            echo "Invalid SHA-256 for ${name}: expected '${expected}', got '${actual}  ${name}'" >&2
+            exit 1
+          fi
+          echo "${actual}  ${name}"
+          echo "sha256=${actual}" >> "$GITHUB_OUTPUT"
       - name: Publish the verified 7z archive
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $archive = "target/dist/loopcast-$env:TAG-windows-x64.7z"
-          $flags = @()
-          if ($env:TAG -match '^v\d+\.\d+\.\d+-') {
-            $flags = @('--prerelease', '--latest=false')
-          }
-          gh release create $env:TAG $archive --repo $env:GITHUB_REPOSITORY --verify-tag --title "loopcast $env:TAG" --notes-file "release-notes/$env:TAG.md" @flags
+          set -euo pipefail
+          archive="target/dist/loopcast-${TAG}-windows-x64.7z"
+          flags=()
+          if [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+- ]]; then
+            flags+=(--prerelease --latest=false)
+          fi
+          gh release create "$TAG" "$archive" --repo "$GITHUB_REPOSITORY" --verify-tag --title "loopcast $TAG" --notes-file "release-notes/${TAG}.md" "${flags[@]}"
 
   sniffer:
     needs: publish

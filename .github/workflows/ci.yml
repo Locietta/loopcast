@@ -4,6 +4,7 @@ on:
     branches: ["**"]
   pull_request:
   workflow_call:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -19,6 +20,44 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+      - name: Tune runner (Defender exclusions & lld-link)
+        run: |
+          Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, $env:CARGO_HOME
+          if (Get-Command lld-link -ErrorAction SilentlyContinue) {
+            "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=lld-link" >> $env:GITHUB_ENV
+          }
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Check formatting, lint, build and test
         run: ./scripts/dev.ps1 verify
+
+  warm-release-cache:
+    if: >-
+      (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+      github.event_name == 'workflow_dispatch'
+    runs-on: windows-latest
+    concurrency:
+      group: release-cache-win64
+      cancel-in-progress: true
+    env:
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Tune runner (Defender exclusions & lld-link)
+        run: |
+          Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, $env:CARGO_HOME
+          if (Get-Command lld-link -ErrorAction SilentlyContinue) {
+            "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=lld-link" >> $env:GITHUB_ENV
+          }
+      - uses: Swatinem/rust-cache@v2
+        id: rust-cache
+        with:
+          shared-key: release-win64
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Warm release dependency cache on miss
+        if: steps.rust-cache.outputs.cache-hit != 'true'
+        run: cargo build --locked --release -p loopcast -p loopcast-cli
