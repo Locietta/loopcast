@@ -4,7 +4,7 @@ use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::{ActiveTheme, Icon, Sizable, h_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use loopcast_core::room::ParticipantInfo;
+use loopcast_core::room::{NetworkStats, ParticipantInfo, SignalLevel};
 
 /// Discord's "speaking" green.
 pub const SPEAKING: u32 = 0x23a55a;
@@ -92,6 +92,76 @@ pub fn small_icon(name: impl Into<Icon>, color: Hsla) -> Icon {
     name.into().small().text_color(color)
 }
 
+pub fn network_quality_label(level: SignalLevel) -> &'static str {
+    match level {
+        SignalLevel::Excellent => "极佳",
+        SignalLevel::Good => "良好",
+        SignalLevel::Fair => "一般",
+        SignalLevel::Poor => "较差",
+    }
+}
+
+pub fn network_color(level: SignalLevel, cx: &App) -> Hsla {
+    let t = cx.theme();
+    match level {
+        SignalLevel::Excellent | SignalLevel::Good => t.success,
+        SignalLevel::Fair => t.warning,
+        SignalLevel::Poor => t.danger,
+    }
+}
+
+/// Human-readable summary for tooltips and popovers, e.g. `"网络极佳 · 24 ms"`
+/// or `"网络一般 · 135 ms · 丢包 2.5%"`.
+pub fn network_summary(stats: NetworkStats) -> String {
+    let label = network_quality_label(stats.signal_level());
+    if stats.loss_ppm >= 1_000 {
+        format!(
+            "网络{label} · {} ms · 丢包 {:.1}%",
+            stats.rtt_ms,
+            stats.loss_ppm as f64 / 10_000.0
+        )
+    } else {
+        format!("网络{label} · {} ms", stats.rtt_ms)
+    }
+}
+
+/// Crisp 4-bar signal indicator (bar count + semantic color).
+pub fn signal_bars(stats: NetworkStats, on_dark: bool, cx: &App) -> Div {
+    let level = stats.signal_level();
+    let active = network_color(level, cx);
+    let inactive = if on_dark {
+        white().opacity(0.28)
+    } else {
+        cx.theme().muted_foreground.opacity(0.28)
+    };
+    let bars = stats.bars();
+    let heights = [3.5_f32, 6.0, 8.5, 11.0];
+    let mut row = h_flex().flex_none().items_end().gap(px(1.5)).h(px(12.));
+    for (idx, h) in heights.into_iter().enumerate() {
+        let lit = (idx as u8) < bars;
+        row = row.child(
+            div()
+                .w(px(2.5))
+                .h(px(h))
+                .rounded(px(1.))
+                .bg(if lit { active } else { inactive }),
+        );
+    }
+    row
+}
+
+/// Signal bars wrapped with a hover tooltip showing RTT and packet loss.
+pub fn signal_indicator(id: impl Into<ElementId>, stats: NetworkStats, on_dark: bool, cx: &App) -> Stateful<Div> {
+    let tip = SharedString::from(network_summary(stats));
+    div()
+        .id(id)
+        .flex_none()
+        .flex()
+        .items_center()
+        .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx))
+        .child(signal_bars(stats, on_dark, cx))
+}
+
 /// Red "直播中" pill.
 pub fn live_badge(cx: &App) -> Div {
     div()
@@ -128,12 +198,38 @@ pub fn with_hotkey(label: &str, key: Option<&String>) -> SharedString {
 
 #[cfg(test)]
 mod tests {
-    use super::with_hotkey;
+    use super::{network_summary, with_hotkey};
+    use loopcast_core::room::NetworkStats;
 
     #[test]
     fn hotkey_labels() {
         assert_eq!(with_hotkey("静音", Some(&"Ctrl+M".into())), "静音（Ctrl+M）");
         assert_eq!(with_hotkey("静音", Some(&" ".into())), "静音");
         assert_eq!(with_hotkey("静音", None), "静音");
+    }
+
+    #[test]
+    fn network_summary_formats_quality_rtt_and_loss() {
+        assert_eq!(
+            network_summary(NetworkStats {
+                rtt_ms: 22,
+                loss_ppm: 0,
+            }),
+            "网络极佳 · 22 ms"
+        );
+        assert_eq!(
+            network_summary(NetworkStats {
+                rtt_ms: 145,
+                loss_ppm: 25_000,
+            }),
+            "网络一般 · 145 ms · 丢包 2.5%"
+        );
+        assert_eq!(
+            network_summary(NetworkStats {
+                rtt_ms: 280,
+                loss_ppm: 120_000,
+            }),
+            "网络较差 · 280 ms · 丢包 12.0%"
+        );
     }
 }

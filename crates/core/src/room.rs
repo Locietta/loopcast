@@ -15,6 +15,8 @@ use tokio::time::Instant;
 
 use zeroize::Zeroizing;
 
+pub use loopcast_proto::{NetworkStats, SignalLevel};
+
 use crate::quic::{QuicEvent, QuicSession, QuicShare};
 use crate::settings::VolumeSettings;
 use crate::share::{ShareEnd, ShareOptions, ShareStats};
@@ -224,6 +226,8 @@ pub struct ParticipantInfo {
     pub streaming: bool,
     pub stream_audio: bool,
     pub watched: bool,
+    /// Latest measured RTT and packet loss for this member's relay link.
+    pub network: Option<NetworkStats>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -270,6 +274,8 @@ pub struct RoomState {
     /// The connected session has a microphone sink, even while muted.
     pub mic_publishing: bool,
     pub mic_test: bool,
+    /// Local client's latest QUIC RTT and packet loss to the relay.
+    pub network: Option<NetworkStats>,
 }
 
 impl RoomState {
@@ -495,6 +501,7 @@ struct Actor {
 
     share: Share,
     share_stats: ShareStats,
+    local_network: Option<NetworkStats>,
     slow_tick: u32,
     dirty: bool,
 }
@@ -540,6 +547,7 @@ impl Actor {
             watching: HashMap::new(),
             share: Share::Off,
             share_stats: ShareStats::default(),
+            local_network: None,
             slow_tick: 0,
             dirty: true,
         }
@@ -643,6 +651,7 @@ impl Actor {
             output_ok: self.output_ok,
             mic_publishing: self.connection == Connection::Connected && self.voice.is_some(),
             mic_test: self.mic_test,
+            network: self.local_network,
         };
         *self.state_slot.lock().unwrap() = Arc::new(state);
         self.emit(Event::StateChanged);
@@ -806,6 +815,7 @@ impl Actor {
         }
         self.participants.clear();
         self.local_identity.clear();
+        self.local_network = None;
         self.dirty = true;
     }
 
@@ -877,6 +887,18 @@ impl Actor {
             return;
         }
         self.slow_tick = 0;
+        if let Some(quic) = &self.quic
+            && self.connection == Connection::Connected
+        {
+            let net = quic.sample_network_stats();
+            if self.local_network != Some(net) {
+                self.local_network = Some(net);
+                if let Some(me) = self.participants.get_mut(&self.local_identity) {
+                    me.network = Some(net);
+                }
+                self.dirty = true;
+            }
+        }
         if let Share::Live(s) = &self.share {
             self.share_stats = s.stats();
             self.emit(Event::ShareStats(self.share_stats.clone()));

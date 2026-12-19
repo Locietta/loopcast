@@ -15,7 +15,7 @@ use gpui_kit::*;
 use loopcast_core::room::Connection;
 
 use super::LoopcastApp;
-use super::widgets::{brand_mark, small_icon};
+use super::widgets::{brand_mark, network_color, signal_bars, small_icon};
 
 /// Same as gpui-component's `TITLE_BAR_HEIGHT`, which notifications and
 /// dialogs already keep clear of.
@@ -66,19 +66,41 @@ impl LoopcastApp {
         let in_room = matches!(s.connection, Connection::Connected | Connection::Reconnecting { .. });
         let maximized = window.is_maximized();
 
-        let status = in_room.then(|| {
-            let (dot, text) = match s.connection {
-                Connection::Reconnecting { .. } => (t.warning, "正在重新连接…"),
-                _ => (t.success, "QUIC 中继"),
-            };
-            h_flex()
+        let status = in_room.then(|| match s.connection {
+            Connection::Reconnecting { .. } => h_flex()
                 .flex_none()
                 .gap_1p5()
                 .items_center()
                 .text_xs()
-                .text_color(dot)
-                .child(div().size(px(7.)).rounded_full().bg(dot))
-                .child(text)
+                .text_color(t.warning)
+                .child(div().size(px(7.)).rounded_full().bg(t.warning))
+                .child("正在重新连接…"),
+            _ => match s.network {
+                Some(net) => {
+                    let color = network_color(net.signal_level(), cx);
+                    let label = if net.loss_ppm >= 10_000 {
+                        format!("{} ms · 丢包 {:.1}%", net.rtt_ms, net.loss_ppm as f64 / 10_000.0)
+                    } else {
+                        format!("{} ms", net.rtt_ms)
+                    };
+                    h_flex()
+                        .flex_none()
+                        .gap_1p5()
+                        .items_center()
+                        .text_xs()
+                        .text_color(color)
+                        .child(signal_bars(net, false, cx))
+                        .child(label)
+                }
+                None => h_flex()
+                    .flex_none()
+                    .gap_1p5()
+                    .items_center()
+                    .text_xs()
+                    .text_color(t.success)
+                    .child(div().size(px(7.)).rounded_full().bg(t.success))
+                    .child("QUIC 中继"),
+            },
         });
         let sharing = !s.share.is_off();
         let ready = self

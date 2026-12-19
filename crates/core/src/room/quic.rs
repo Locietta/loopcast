@@ -30,6 +30,7 @@ fn apply_snapshot(target: &mut ParticipantInfo, snap: &PeerSnapshot) {
     target.deafened = snap.deafened;
     target.streaming = snap.sharing;
     target.stream_audio = snap.sharing && snap.stream_audio;
+    target.network = snap.network_stats();
 }
 
 impl Actor {
@@ -154,6 +155,7 @@ impl Actor {
                 self.local_identity = id.clone();
                 self.quic_cert_sha256 = cert_sha256.or(self.quic_cert_sha256.take());
                 self.connection = Connection::Connected;
+                self.local_network = self.quic.as_ref().map(QuicSession::sample_network_stats);
                 let has_mic = self.voice.is_some();
                 self.participants.insert(
                     id.clone(),
@@ -164,6 +166,7 @@ impl Actor {
                         has_mic,
                         mic_muted: !has_mic || self.local.mic_muted(),
                         deafened: self.local.deafened,
+                        network: self.local_network,
                         ..Default::default()
                     },
                 );

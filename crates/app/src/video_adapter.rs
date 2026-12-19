@@ -23,9 +23,10 @@ pub fn open_popout(
     title: String,
     mailbox: FrameMailbox,
     local: bool,
+    initial_stats: bool,
     cx: &mut App,
 ) -> Task<anyhow::Result<crate::popout::PopoutWindow>> {
-    crate::popout::open(title, mailbox, local, cx)
+    crate::popout::open(title, mailbox, local, initial_stats, cx)
 }
 
 pub fn frame_to_image(frame: &VideoFrame) -> Option<Arc<RenderImage>> {

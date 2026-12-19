@@ -12,7 +12,7 @@ use gpui_kit::*;
 use loopcast_core::room::ParticipantInfo;
 
 use super::LoopcastApp;
-use super::widgets::{avatar, small_icon, status_icons};
+use super::widgets::{avatar, network_summary, signal_bars, signal_indicator, small_icon, status_icons};
 
 pub const SIDEBAR_W: f32 = 240.;
 pub const RAIL_W: f32 = 64.;
@@ -41,9 +41,15 @@ impl LoopcastApp {
         .on_open_change(cx.listener({
             let id = identity.clone();
             move |this, open: &bool, _, cx| {
-                if placement == "stage" && this.focus.as_ref() == Some(&id) {
+                if placement == "stage" {
                     this.volume_open = open.then(|| id.clone());
-                    this.reveal_video_controls(cx);
+                    if *open {
+                        this.hovered_stream = Some(id.clone());
+                    }
+                    if this.focus.as_ref() == Some(&id) {
+                        this.reveal_video_controls(cx);
+                    }
+                    cx.notify();
                 }
             }
         }))
@@ -104,14 +110,27 @@ impl LoopcastApp {
                 .gap_3()
                 .child(
                     h_flex().gap_2().items_center().child(avatar(&p, px(28.), cx)).child(
-                        v_flex().min_w_0().child(
-                            div()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .overflow_hidden()
-                                .text_ellipsis()
-                                .whitespace_nowrap()
-                                .child(p.name.clone()),
-                        ),
+                        v_flex()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .overflow_hidden()
+                                    .text_ellipsis()
+                                    .whitespace_nowrap()
+                                    .child(p.name.clone()),
+                            )
+                            .when_some(p.network, |d, net| {
+                                d.child(
+                                    h_flex()
+                                        .gap_1p5()
+                                        .items_center()
+                                        .text_xs()
+                                        .text_color(t.muted_foreground)
+                                        .child(signal_bars(net, false, cx))
+                                        .child(network_summary(net)),
+                                )
+                            }),
                     ),
                 )
                 .children(switch)
@@ -151,8 +170,22 @@ impl LoopcastApp {
         for p in &participants {
             let key = |prefix: &str| SharedString::from(format!("{prefix}-{}", p.identity));
             let item = if rail {
+                let mut tip = if p.is_local {
+                    format!("{}（我）", p.name)
+                } else {
+                    p.name.clone()
+                };
+                if let Some(net) = p.network {
+                    tip.push_str(" · ");
+                    tip.push_str(&network_summary(net));
+                }
+                let tip = SharedString::from(tip);
                 let face = div()
+                    .id(key("rail-face"))
                     .relative()
+                    .tooltip(move |window, cx| {
+                        gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+                    })
                     .child(avatar(p, px(34.), cx))
                     .when(p.streaming, |d| {
                         // Live: a red dot (the full badge does not fit).
@@ -209,7 +242,10 @@ impl LoopcastApp {
                                 p.name.clone()
                             }),
                     )
-                    .child(status_icons(p, true, cx));
+                    .child(status_icons(p, true, cx))
+                    .when_some(p.network, |d, net| {
+                        d.child(signal_indicator(key("sidebar-sig"), net, false, cx))
+                    });
                 ListItem::new(key("participant")).py_1().px_1().rounded_md().child(row)
             };
             list = list.child(if p.is_local {

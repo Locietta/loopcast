@@ -22,7 +22,7 @@ use zeroize::{Zeroize, Zeroizing};
 use anyhow::{Context, Result, anyhow, ensure};
 use bytes::Bytes;
 use log::{debug, info, warn};
-use loopcast_proto::link::{Counters, LinkSample};
+use loopcast_proto::link::{Counters, LinkHealthTracker, LinkSample, NetworkStats};
 use loopcast_proto::reassembly::{ReassembledFrame, VideoReassembler};
 use loopcast_proto::scheduler::{
     HopFecState, QUINN_DATAGRAM_SEND_BUF, ScheduledDatagram, SenderBlockCache, VideoSendScheduler, deduct_fec_budget,
@@ -805,6 +805,7 @@ pub struct QuicSession {
     encode_codecs: Vec<VideoCodec>,
     decode_codecs: Vec<VideoCodec>,
     preferred_gpu: Mutex<Option<String>>,
+    health: Mutex<LinkHealthTracker>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
@@ -1252,6 +1253,12 @@ impl QuicSession {
             }));
         }
 
+        let init_stats = conn.stats();
+        let health = Mutex::new(LinkHealthTracker::new(
+            init_stats.path.sent_packets,
+            init_stats.path.lost_packets,
+        ));
+
         Ok(Self {
             events,
             endpoint,
@@ -1267,8 +1274,17 @@ impl QuicSession {
             encode_codecs,
             decode_codecs,
             preferred_gpu: Mutex::new(preferred_gpu),
+            health,
             tasks,
         })
+    }
+
+    /// Samples this client's QUIC connection RTT and smoothed packet loss.
+    pub fn sample_network_stats(&self) -> NetworkStats {
+        let st = self.conn.stats();
+        self.health
+            .lock()
+            .sample(st.path.sent_packets, st.path.lost_packets, st.path.rtt)
     }
 
     pub fn set_preferred_gpu(&self, gpu: Option<String>) {

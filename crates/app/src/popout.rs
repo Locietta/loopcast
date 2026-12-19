@@ -27,6 +27,11 @@ pub struct Popout {
 }
 
 impl Popout {
+    /// Whether the stats overlay toggle is currently enabled.
+    pub fn show_stats(&self, cx: &App) -> bool {
+        self.controls.read(cx).stats
+    }
+
     /// The stream ended on the streamer's side: drop the last frame, say
     /// "直播已结束" and hide the live badge. Works without focus (the app
     /// calls it directly; the window may be in the background).
@@ -79,7 +84,13 @@ fn fitted_size(frame: (u32, u32), width: f32, limit: Size<Pixels>) -> Size<Pixel
     size(px(w), px(w / ratio))
 }
 
-pub fn open(name: String, mailbox: FrameMailbox, local: bool, cx: &mut App) -> Task<anyhow::Result<PopoutWindow>> {
+pub fn open(
+    name: String,
+    mailbox: FrameMailbox,
+    local: bool,
+    initial_stats: bool,
+    cx: &mut App,
+) -> Task<anyhow::Result<PopoutWindow>> {
     let frame = mailbox
         .frame_size()
         .filter(|(w, h)| *w > 0 && *h > 0)
@@ -105,7 +116,7 @@ pub fn open(name: String, mailbox: FrameMailbox, local: bool, cx: &mut App) -> T
     };
     let opened = gpui_kit::open_window(options, cx, move |window, cx| {
         let video = cx.new(|cx| VideoView::new(mailbox, window, cx));
-        let controls = cx.new(|cx| Controls::new(name.into(), local, frame, video.clone(), window, cx));
+        let controls = cx.new(|cx| Controls::new(name.into(), local, initial_stats, frame, video.clone(), window, cx));
         cx.new(|cx| {
             let video_for_vis = video.clone();
             cx.observe_window_visibility(window, move |_: &mut Popout, visibility, _, cx| {
@@ -149,6 +160,7 @@ impl Controls {
     fn new(
         name: SharedString,
         local: bool,
+        initial_stats: bool,
         frame: (u32, u32),
         video: Entity<VideoView>,
         window: &mut Window,
@@ -200,7 +212,8 @@ impl Controls {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         let screenshot = cfg!(debug_assertions) && std::env::var_os("LOOPCAST_DEV_POPOUT_CONTROLS").is_some();
-        if screenshot {
+        let stats = initial_stats || screenshot;
+        if stats {
             video.update(cx, |v, cx| v.set_show_stats(true, cx));
         }
         let mut this = Self {
@@ -210,7 +223,7 @@ impl Controls {
             aspect,
             focus,
             pinned: false,
-            stats: screenshot,
+            stats,
             visible: true,
             ended: false,
             over_buttons: false,
@@ -566,8 +579,17 @@ mod tests {
                 };
                 let opened = gpui_kit::open_window(options, cx, move |window, cx| {
                     let video = cx.new(|cx| super::VideoView::new(source, window, cx));
-                    let controls =
-                        cx.new(|cx| Controls::new("DComp 拖拽测试".into(), false, (16, 9), video.clone(), window, cx));
+                    let controls = cx.new(|cx| {
+                        Controls::new(
+                            "DComp 拖拽测试".into(),
+                            false,
+                            false,
+                            (16, 9),
+                            video.clone(),
+                            window,
+                            cx,
+                        )
+                    });
                     cx.new(|_| Popout { video, controls })
                 });
                 cx.spawn(async move |cx| {
@@ -646,7 +668,7 @@ mod tests {
             .run(move |cx| {
                 gpui_kit::init(cx);
                 let mailbox = FrameMailbox::new();
-                let opened = open("画面尺寸测试".into(), mailbox.clone(), false, cx);
+                let opened = open("画面尺寸测试".into(), mailbox.clone(), false, false, cx);
                 cx.spawn(async move |cx| {
                     let outcome: anyhow::Result<()> = async {
                         let popout = opened.await?;

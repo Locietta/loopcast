@@ -17,6 +17,8 @@ pub mod reassembly;
 pub mod scheduler;
 pub mod video_dgram;
 
+pub use link::{NetworkStats, SignalLevel};
+
 use anyhow::{Context, Result, bail, ensure};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use serde::{Deserialize, Serialize};
@@ -168,6 +170,21 @@ pub struct PeerSnapshot {
     pub encode_codecs: Vec<VideoCodec>,
     #[serde(default)]
     pub decode_codecs: Vec<VideoCodec>,
+    /// Relay-observed QUIC RTT to this peer in milliseconds (`None` on older relays).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rtt_ms: Option<u32>,
+    /// Relay-observed QUIC packet loss in parts-per-million (`None` on older relays).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loss_ppm: Option<u32>,
+}
+
+impl PeerSnapshot {
+    pub fn network_stats(&self) -> Option<NetworkStats> {
+        self.rtt_ms.map(|rtt_ms| NetworkStats {
+            rtt_ms,
+            loss_ppm: self.loss_ppm.unwrap_or(0),
+        })
+    }
 }
 
 /// Control messages sent from client to relay (or peer hub).
@@ -555,6 +572,26 @@ mod tests {
         assert_eq!(AudioCodec::from_u8(3), None);
         let msg: ServerMsg = decode_control(br#"{"type":"request_keyframe"}"#).unwrap();
         assert_eq!(msg, ServerMsg::RequestKeyframe { share_id: 0 });
+    }
+
+    #[test]
+    fn peer_snapshot_network_fields_are_optional_and_roundtrip() {
+        let legacy = r#"{"peer_id":1,"display_name":"小林","mic":true,"muted":false,"deafened":false,"sharing":false,"stream_audio":false}"#;
+        let decoded: PeerSnapshot = serde_json::from_str(legacy).unwrap();
+        assert_eq!(decoded.network_stats(), None);
+
+        let mut with_net = decoded.clone();
+        with_net.rtt_ms = Some(42);
+        with_net.loss_ppm = Some(12_500);
+        let wire = serde_json::to_vec(&with_net).unwrap();
+        let roundtrip: PeerSnapshot = serde_json::from_slice(&wire).unwrap();
+        assert_eq!(
+            roundtrip.network_stats(),
+            Some(NetworkStats {
+                rtt_ms: 42,
+                loss_ppm: 12_500,
+            })
+        );
     }
 
     #[test]

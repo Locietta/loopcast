@@ -4,13 +4,13 @@
 
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::{ActiveTheme, Icon, IconName, Sizable, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme, Icon, IconName, Selectable, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use loopcast_core::room::{Command, Connection, ParticipantInfo, ShareState};
+use loopcast_core::room::{Command, Connection, ParticipantInfo, RoomState, ShareState};
 
 use super::LoopcastApp;
-use super::widgets::{avatar, live_badge, small_icon, speaking_color, status_icons};
+use super::widgets::{avatar, live_badge, signal_indicator, small_icon, speaking_color, status_icons};
 
 #[derive(Clone, Copy, PartialEq)]
 enum TileMode {
@@ -51,6 +51,23 @@ pub(super) fn live_resolution(info_w: u32, info_h: u32, stats_w: u32, stats_h: u
     } else {
         (info_w, info_h)
     }
+}
+
+/// Formats the persistent stats badge for the local broadcaster's inline tile.
+pub(super) fn local_stats_label(state: &RoomState) -> Option<String> {
+    let ShareState::Live { info, stats } = &state.share else {
+        return None;
+    };
+    let (w, h) = live_resolution(info.width, info.height, stats.width, stats.height);
+    let mut text = if state.watchers > 0 {
+        format!("{w}×{h} · {:.0} FPS · {:.1} Mbps", stats.fps, stats.video_kbps / 1000.0)
+    } else {
+        format!("{w}×{h} · 暂无观众")
+    };
+    if let Some(net) = state.network {
+        text.push_str(&format!(" · {} ms", net.rtt_ms));
+    }
+    Some(text)
 }
 
 impl LoopcastApp {
@@ -174,22 +191,18 @@ impl LoopcastApp {
             .relative()
             .when(!focused, |d| d.rounded_lg())
             .overflow_hidden();
-        let mut el = if self.is_stream_tile(&p.identity) {
-            // Changing display in group_hover can skip prepaint but still paint
-            // the children. Build the overlay only while it is interactive.
-            let identity = p.identity.clone();
-            let frame = frame.on_hover(cx.listener(move |this, over, _, cx| {
-                if *over {
-                    this.hovered_stream = Some(identity.clone());
-                } else if this.hovered_stream.as_ref() == Some(&identity) {
-                    this.hovered_stream = None;
-                }
-                cx.notify();
-            }));
-            self.stream_tile(frame, p, h, mode, cx)
+        let name = if p.is_local {
+            format!("{}（我）", p.name)
         } else {
-            let avatar_size = (h * 0.32).clamp(28., 120.);
-            frame.bg(t.secondary).child(
+            p.name.clone()
+        };
+        if self.is_stream_tile(&p.identity) {
+            return self.stream_tile(frame, p, name, h, mode, cx);
+        }
+        let avatar_size = (h * 0.32).clamp(28., 120.);
+        let mut el = frame
+            .bg(t.secondary)
+            .child(
                 v_flex()
                     .size_full()
                     .items_center()
@@ -197,60 +210,26 @@ impl LoopcastApp {
                     .pb(px(if h < 130. { 18. } else { 0. }))
                     .child(avatar(p, px(avatar_size), cx)),
             )
-        };
-        let name = if p.is_local {
-            format!("{}（我）", p.name)
-        } else {
-            p.name.clone()
-        };
-        if !focused || self.video_controls_until.is_some() {
-            let caption = self.caption(p, name, h, focused, cx);
-            el = el.child(if self.is_stream_tile(&p.identity) {
-                deferred(caption).with_priority(0).into_any_element()
-            } else {
-                caption.into_any_element()
-            });
-        }
-        // Discord-style ring, drawn over the content so video does not hide it.
+            .child(self.caption(p, name, h, cx));
         if p.speaking && !focused {
-            let ring = div()
-                .absolute()
-                .inset_0()
-                .rounded_lg()
-                .border(px(if h < 130. { 2. } else { 3. }))
-                .border_color(speaking_color());
-            el = el.child(if self.is_stream_tile(&p.identity) {
-                deferred(ring).with_priority(0).into_any_element()
-            } else {
-                ring.into_any_element()
-            });
+            el = el.child(Self::speaking_ring(h));
         }
         el
     }
 
-    /// Name, live badge and audio icon; stream stats only while the tile
-    /// is hovered.
-    fn caption(&self, p: &ParticipantInfo, name: String, h: f32, focused: bool, cx: &App) -> Div {
+    fn speaking_ring(h: f32) -> Div {
+        div()
+            .absolute()
+            .inset_0()
+            .rounded_lg()
+            .border(px(if h < 130. { 2. } else { 3. }))
+            .border_color(speaking_color())
+    }
+
+    /// Name, live badge, audio icon, and member signal bars.
+    fn caption(&self, p: &ParticipantInfo, name: String, h: f32, cx: &App) -> Div {
         let stream = self.is_stream_tile(&p.identity);
         let compact = h < 130.;
-        let mut stats = None;
-        if stream && (focused || h >= 240.) && self.hovered_stream.as_ref() == Some(&p.identity) {
-            if p.is_local {
-                if let ShareState::Live { info, stats: st } = &self.state.share {
-                    let (w, h) = live_resolution(info.width, info.height, st.width, st.height);
-                    stats = Some(format!(
-                        "{w}×{h} · {:.0} FPS · {:.1} Mbps",
-                        st.fps,
-                        st.video_kbps / 1000.0
-                    ));
-                }
-            } else if let Some(w) = self.watched.get(&p.identity) {
-                let s = w.video.stats();
-                if s.width > 0 {
-                    stats = Some(format!("{}×{} · {:.0} FPS", s.width, s.height, s.fps));
-                }
-            }
-        }
         h_flex()
             .absolute()
             .bottom(px(if compact { 4. } else { 8. }))
@@ -296,13 +275,141 @@ impl LoopcastApp {
                 d.child(small_icon(Lucide::Volume2, white()).xsmall())
             })
             .child(status_icons(p, false, cx))
-            .children(stats.map(|s| div().flex_none().text_xs().opacity(0.8).child(s)))
+            .when_some(p.network, |d, net| {
+                d.child(signal_indicator(
+                    SharedString::from(format!("tile-sig-{}", p.identity)),
+                    net,
+                    true,
+                    cx,
+                ))
+            })
+    }
+
+    fn stream_controls_bar(
+        &self,
+        p: &ParticipantInfo,
+        compact: bool,
+        mode: TileMode,
+        popped: bool,
+        has_video: bool,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let focused = mode != TileMode::Grid;
+        let full = mode == TileMode::Fullscreen;
+        let identity = p.identity.clone();
+        let stats_on = self.stream_stats.contains(&identity);
+        let action = |name: &str, icon: Icon, tip: SharedString| {
+            Button::new(SharedString::from(format!("{name}-{identity}")))
+                .ghost()
+                .when(compact, |b| b.xsmall())
+                .when(!compact, |b| b.small())
+                .icon(icon)
+                .tooltip(tip)
+        };
+        let mut actions = h_flex()
+            .id(SharedString::from(format!("stream-controls-{identity}")))
+            .absolute()
+            .top(px(if compact { 4. } else { 8. }))
+            .right(px(if compact { 4. } else { 8. }))
+            .gap_1()
+            .p_1()
+            .rounded_lg()
+            .bg(rgba(0x16181ee0))
+            .text_color(white())
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .on_hover(cx.listener({
+                let id = identity.clone();
+                move |this, over, _, cx| {
+                    if *over {
+                        this.over_stream_controls = Some(id.clone());
+                        if focused {
+                            this.reveal_video_controls(cx);
+                        }
+                    } else if this.over_stream_controls.as_ref() == Some(&id) {
+                        this.over_stream_controls = None;
+                    }
+                    cx.notify();
+                }
+            }));
+        if !p.is_local {
+            let trigger = action(
+                "volume",
+                Icon::new(Lucide::SlidersHorizontal),
+                "调整语音和直播音量".into(),
+            );
+            actions = actions.child(self.participant_popover(p, trigger, "stage", cx));
+        }
+        if has_video && !popped {
+            let id = identity.clone();
+            let tip = format!(
+                "{}{}",
+                if stats_on { "隐藏" } else { "显示" },
+                if p.is_local { "预览统计" } else { "播放统计" }
+            );
+            actions = actions.child(
+                action("stats", Icon::new(Lucide::ChartNoAxesColumn), tip.into())
+                    .selected(stats_on)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.toggle_stream_stats(&id, cx);
+                    })),
+            );
+        }
+        if has_video && !popped && !full {
+            let id = identity.clone();
+            actions = actions.child(
+                action("popout", Icon::new(Lucide::PictureInPicture2), "在新窗口中打开".into()).on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.pop_out_stream(&id, cx);
+                    },
+                )),
+            );
+        }
+        if focused && !full {
+            actions = actions.child(
+                action("grid", Icon::new(Lucide::LayoutGrid), "返回网格（Esc）".into()).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.set_focus(None, cx);
+                    },
+                )),
+            );
+        }
+        if has_video && !popped {
+            let id = identity.clone();
+            let (icon, tip) = if full {
+                (Lucide::Minimize2, "退出全屏（Esc）")
+            } else {
+                (Lucide::Maximize2, "全屏（双击 / F / F11）")
+            };
+            actions = actions.child(action("fullscreen", Icon::new(icon), tip.into()).on_click(cx.listener(
+                move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.toggle_video_fullscreen(&id, window, cx);
+                },
+            )));
+        }
+        if !p.is_local {
+            let id = identity.clone();
+            actions = actions.child(
+                action("unwatch", Icon::new(IconName::Close), "停止观看".into()).on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.unwatch(&id, cx);
+                    },
+                )),
+            );
+        }
+        actions
     }
 
     fn stream_tile(
         &self,
         frame: Stateful<Div>,
         p: &ParticipantInfo,
+        name: String,
         h: f32,
         mode: TileMode,
         cx: &mut Context<Self>,
@@ -312,13 +419,12 @@ impl LoopcastApp {
         let compact = h < 130.;
         let popped = self.popouts.contains_key(&identity);
         let focused = mode != TileMode::Grid;
-        let full = mode == TileMode::Fullscreen;
         let centered = || v_flex().size_full().items_center().justify_center().gap_2();
 
         // Not watching yet: the whole tile is the "watch" button.
         if !p.is_local && !p.watched {
             let id = identity.clone();
-            return frame
+            let mut el = frame
                 .bg(t.secondary)
                 .border_1()
                 .border_color(t.border)
@@ -342,148 +448,172 @@ impl LoopcastApp {
                                     this.watch(&id, cx);
                                 }))
                         }),
-                );
-        }
-
-        let mut el = frame.bg(black());
-        let popped_card = |cx: &mut Context<Self>| {
-            let id = identity.clone();
-            centered()
-                .bg(t.secondary)
-                .text_color(t.muted_foreground)
-                .when(!compact, |d| d.text_sm().child("正在独立窗口中播放"))
-                .child(
-                    Button::new(SharedString::from(format!("popin-{id}")))
-                        .xsmall()
-                        .icon(Lucide::PictureInPicture2)
-                        .label("在这里显示")
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.close_popout(&id, cx);
-                            cx.notify();
-                        })),
                 )
-        };
-        let status_card = |text: &'static str| centered().text_sm().text_color(t.muted_foreground).child(text);
-        if p.is_local {
-            el = match (&self.preview, popped) {
-                (Some(_), true) => el.child(popped_card(cx)),
-                (Some(pv), false) => el.child(pv.view.clone()),
-                (None, _) => el.child(status_card("正在准备直播…")),
-            };
-        } else if let Some(w) = self.watched.get(&identity) {
-            el = if popped {
-                el.child(popped_card(cx))
-            } else {
-                el.child(w.view.clone())
-            };
-        } else {
-            el = el.child(status_card("正在连接直播…"));
-        }
-
-        if focused {
-            el = el.on_mouse_move(cx.listener(|this, _, _, cx| this.reveal_video_controls(cx)));
-        }
-        let id = identity.clone();
-        if !popped {
-            el = el.when(!focused, |d| d.cursor_pointer()).on_click(cx.listener(
-                move |this, ev: &ClickEvent, window, cx| {
-                    if ev.click_count() == 2 {
-                        this.toggle_video_fullscreen(&id, window, cx);
-                    } else {
-                        this.set_focus(Some(id.clone()), cx);
-                        this.reveal_video_controls(cx);
-                    }
-                },
-            ));
-        }
-
-        // Remove hidden controls from hit testing. Keep a volume popover alive
-        // while the pointer is over the slider instead of the video.
-        let show_controls = if focused {
-            self.video_controls_until.is_some()
-        } else {
-            self.hovered_stream.as_ref() == Some(&identity)
-        };
-        if !show_controls && self.volume_open.as_ref() != Some(&identity) {
+                .child(self.caption(p, name, h, cx));
+            if p.speaking && !focused {
+                el = el.child(Self::speaking_ring(h));
+            }
             return el;
         }
-        let action = |name: String, icon: Icon, tip: &'static str| {
-            Button::new(SharedString::from(format!("{name}-{identity}")))
-                .ghost()
-                .small()
-                .icon(icon)
-                .tooltip(tip)
-        };
-        let mut actions = h_flex()
-            .absolute()
-            .top(px(if compact { 4. } else { 8. }))
-            .right(px(if compact { 4. } else { 8. }))
-            .gap_1()
-            .p_1()
-            .rounded_lg()
-            .bg(hsla(0., 0., 0., 0.76))
-            .text_color(white());
+
         let has_video = if p.is_local {
             self.preview.is_some()
         } else {
             self.watched.contains_key(&identity)
         };
-        if !p.is_local && !compact {
-            let trigger = action(
-                "volume".into(),
-                Icon::new(Lucide::SlidersHorizontal),
-                "调整语音和直播音量",
+        let pinned_controls =
+            self.over_stream_controls.as_ref() == Some(&identity) || self.volume_open.as_ref() == Some(&identity);
+        let show_controls = if focused {
+            self.video_controls_until.is_some() || pinned_controls
+        } else {
+            self.hovered_stream.as_ref() == Some(&identity) || pinned_controls
+        };
+
+        // Popped-out placeholder card: no DirectComposition surface is active in
+        // this tile, so normal base-layer hover works directly.
+        if popped {
+            let id_hover = identity.clone();
+            let id_popin = identity.clone();
+            let mut el = frame
+                .bg(t.secondary)
+                .on_hover(cx.listener(move |this, over, _, cx| {
+                    if *over {
+                        this.hovered_stream = Some(id_hover.clone());
+                    } else if this.hovered_stream.as_ref() == Some(&id_hover) {
+                        this.hovered_stream = None;
+                    }
+                    cx.notify();
+                }))
+                .child(
+                    centered()
+                        .text_color(t.muted_foreground)
+                        .when(!compact, |d| d.text_sm().child("正在独立窗口中播放"))
+                        .child(
+                            Button::new(SharedString::from(format!("popin-{id_popin}")))
+                                .xsmall()
+                                .icon(Lucide::PictureInPicture2)
+                                .label("在这里显示")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.close_popout(&id_popin, cx);
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .child(self.caption(p, name, h, cx));
+            if show_controls && (!p.is_local || focused) {
+                el = el.child(self.stream_controls_bar(p, compact, mode, true, has_video, cx));
+            }
+            if p.speaking && !focused {
+                el = el.child(Self::speaking_ring(h));
+            }
+            return el;
+        }
+
+        let status_card = |text: &'static str| centered().text_sm().text_color(t.muted_foreground).child(text);
+        let el = frame.bg(black());
+        let el = if p.is_local {
+            match &self.preview {
+                Some(pv) => el.child(pv.view.clone()),
+                None => el.child(status_card("正在准备直播…")),
+            }
+        } else if let Some(w) = self.watched.get(&identity) {
+            el.child(w.view.clone())
+        } else {
+            el.child(status_card("正在连接直播…"))
+        };
+
+        // Mount hover, click, and controls in a single deferred overlay ABOVE
+        // VideoView's native DirectComposition surface (which blocks base-layer
+        // hit-testing), matching Popout's layer structure.
+        let id_hover = identity.clone();
+        let id_move = identity.clone();
+        let id_click = identity.clone();
+        let local_stats = (p.is_local && self.stream_stats.contains(&identity))
+            .then(|| local_stats_label(&self.state))
+            .flatten();
+        let mut overlay = div()
+            .id(SharedString::from(format!("stream-overlay-{identity}")))
+            .absolute()
+            .inset_0()
+            .when(!focused, |d| d.cursor_pointer())
+            .on_hover(cx.listener(move |this, over, _, cx| {
+                if *over {
+                    this.hovered_stream = Some(id_hover.clone());
+                    if focused {
+                        this.reveal_video_controls(cx);
+                    }
+                } else {
+                    if this.hovered_stream.as_ref() == Some(&id_hover) {
+                        this.hovered_stream = None;
+                    }
+                    if this.over_stream_controls.as_ref() == Some(&id_hover) {
+                        this.over_stream_controls = None;
+                    }
+                    if focused && this.volume_open.as_ref() != Some(&id_hover) {
+                        this.leave_video_controls(cx);
+                    }
+                }
+                cx.notify();
+            }))
+            .on_mouse_move(cx.listener(move |this, _, _, cx| {
+                if focused {
+                    this.hovered_stream = Some(id_move.clone());
+                    this.reveal_video_controls(cx);
+                } else if this.hovered_stream.as_ref() != Some(&id_move) {
+                    this.hovered_stream = Some(id_move.clone());
+                    cx.notify();
+                }
+            }))
+            .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
+                window.focus(&this.focus_handle, cx);
+                if ev.click_count() == 2 {
+                    this.toggle_video_fullscreen(&id_click, window, cx);
+                } else {
+                    this.set_focus(Some(id_click.clone()), cx);
+                    this.reveal_video_controls(cx);
+                }
+            }));
+
+        if focused && show_controls {
+            overlay = overlay.child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .w_full()
+                    .h(px(64.))
+                    .bg(linear_gradient(
+                        180.,
+                        linear_color_stop(rgba(0x101217df), 0.),
+                        linear_color_stop(rgba(0x10121700), 1.),
+                    )),
             );
-            actions = actions.child(self.participant_popover(p, trigger, "stage", cx));
         }
-        if has_video && !popped && !compact && !full {
-            let id = identity.clone();
-            actions = actions.child(
-                action("popout".into(), Icon::new(Lucide::PictureInPicture2), "在新窗口中打开").on_click(cx.listener(
-                    move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.pop_out_stream(&id, cx);
-                    },
-                )),
-            );
+        if show_controls {
+            overlay = overlay.child(self.stream_controls_bar(p, compact, mode, false, has_video, cx));
         }
-        if focused && !full {
-            actions = actions.child(
-                action("grid".into(), Icon::new(Lucide::LayoutGrid), "返回网格（Esc）").on_click(cx.listener(
-                    |this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.set_focus(None, cx);
-                    },
-                )),
-            );
+        if !focused || show_controls {
+            overlay = overlay.child(self.caption(p, name, h, cx));
         }
-        if has_video && !compact && !popped {
-            let id = identity.clone();
-            let (icon, tip) = if full {
-                (Lucide::Minimize2, "退出全屏（Esc）")
-            } else {
-                (Lucide::Maximize2, "全屏（双击或 F11）")
-            };
-            actions = actions.child(action("fullscreen".into(), Icon::new(icon), tip).on_click(cx.listener(
-                move |this, _, window, cx| {
-                    cx.stop_propagation();
-                    this.toggle_video_fullscreen(&id, window, cx);
-                },
-            )));
+        if let Some(stats_text) = local_stats {
+            let badge = div()
+                .absolute()
+                .px_2()
+                .py_0p5()
+                .rounded_md()
+                .bg(rgba(0x000000a0))
+                .text_color(white())
+                .when(compact, |d| d.top_1().left_1().text_xs())
+                .when(!compact, |d| d.right_2().bottom_2().text_sm())
+                .child(stats_text);
+            overlay = overlay.child(badge);
         }
-        if !p.is_local {
-            let id = identity.clone();
-            actions = actions.child(
-                action("unwatch".into(), Icon::new(IconName::Close), "停止观看").on_click(cx.listener(
-                    move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.unwatch(&id, cx);
-                    },
-                )),
-            );
+        if p.speaking && !focused {
+            overlay = overlay.child(Self::speaking_ring(h));
         }
-        el.child(deferred(actions).with_priority(0))
+
+        el.child(deferred(overlay).with_priority(0))
     }
 
     /// Alone in the room: invite people instead of an empty stage.
@@ -560,13 +690,62 @@ impl LoopcastApp {
 
 #[cfg(test)]
 mod tests {
-    use super::{grid_layout, live_resolution};
+    use super::{grid_layout, live_resolution, local_stats_label};
+    use loopcast_core::room::{NetworkStats, RoomState, ShareState};
+    use loopcast_core::share::ShareStats;
+    use loopcast_core::video::VideoInfo;
 
     #[test]
     fn local_hud_prefers_live_encoded_resolution() {
         assert_eq!(live_resolution(2560, 1440, 1920, 1080), (1920, 1080));
         assert_eq!(live_resolution(2560, 1440, 0, 0), (2560, 1440));
         assert_eq!(live_resolution(2560, 1440, 1920, 0), (2560, 1440));
+    }
+
+    #[test]
+    fn local_stats_badge_shows_resolution_fps_bitrate_and_rtt() {
+        let info = VideoInfo {
+            width: 2560,
+            height: 1440,
+            fps: 60,
+            gpu: "GPU".into(),
+            encoder: "NVENC".into(),
+            supported_codecs: vec![],
+        };
+        let mut state = RoomState {
+            share: ShareState::Live {
+                info: info.clone(),
+                stats: ShareStats {
+                    width: 1920,
+                    height: 1080,
+                    fps: 59.8,
+                    video_kbps: 8_500.0,
+                    ..Default::default()
+                },
+            },
+            watchers: 0,
+            network: Some(NetworkStats {
+                rtt_ms: 24,
+                loss_ppm: 0,
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            local_stats_label(&state).as_deref(),
+            Some("1920×1080 · 暂无观众 · 24 ms")
+        );
+
+        state.watchers = 2;
+        assert_eq!(
+            local_stats_label(&state).as_deref(),
+            Some("1920×1080 · 60 FPS · 8.5 Mbps · 24 ms")
+        );
+
+        state.network = None;
+        assert_eq!(
+            local_stats_label(&state).as_deref(),
+            Some("1920×1080 · 60 FPS · 8.5 Mbps")
+        );
     }
 
     #[test]

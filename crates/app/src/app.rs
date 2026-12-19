@@ -128,8 +128,11 @@ pub struct LoopcastApp {
     focus: Option<String>,
     sidebar_collapsed: Option<bool>,
     hovered_stream: Option<String>,
+    over_stream_controls: Option<String>,
     video_controls_until: Option<Instant>,
     volume_open: Option<String>,
+    /// Stream identities whose persistent FPS/resolution stats badge is enabled.
+    stream_stats: HashSet<String>,
     sliders: HashMap<String, VolumeSliders>,
     input_level: f32,
     /// The microphone gate is open: other people hear us right now.
@@ -310,6 +313,20 @@ impl LoopcastApp {
                 }
             }
         }));
+        subscriptions.push(cx.observe_window_activation(window, |this, window, cx| {
+            // Losing focus can leave stale hover flags if Windows does not
+            // deliver a mouse-leave event to the inline stream overlay.
+            if !window.is_window_active() {
+                let had_tile_hover = this.hovered_stream.take().is_some();
+                let had_controls_hover = this.over_stream_controls.take().is_some();
+                if this.focus.is_some() && this.volume_open.is_none() {
+                    this.leave_video_controls(cx);
+                }
+                if (had_tile_hover || had_controls_hover) && this.window_visible {
+                    cx.notify();
+                }
+            }
+        }));
         let weak = cx.entity().downgrade();
         window.on_window_should_close(cx, move |window, cx| {
             weak.update(cx, |this, cx| this.should_close(window, cx))
@@ -322,10 +339,20 @@ impl LoopcastApp {
             let weak = weak.clone();
             cx.defer(move |cx| {
                 let _ = weak.update(cx, |this, cx| {
-                    let before = this.popouts.len();
-                    this.popouts.retain(|_, p| p.handle.window_id() != closed);
+                    let mut closed_stats = Vec::new();
+                    this.popouts.retain(|id, p| {
+                        if p.handle.window_id() == closed {
+                            closed_stats.push((id.clone(), p.view.read(cx).show_stats(cx)));
+                            false
+                        } else {
+                            true
+                        }
+                    });
                     this.lingering.retain(|_, p| p.handle.window_id() != closed);
-                    if this.popouts.len() != before {
+                    if !closed_stats.is_empty() {
+                        for (id, stats) in closed_stats {
+                            this.set_stream_stats(&id, stats, cx);
+                        }
                         this.update_video_sizes(cx);
                         cx.notify();
                     }
@@ -354,8 +381,10 @@ impl LoopcastApp {
             focus: None,
             sidebar_collapsed: None,
             hovered_stream: None,
+            over_stream_controls: None,
             video_controls_until: None,
             volume_open: None,
+            stream_stats: HashSet::new(),
             sliders: HashMap::new(),
             input_level: 0.0,
             transmitting: false,
@@ -480,7 +509,9 @@ impl LoopcastApp {
                     if !this.window_visible {
                         return;
                     }
-                    if this.video_controls_until.is_some_and(|t| t <= Instant::now()) {
+                    let controls_pinned = this.focus.is_some()
+                        && (this.over_stream_controls == this.focus || this.volume_open == this.focus);
+                    if !controls_pinned && this.video_controls_until.is_some_and(|t| t <= Instant::now()) {
                         this.video_controls_until = None;
                         cx.notify();
                     }
@@ -574,7 +605,8 @@ impl LoopcastApp {
         }
         self.close_lingering(identity, cx);
         self.update_video_sizes(cx);
-        let task = open_popout(title, mailbox, local, cx);
+        let initial_stats = self.stream_stats.contains(identity);
+        let task = open_popout(title, mailbox, local, initial_stats, cx);
         let identity = identity.to_owned();
         cx.spawn(async move |this, cx| {
             let result = task.await;
@@ -601,10 +633,34 @@ impl LoopcastApp {
     /// Closes the pop-out of `identity` (also one still showing "直播已结束").
     fn close_popout(&mut self, identity: &str, cx: &mut App) {
         if let Some(p) = self.popouts.remove(identity) {
+            let stats = p.view.read(cx).show_stats(cx);
+            self.set_stream_stats(identity, stats, cx);
             close_window(p.handle, cx);
             self.update_video_sizes(cx);
         }
         self.close_lingering(identity, cx);
+    }
+
+    fn set_stream_stats(&mut self, identity: &str, enabled: bool, cx: &mut App) {
+        if enabled {
+            self.stream_stats.insert(identity.to_owned());
+        } else {
+            self.stream_stats.remove(identity);
+        }
+        // Remote streams display their live resolution & FPS directly in VideoView.
+        // Local streams render encoded ShareStats in stage.rs so grid preview
+        // downscaling never replaces the real stream resolution.
+        if identity != self.state.local_identity
+            && let Some(w) = self.watched.get(identity)
+        {
+            w.view.update(cx, |v, cx| v.set_show_stats(enabled, cx));
+        }
+    }
+
+    fn toggle_stream_stats(&mut self, identity: &str, cx: &mut Context<Self>) {
+        let next = !self.stream_stats.contains(identity);
+        self.set_stream_stats(identity, next, cx);
+        cx.notify();
     }
 
     fn close_lingering(&mut self, identity: &str, cx: &mut App) {
@@ -702,6 +758,11 @@ impl LoopcastApp {
                 self.share_details = false;
                 self.client.set_preview_max_size(None);
                 self.focus = None;
+                self.hovered_stream = None;
+                self.over_stream_controls = None;
+                self.video_controls_until = None;
+                self.volume_open = None;
+                self.stream_stats.clear();
                 self.sidebar_collapsed = None;
                 self.sliders.clear();
                 self.chat.update(cx, |c, cx| c.clear(window, cx));
@@ -777,6 +838,7 @@ impl LoopcastApp {
                     self.close_popout(&identity, cx);
                 }
                 self.watched.remove(&identity);
+                self.stream_stats.remove(&identity);
                 if self.focus.as_deref() == Some(identity.as_str()) {
                     self.focus = None;
                 }
@@ -792,6 +854,7 @@ impl LoopcastApp {
                 let was_live = self.preview.take().is_some();
                 self.client.set_preview_max_size(None);
                 let local_identity = self.state.local_identity.clone();
+                self.stream_stats.remove(&local_identity);
                 // Stopped by us: close the preview pop-out; otherwise let it
                 // say "直播已结束" for a moment.
                 if reason.is_some() {
@@ -822,7 +885,14 @@ impl LoopcastApp {
         if self.hovered_stream.as_ref().is_some_and(|id| !self.is_stream_tile(id)) {
             self.hovered_stream = None;
         }
-        if self.volume_open != self.focus {
+        if self
+            .over_stream_controls
+            .as_ref()
+            .is_some_and(|id| !self.is_stream_tile(id))
+        {
+            self.over_stream_controls = None;
+        }
+        if self.volume_open.as_ref().is_some_and(|id| !self.is_stream_tile(id)) {
             self.volume_open = None;
         }
         if self.focus.is_none() && window.is_fullscreen() {
@@ -921,6 +991,12 @@ impl LoopcastApp {
         let present: std::collections::HashSet<&str> =
             self.state.participants.iter().map(|p| p.identity.as_str()).collect();
         self.sliders.retain(|id, _| present.contains(id.as_str()));
+        let state = &self.state;
+        self.stream_stats.retain(|id| {
+            state
+                .participant(id)
+                .is_some_and(|p| if p.is_local { !state.share.is_off() } else { p.streaming })
+        });
         if let Some(id) = &self.focus
             && !self.is_stream_tile(id)
         {
@@ -1286,6 +1362,7 @@ impl LoopcastApp {
     fn set_focus(&mut self, focus: Option<String>, cx: &mut Context<Self>) {
         if self.focus != focus {
             self.focus = focus;
+            self.over_stream_controls = None;
             self.volume_open = None;
             self.update_video_sizes(cx);
             self.reveal_video_controls(cx);
@@ -1544,7 +1621,14 @@ impl LoopcastApp {
         if self.video_controls_until.is_none() {
             cx.notify();
         }
-        self.video_controls_until = Some(Instant::now() + Duration::from_millis(2300));
+        self.video_controls_until = Some(Instant::now() + Duration::from_millis(2500));
+    }
+
+    fn leave_video_controls(&mut self, cx: &mut Context<Self>) {
+        if self.video_controls_until.is_some() {
+            self.video_controls_until = Some(Instant::now() + Duration::from_millis(150));
+            cx.notify();
+        }
     }
 
     fn toggle_video_fullscreen(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -1556,14 +1640,22 @@ impl LoopcastApp {
 
     fn on_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(id) = self.focus.clone()
-            && (ev.keystroke.key == "f11" || (ev.keystroke.key == "escape" && window.is_fullscreen()))
+            && ev.keystroke.modifiers == Modifiers::default()
             && !self.popouts.contains_key(&id)
         {
-            if !ev.is_held {
-                self.toggle_video_fullscreen(&id, window, cx);
+            let toggle = match ev.keystroke.key.as_str() {
+                "f11" => true,
+                "f" => self.focus_handle.is_focused(window),
+                "escape" => window.is_fullscreen(),
+                _ => false,
+            };
+            if toggle {
+                if !ev.is_held {
+                    self.toggle_video_fullscreen(&id, window, cx);
+                }
+                cx.stop_propagation();
+                return;
             }
-            cx.stop_propagation();
-            return;
         }
         if ev.keystroke.key != "escape" {
             return;

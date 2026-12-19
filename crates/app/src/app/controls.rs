@@ -15,7 +15,7 @@ use loopcast_core::settings::VoiceMode;
 
 use super::LoopcastApp;
 use super::sidebar::SIDEBAR_W;
-use super::widgets::{avatar, speaking_color, with_hotkey};
+use super::widgets::{avatar, network_quality_label, signal_bars, speaking_color, with_hotkey};
 
 const BAR_H: f32 = 64.;
 /// Narrower than this: icon-only buttons, narrower chat.
@@ -255,6 +255,29 @@ impl LoopcastApp {
                         "实际发送",
                         format!("{:.1} FPS · {:.1} Mbps", stats.fps, stats.video_kbps / 1000.),
                     ))
+                    .when_some(state.network, |d, net| {
+                        let label = network_quality_label(net.signal_level());
+                        let detail = format!(
+                            "{label} · {} ms · 丢包 {:.1}%",
+                            net.rtt_ms,
+                            net.loss_ppm as f64 / 10_000.0
+                        );
+                        d.child(
+                            h_flex()
+                                .gap_3()
+                                .items_center()
+                                .justify_between()
+                                .child(div().flex_none().text_color(t.muted_foreground).child("当前网络"))
+                                .child(
+                                    h_flex()
+                                        .min_w_0()
+                                        .gap_1p5()
+                                        .items_center()
+                                        .child(signal_bars(net, false, cx))
+                                        .child(detail),
+                                ),
+                        )
+                    })
                     .child(row("设备声音", audio.to_owned()))
                     .child(
                         Button::new("encoding-details")

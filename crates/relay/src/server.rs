@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 use log::{debug, info};
-use loopcast_proto::link::{Budget, Counters, LinkSample};
+use loopcast_proto::link::{Budget, Counters, LinkHealthTracker, LinkSample, NetworkStats};
 use loopcast_proto::scheduler::deduct_fec_budget;
 use loopcast_proto::video_dgram::{
     LINK_FB_DATAGRAM_MAGIC, LinkFeedbackDatagram, NACK_DATAGRAM_MAGIC, NackDatagram, VIDEO_DATAGRAM_MAGIC,
@@ -63,6 +63,9 @@ const OVERFLOW_PLI_COOLDOWN_MULTI: Duration = Duration::from_millis(450);
 /// and pushes aggregated downlink bitrate feedback to active streamers.
 const FEEDBACK_SAMPLE_INTERVAL: Duration = Duration::from_millis(250);
 
+/// Sample and (when changed) broadcast per-peer signal quality every 8 feedback ticks (2 s).
+const PEER_HEALTH_TICKS: u32 = 8;
+
 /// Bounded per-peer control outbound queue.
 const CONTROL_QUEUE: usize = 128;
 
@@ -106,6 +109,7 @@ struct PeerHandle {
     conn: Connection,
     control_tx: mpsc::Sender<ServerMsg>,
     link: LinkSample,
+    health: LinkHealthTracker,
     video: Arc<ViewerVideoHandle>,
     share_cache: Arc<Mutex<RelayShareCache>>,
 }
@@ -348,10 +352,40 @@ fn aggregate(sid: u32, mut budgets: Vec<(u32, Budget)>, slow: &mut HashMap<(u32,
 async fn drive_congestion_feedback(state: Arc<RelayState>) {
     let mut ticker = tokio::time::interval(FEEDBACK_SAMPLE_INTERVAL);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut health_tick: u32 = 0;
     loop {
         ticker.tick().await;
+        health_tick += 1;
+        let sample_health = if health_tick >= PEER_HEALTH_TICKS {
+            health_tick = 0;
+            true
+        } else {
+            false
+        };
         let now = Instant::now();
         for room in state.rooms.lock().values_mut() {
+            if sample_health {
+                let mut changed: Vec<(u32, PeerSnapshot)> = Vec::new();
+                for (&pid, peer) in &mut room.peers {
+                    let st = peer.conn.stats();
+                    let next = peer
+                        .health
+                        .sample(st.path.sent_packets, st.path.lost_packets, st.path.rtt);
+                    let prev = peer.snapshot.network_stats();
+                    if NetworkStats::changed_significantly(prev, next) {
+                        peer.snapshot.rtt_ms = Some(next.rtt_ms);
+                        peer.snapshot.loss_ppm = Some(next.loss_ppm);
+                        changed.push((pid, peer.snapshot.clone()));
+                    }
+                }
+                for (pid, snap) in changed {
+                    for (&other_id, other) in &room.peers {
+                        if other_id != pid {
+                            other.control(ServerMsg::PeerUpdated(snap.clone()));
+                        }
+                    }
+                }
+            }
             let mut overflow_pairs: Vec<(u32, u32)> = Vec::new();
             let samples = viewer_budgets(&room.watchers, |vid| {
                 let viewer = room.peers.get_mut(&vid)?;
@@ -626,6 +660,8 @@ async fn handle_connection(conn: Connection, state: Arc<RelayState>) -> Result<(
     };
 
     let peer_id = state.next_peer_id.fetch_add(1, Ordering::Relaxed);
+    let init_stats = conn.stats();
+    let init_rtt_ms = init_stats.path.rtt.as_millis().min(u32::MAX as u128) as u32;
     let snapshot = PeerSnapshot {
         peer_id,
         display_name,
@@ -638,6 +674,8 @@ async fn handle_connection(conn: Connection, state: Arc<RelayState>) -> Result<(
         active_codec: None,
         encode_codecs,
         decode_codecs: decode_codecs.clone(),
+        rtt_ms: Some(init_rtt_ms),
+        loss_ppm: Some(0),
     };
 
     let (control_tx, mut control_rx) = mpsc::channel::<ServerMsg>(CONTROL_QUEUE);
@@ -672,6 +710,7 @@ async fn handle_connection(conn: Connection, state: Arc<RelayState>) -> Result<(
                     conn: conn.clone(),
                     control_tx: control_tx.clone(),
                     link: LinkSample::default(),
+                    health: LinkHealthTracker::new(init_stats.path.sent_packets, init_stats.path.lost_packets),
                     video: video_handle.clone(),
                     share_cache: share_cache.clone(),
                 },

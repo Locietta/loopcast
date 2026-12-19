@@ -1,6 +1,112 @@
 //! Shared uplink and relay downlink sampling. Counters are per QUIC connection.
 use std::time::{Duration, Instant};
 
+use serde::{Deserialize, Serialize};
+
+/// Compact network quality snapshot for UI display (signal bars + tooltip).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct NetworkStats {
+    pub rtt_ms: u32,
+    pub loss_ppm: u32,
+}
+
+/// 4-step signal quality classification for voice & screen sharing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignalLevel {
+    /// 4 bars: RTT <= 60 ms and loss <= 1%.
+    Excellent,
+    /// 3 bars: RTT <= 120 ms and loss <= 3%.
+    Good,
+    /// 2 bars: RTT <= 220 ms and loss <= 8%.
+    Fair,
+    /// 1 bar: RTT > 220 ms or loss > 8%.
+    Poor,
+}
+
+impl NetworkStats {
+    pub fn signal_level(self) -> SignalLevel {
+        if self.rtt_ms <= 60 && self.loss_ppm <= 10_000 {
+            SignalLevel::Excellent
+        } else if self.rtt_ms <= 120 && self.loss_ppm <= 30_000 {
+            SignalLevel::Good
+        } else if self.rtt_ms <= 220 && self.loss_ppm <= 80_000 {
+            SignalLevel::Fair
+        } else {
+            SignalLevel::Poor
+        }
+    }
+
+    pub fn bars(self) -> u8 {
+        match self.signal_level() {
+            SignalLevel::Excellent => 4,
+            SignalLevel::Good => 3,
+            SignalLevel::Fair => 2,
+            SignalLevel::Poor => 1,
+        }
+    }
+
+    /// Returns `true` when the change from `prev` is large enough to warrant
+    /// broadcasting a peer network update across the room.
+    pub fn changed_significantly(prev: Option<Self>, next: Self) -> bool {
+        match prev {
+            None => true,
+            Some(old) => {
+                old.signal_level() != next.signal_level()
+                    || old.rtt_ms.abs_diff(next.rtt_ms) >= 15
+                    || old.loss_ppm.abs_diff(next.loss_ppm) >= 10_000
+            }
+        }
+    }
+}
+
+/// Smooth per-connection RTT and packet-loss sampler for user-facing signal bars.
+#[derive(Debug, Default)]
+pub struct LinkHealthTracker {
+    prev_sent: u64,
+    prev_lost: u64,
+    loss_ewma: f64,
+    initialized: bool,
+}
+
+impl LinkHealthTracker {
+    pub fn new(sent: u64, lost: u64) -> Self {
+        Self {
+            prev_sent: sent,
+            prev_lost: lost,
+            loss_ewma: 0.0,
+            initialized: true,
+        }
+    }
+
+    pub fn sample(&mut self, sent: u64, lost: u64, rtt: Duration) -> NetworkStats {
+        let rtt_ms = rtt.as_millis().min(u32::MAX as u128) as u32;
+        if !self.initialized {
+            self.prev_sent = sent;
+            self.prev_lost = lost;
+            self.loss_ewma = 0.0;
+            self.initialized = true;
+            return NetworkStats { rtt_ms, loss_ppm: 0 };
+        }
+        let d_sent = sent.saturating_sub(self.prev_sent);
+        let d_lost = lost.saturating_sub(self.prev_lost);
+        self.prev_sent = sent;
+        self.prev_lost = lost;
+        if d_sent > 0 {
+            let inst = (d_lost as f64 / d_sent as f64).clamp(0.0, 1.0);
+            let alpha = (d_sent as f64 / (d_sent as f64 + 20.0)).clamp(0.15, 0.50);
+            self.loss_ewma = self.loss_ewma * (1.0 - alpha) + inst * alpha;
+        } else {
+            // Decay stale loss when the connection is quiet between voice bursts.
+            self.loss_ewma *= 0.7;
+            if self.loss_ewma < 0.0005 {
+                self.loss_ewma = 0.0;
+            }
+        }
+        let loss_ppm = (self.loss_ewma * 1_000_000.0).round().clamp(0.0, 1_000_000.0) as u32;
+        NetworkStats { rtt_ms, loss_ppm }
+    }
+}
+
 /// Upper bound on reported link capacity budget (250 Mbps).
 const MAX_BUDGET_BPS: f64 = 250_000_000.0;
 
@@ -536,5 +642,92 @@ mod tests {
         c.bytes += 240_000;
         link.update(c, 400_000, Some(40_000_000), Duration::from_millis(25), Duration::ZERO);
         assert!(!link.is_queueing_congested());
+    }
+
+    #[test]
+    fn signal_levels_and_change_thresholds() {
+        let excellent = NetworkStats {
+            rtt_ms: 28,
+            loss_ppm: 5_000,
+        };
+        assert_eq!(excellent.signal_level(), SignalLevel::Excellent);
+        assert_eq!(excellent.bars(), 4);
+
+        let good_by_rtt = NetworkStats {
+            rtt_ms: 95,
+            loss_ppm: 0,
+        };
+        assert_eq!(good_by_rtt.signal_level(), SignalLevel::Good);
+        assert_eq!(good_by_rtt.bars(), 3);
+
+        let good_by_loss = NetworkStats {
+            rtt_ms: 20,
+            loss_ppm: 25_000,
+        };
+        assert_eq!(good_by_loss.signal_level(), SignalLevel::Good);
+
+        let fair = NetworkStats {
+            rtt_ms: 180,
+            loss_ppm: 50_000,
+        };
+        assert_eq!(fair.signal_level(), SignalLevel::Fair);
+        assert_eq!(fair.bars(), 2);
+
+        let poor_by_rtt = NetworkStats {
+            rtt_ms: 260,
+            loss_ppm: 0,
+        };
+        assert_eq!(poor_by_rtt.signal_level(), SignalLevel::Poor);
+        assert_eq!(poor_by_rtt.bars(), 1);
+
+        let poor_by_loss = NetworkStats {
+            rtt_ms: 30,
+            loss_ppm: 100_000,
+        };
+        assert_eq!(poor_by_loss.signal_level(), SignalLevel::Poor);
+
+        // First reading always triggers; tiny jitter within the same level does not.
+        assert!(NetworkStats::changed_significantly(None, excellent));
+        assert!(!NetworkStats::changed_significantly(
+            Some(excellent),
+            NetworkStats {
+                rtt_ms: 35,
+                loss_ppm: 8_000,
+            }
+        ));
+        // Crossing signal tier or >=15 ms RTT shift triggers.
+        assert!(NetworkStats::changed_significantly(
+            Some(excellent),
+            NetworkStats {
+                rtt_ms: 45,
+                loss_ppm: 5_000,
+            }
+        ));
+        assert!(NetworkStats::changed_significantly(Some(excellent), good_by_loss));
+    }
+
+    #[test]
+    fn link_health_tracker_smooths_loss_and_decays_when_idle() {
+        let mut tracker = LinkHealthTracker::default();
+        let first = tracker.sample(100, 10, Duration::from_millis(32));
+        assert_eq!(
+            first,
+            NetworkStats {
+                rtt_ms: 32,
+                loss_ppm: 0,
+            }
+        );
+
+        // 10% loss over 100 packets raises EWMA smoothly.
+        let s1 = tracker.sample(200, 20, Duration::from_millis(40));
+        assert_eq!(s1.rtt_ms, 40);
+        assert!(s1.loss_ppm >= 40_000 && s1.loss_ppm <= 60_000);
+
+        // Quiet idle intervals decay stale loss toward zero.
+        let mut last = s1;
+        for _ in 0..20 {
+            last = tracker.sample(200, 20, Duration::from_millis(30));
+        }
+        assert_eq!(last.loss_ppm, 0);
     }
 }
