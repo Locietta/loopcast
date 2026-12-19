@@ -572,15 +572,19 @@ impl NetemLink {
     pub fn stats(&self) -> (DirectionSnapshot, DirectionSnapshot) {
         (self.c2r_stats.snapshot(), self.r2c_stats.snapshot())
     }
-}
 
-impl Drop for NetemLink {
-    fn drop(&mut self) {
+    pub fn shutdown(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         self.queue.1.notify_all();
         for t in self.threads.drain(..) {
             let _ = t.join();
         }
+    }
+}
+
+impl Drop for NetemLink {
+    fn drop(&mut self) {
+        self.shutdown();
     }
 }
 
@@ -682,7 +686,7 @@ mod tests {
             }
         });
 
-        let link = NetemLink::spawn(echo_addr, LinkConfig::wan(30, 0, 0.0, 0), 123)?;
+        let mut link = NetemLink::spawn(echo_addr, LinkConfig::wan(30, 0, 0.0, 0), 123)?;
         let client = UdpSocket::bind("127.0.0.1:0")?;
         client.set_read_timeout(Some(Duration::from_secs(2)))?;
         let t0 = Instant::now();
@@ -695,10 +699,12 @@ mod tests {
             rtt >= Duration::from_millis(25) && rtt < Duration::from_secs(1),
             "expected >=25ms RTT (30ms configured), got {rtt:?}"
         );
+        // Join the pacer thread before reading stats so the post-send_to
+        // atomic increment is guaranteed visible on loaded CI runners.
+        link.shutdown();
         let (c2r, r2c) = link.stats();
         assert_eq!(c2r.out_packets, 1);
         assert_eq!(r2c.out_packets, 1);
-        drop(link);
         let _ = echo_thread.join();
         Ok(())
     }
