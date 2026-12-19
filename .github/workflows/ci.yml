@@ -15,7 +15,6 @@ jobs:
     env:
       CARGO_INCREMENTAL: '0'
       CARGO_PROFILE_DEV_DEBUG: '0'
-      FORGE_HOME: ${{ runner.temp }}\.forge
       FORGE_EXPERIMENTAL_WINDOWS: '1'
       FORGE_NO_LLVM_FALLBACK: '1'
     steps:
@@ -23,12 +22,14 @@ jobs:
       - name: Install Forge and matching stable Rust toolchain
         id: forge
         run: |
-          $paths = @($env:GITHUB_WORKSPACE, $env:FORGE_HOME, (Join-Path $HOME '.cargo'))
+          $forgeHome = Join-Path $env:RUNNER_TEMP '.forge'
+          $env:FORGE_HOME = $forgeHome
+          "FORGE_HOME=$forgeHome" >> $env:GITHUB_ENV
+          $paths = @($env:GITHUB_WORKSPACE, $forgeHome, (Join-Path $HOME '.cargo'))
           if ($env:CARGO_HOME) { $paths += $env:CARGO_HOME }
           Add-MpPreference -ExclusionPath ($paths | Select-Object -Unique)
           $script = Invoke-RestMethod 'https://raw.githubusercontent.com/0xtlt/forge/main/install.ps1'
           & ([scriptblock]::Create($script)) -Version latest
-          $forgeHome = $env:FORGE_HOME
           $forgeBin = Join-Path $forgeHome 'bin'
           $forgeBin >> $env:GITHUB_PATH
           $env:PATH = "$forgeBin;$env:PATH"
@@ -71,7 +72,6 @@ jobs:
       cancel-in-progress: true
     env:
       CARGO_INCREMENTAL: '0'
-      FORGE_HOME: ${{ runner.temp }}\.forge
       FORGE_EXPERIMENTAL_WINDOWS: '1'
       FORGE_NO_LLVM_FALLBACK: '1'
     steps:
@@ -81,12 +81,14 @@ jobs:
       - name: Install Forge and matching stable Rust toolchain
         id: forge
         run: |
-          $paths = @($env:GITHUB_WORKSPACE, $env:FORGE_HOME, (Join-Path $HOME '.cargo'))
+          $forgeHome = Join-Path $env:RUNNER_TEMP '.forge'
+          $env:FORGE_HOME = $forgeHome
+          "FORGE_HOME=$forgeHome" >> $env:GITHUB_ENV
+          $paths = @($env:GITHUB_WORKSPACE, $forgeHome, (Join-Path $HOME '.cargo'))
           if ($env:CARGO_HOME) { $paths += $env:CARGO_HOME }
           Add-MpPreference -ExclusionPath ($paths | Select-Object -Unique)
           $script = Invoke-RestMethod 'https://raw.githubusercontent.com/0xtlt/forge/main/install.ps1'
           & ([scriptblock]::Create($script)) -Version latest
-          $forgeHome = $env:FORGE_HOME
           $forgeBin = Join-Path $forgeHome 'bin'
           $forgeBin >> $env:GITHUB_PATH
           $env:PATH = "$forgeBin;$env:PATH"
