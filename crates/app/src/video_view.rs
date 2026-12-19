@@ -414,6 +414,11 @@ impl VideoView {
         self.info
     }
 
+    #[cfg(test)]
+    pub(crate) fn direct_visible(&self) -> bool {
+        self.direct.as_ref().is_some_and(|d| d.visible.get())
+    }
+
     /// Physical pixel size the video occupies after letterboxing (or the whole
     /// view before the first frame); `None` before the first layout. Feed it to
     /// `RemoteVideo::set_max_size` for small tiles.

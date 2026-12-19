@@ -47,17 +47,23 @@ impl Popout {
 impl Render for Popout {
     fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         let layer = StyleRefinement::default().absolute().size_full();
-        div()
-            .relative()
+        let controls = div()
+            .absolute()
             .size_full()
-            // GPUI reuses mouse listeners but drops native control hitboxes
-            // when replaying cached paint. Register drag on every video frame.
+            // Register Drag on the deferred overlay above VideoView's native
+            // DirectComposition surface (which blocks hit-testing into the base
+            // layer) and outside Controls' cached subtree so cached paint replay
+            // never drops the window-control hitbox.
             .when(!window.is_fullscreen(), |d| {
                 d.window_control_area(WindowControlArea::Drag)
             })
+            .child(self.controls.clone().cached(layer));
+        div()
+            .relative()
+            .size_full()
             // Recompute the physical video rectangle on DPI-only changes too.
             .child(div().absolute().size_full().child(self.video.clone()))
-            .child(deferred(self.controls.clone().cached(layer)).with_priority(0))
+            .child(deferred(controls).with_priority(0))
     }
 }
 
@@ -480,7 +486,8 @@ impl Render for Controls {
 
 #[cfg(test)]
 mod tests {
-    use super::open;
+    use super::{Controls, Popout, fitted_size, open};
+    use gpui_kit::{AppContext, Bounds, TitlebarOptions, WindowBounds, WindowKind, WindowOptions, px, size};
     use loopcast_core::view::{FrameMailbox, VideoFrame};
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
@@ -488,11 +495,11 @@ mod tests {
     use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
     use windows::Win32::Graphics::Gdi::ClientToScreen;
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetClientRect, HTCAPTION, HTCLIENT, HTTOP, SendMessageW, WM_MOUSEMOVE, WM_NCHITTEST,
+        GetClientRect, HTCAPTION, HTCLIENT, HTTOP, SendMessageW, WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT,
     };
 
     // Exercise GPUI's last rendered hitboxes without moving the user's pointer.
-    fn check_drag_regions(handle: isize, scale: f32) -> anyhow::Result<()> {
+    fn check_drag_regions(handle: isize, scale: f32, buttons_visible: bool) -> anyhow::Result<()> {
         let h = HWND(handle as _);
         let packed = |x: i32, y: i32| Some(LPARAM(((x & 0xffff) | (y << 16)) as isize));
         let mut rect = RECT::default();
@@ -502,9 +509,10 @@ mod tests {
             GetClientRect(h, &mut rect)?;
             ClientToScreen(h, &mut origin).ok()?;
             let inset = (28. * scale) as i32;
+            let corner_expected = if buttons_visible { HTCLIENT } else { HTCAPTION };
             for (x, y, expected) in [
                 (rect.right / 2, rect.bottom / 2, HTCAPTION),
-                (rect.right - inset, inset, HTCLIENT),
+                (rect.right - inset, inset, corner_expected),
                 (rect.right / 2, 1, HTTOP),
             ] {
                 SendMessageW(h, WM_MOUSEMOVE, None, packed(x, y));
@@ -517,6 +525,105 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a Windows desktop with DirectComposition"]
+    fn direct_composition_popout_keeps_drag_regions() {
+        let (sent, result) = mpsc::channel();
+        gpui_kit::application()
+            .with_assets(crate::assets::AppAssets)
+            .run(move |cx| {
+                gpui_kit::init(cx);
+                let mailbox = FrameMailbox::new_gpu_capable();
+                let source = mailbox.clone();
+                let content = fitted_size((16, 9), 640., size(px(1280.), px(720.)));
+                let options = WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, content, cx))),
+                    kind: WindowKind::Normal,
+                    titlebar: Some(TitlebarOptions {
+                        title: Some("DComp 拖拽测试".into()),
+                        appears_transparent: true,
+                        ..Default::default()
+                    }),
+                    window_min_size: Some(size(px(super::MIN_CLIENT.0 as f32), px(super::MIN_CLIENT.1 as f32))),
+                    inactive_frame_interval: None,
+                    is_resizable: true,
+                    focus: false,
+                    show: false,
+                    ..Default::default()
+                };
+                let opened = gpui_kit::open_window(options, cx, move |window, cx| {
+                    let video = cx.new(|cx| super::VideoView::new(source, window, cx));
+                    let controls =
+                        cx.new(|cx| Controls::new("DComp 拖拽测试".into(), false, (16, 9), video.clone(), window, cx));
+                    cx.new(|_| Popout { video, controls })
+                });
+                cx.spawn(async move |cx| {
+                    let outcome: anyhow::Result<()> = async {
+                        let (window, view) = opened.await?;
+                        anyhow::ensure!(
+                            mailbox.active_direct_surface().is_some(),
+                            "DirectComposition surface did not attach"
+                        );
+                        view.update(cx, |p, cx| {
+                            p.controls.update(cx, |controls, cx| {
+                                controls.timer = None;
+                                controls.keep_controls = true;
+                                controls.visible = true;
+                                cx.notify();
+                            });
+                        });
+                        // Push GPU frames so DirectComposition becomes visible over the full client area.
+                        let (hwnd, scale) = window.update(cx, |_, window, _| {
+                            (super::win32::window_hwnd(window).unwrap(), window.scale_factor())
+                        })?;
+                        let paint = || unsafe {
+                            // Hidden windows (`show: false`) do not receive OS WM_PAINT ticks.
+                            SendMessageW(HWND(hwnd as _), WM_PAINT, None, None);
+                        };
+                        for i in 0..4i64 {
+                            mailbox.push_gpu_frame(640, 360, i * 16_667);
+                            cx.background_executor().timer(Duration::from_millis(50)).await;
+                            paint();
+                        }
+                        let video = view.read_with(cx, |p, _| p.video().clone());
+                        anyhow::ensure!(
+                            video.read_with(cx, |v, _| v.direct_visible()),
+                            "DirectComposition visual was not shown over client area"
+                        );
+                        check_drag_regions(hwnd, scale, true)?;
+                        // Repaint only VideoView (leaving Controls cached) and verify Drag stays active.
+                        video.update(cx, |v, cx| v.set_show_stats(true, cx));
+                        mailbox.push_gpu_frame(640, 360, 100_000);
+                        cx.background_executor().timer(Duration::from_millis(30)).await;
+                        paint();
+                        check_drag_regions(hwnd, scale, true)?;
+                        // Dragging must also keep working after the hover toolbar hides.
+                        view.update(cx, |p, cx| {
+                            p.controls.update(cx, |controls, cx| {
+                                controls.keep_controls = false;
+                                controls.visible = false;
+                                cx.notify();
+                            });
+                        });
+                        cx.background_executor().timer(Duration::from_millis(30)).await;
+                        paint();
+                        check_drag_regions(hwnd, scale, false)?;
+                        Ok(())
+                    }
+                    .await;
+                    let _ = sent.send(outcome);
+                    cx.update(|cx| {
+                        for handle in cx.windows() {
+                            let _ = handle.update(cx, |_, window, _| window.remove_window());
+                        }
+                        cx.quit();
+                    });
+                })
+                .detach();
+            });
+        result.recv().unwrap().unwrap();
     }
 
     #[test]
@@ -578,7 +685,7 @@ mod tests {
                         let (hwnd, scale) = window.update(cx, |_, window, _| {
                             (super::win32::window_hwnd(window).unwrap(), window.scale_factor())
                         })?;
-                        check_drag_regions(hwnd, scale)?;
+                        check_drag_regions(hwnd, scale, true)?;
                         // Exercise native activation and deactivation during video playback.
                         // Only this test window receives messages. Do not move the user's focus.
                         use windows::Win32::Foundation::WPARAM;
@@ -596,7 +703,7 @@ mod tests {
                             }
                             cx.background_executor().timer(Duration::from_millis(17)).await;
                         }
-                        check_drag_regions(hwnd, scale)?;
+                        check_drag_regions(hwnd, scale, true)?;
                         anyhow::ensure!(
                             video.read_with(cx, |v, _| v.info().has_frame),
                             "video lost after activation"
