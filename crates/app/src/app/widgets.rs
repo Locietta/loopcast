@@ -125,7 +125,8 @@ pub fn network_summary(stats: NetworkStats) -> String {
     }
 }
 
-/// Crisp 4-bar signal indicator (bar count + semantic color).
+/// Crisp 4-bar signal indicator (bar count + semantic color) using integer
+/// pixel dimensions so bars stay sharp at 100% and 150% DPI scaling.
 pub fn signal_bars(stats: NetworkStats, on_dark: bool, cx: &App) -> Div {
     let level = stats.signal_level();
     let active = network_color(level, cx);
@@ -135,13 +136,13 @@ pub fn signal_bars(stats: NetworkStats, on_dark: bool, cx: &App) -> Div {
         cx.theme().muted_foreground.opacity(0.28)
     };
     let bars = stats.bars();
-    let heights = [3.5_f32, 6.0, 8.5, 11.0];
-    let mut row = h_flex().flex_none().items_end().gap(px(1.5)).h(px(12.));
+    let heights = [3.0_f32, 6.0, 9.0, 12.0];
+    let mut row = h_flex().flex_none().items_end().gap(px(2.)).h(px(12.));
     for (idx, h) in heights.into_iter().enumerate() {
         let lit = (idx as u8) < bars;
         row = row.child(
             div()
-                .w(px(2.5))
+                .w(px(2.))
                 .h(px(h))
                 .rounded(px(1.))
                 .bg(if lit { active } else { inactive }),

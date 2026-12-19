@@ -727,6 +727,73 @@ fn render_image(frame: Arc<VideoFrame>) -> Option<Arc<RenderImage>> {
     Some(Arc::new(RenderImage::new([Frame::new(image)])))
 }
 
+/// Like `gpui::deferred`, but preserves the ancestor `ContentMask` (such as
+/// `#grid`'s `overflow_y_scroll` clip) so deferred overlays above native
+/// DirectComposition visuals cannot paint or intercept clicks outside their
+/// scroll viewport.
+pub(crate) fn clipped_deferred(child: impl IntoElement, priority: usize) -> ClippedDeferred {
+    ClippedDeferred {
+        child: Some(child.into_any_element()),
+        priority,
+    }
+}
+
+pub(crate) struct ClippedDeferred {
+    child: Option<AnyElement>,
+    priority: usize,
+}
+
+impl Element for ClippedDeferred {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        let layout_id = self.child.as_mut().unwrap().request_layout(window, cx);
+        (layout_id, ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        _cx: &mut App,
+    ) {
+        let child = self.child.take().unwrap();
+        let element_offset = window.element_offset();
+        let content_mask = window.content_mask();
+        window.defer_draw(child, element_offset, self.priority, Some(content_mask));
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        _prepaint: &mut Self::PrepaintState,
+        _window: &mut Window,
+        _cx: &mut App,
+    ) {
+    }
+}
+
 fn tag(text: impl IntoElement) -> Div {
     div()
         .absolute()
@@ -789,11 +856,15 @@ impl Render for VideoView {
             .when(self.overlay.is_none(), |d| {
                 d.when_some(self.label.clone(), |d, l| d.child(tag(l).left_2().bottom_2()))
                     .when(self.show_stats && info.has_frame, |d| {
-                        d.child(
-                            tag(format!("{}×{} · {:.0} FPS", info.width, info.height, info.fps))
-                                .right_2()
-                                .bottom_2(),
-                        )
+                        // Place inline stage stats at top-left (clear of the
+                        // bottom-left tile caption) and pop-out stats at
+                        // bottom-right (clear of the pop-out top header bar).
+                        let badge = tag(format!("{}×{} · {:.0} FPS", info.width, info.height, info.fps));
+                        d.child(if self.rounded {
+                            badge.top_2().left_2()
+                        } else {
+                            badge.right_2().bottom_2()
+                        })
                     })
             });
 
@@ -841,7 +912,7 @@ impl Render for VideoView {
             )
             .child(video_content)
             .child(if has_direct {
-                deferred(hud).with_priority(0).into_any_element()
+                clipped_deferred(hud, 0).into_any_element()
             } else {
                 hud.into_any_element()
             })

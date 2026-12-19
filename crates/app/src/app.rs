@@ -320,7 +320,7 @@ impl LoopcastApp {
                 let had_tile_hover = this.hovered_stream.take().is_some();
                 let had_controls_hover = this.over_stream_controls.take().is_some();
                 if this.focus.is_some() && this.volume_open.is_none() {
-                    this.leave_video_controls(cx);
+                    this.leave_video_controls();
                 }
                 if (had_tile_hover || had_controls_hover) && this.window_visible {
                     cx.notify();
@@ -839,6 +839,15 @@ impl LoopcastApp {
                 }
                 self.watched.remove(&identity);
                 self.stream_stats.remove(&identity);
+                if self.hovered_stream.as_deref() == Some(identity.as_str()) {
+                    self.hovered_stream = None;
+                }
+                if self.over_stream_controls.as_deref() == Some(identity.as_str()) {
+                    self.over_stream_controls = None;
+                }
+                if self.volume_open.as_deref() == Some(identity.as_str()) {
+                    self.volume_open = None;
+                }
                 if self.focus.as_deref() == Some(identity.as_str()) {
                     self.focus = None;
                 }
@@ -854,13 +863,21 @@ impl LoopcastApp {
                 let was_live = self.preview.take().is_some();
                 self.client.set_preview_max_size(None);
                 let local_identity = self.state.local_identity.clone();
-                self.stream_stats.remove(&local_identity);
                 // Stopped by us: close the preview pop-out; otherwise let it
                 // say "直播已结束" for a moment.
                 if reason.is_some() {
                     self.end_popout(&local_identity, cx);
                 } else {
                     self.close_popout(&local_identity, cx);
+                }
+                // Remove after `close_popout` so closing a pop-out that had
+                // stats enabled cannot re-insert `local_identity` for the next share.
+                self.stream_stats.remove(&local_identity);
+                if self.hovered_stream.as_deref() == Some(local_identity.as_str()) {
+                    self.hovered_stream = None;
+                }
+                if self.over_stream_controls.as_deref() == Some(local_identity.as_str()) {
+                    self.over_stream_controls = None;
                 }
                 if self.focus.as_deref() == Some(local_identity.as_str()) {
                     self.focus = None;
@@ -898,7 +915,9 @@ impl LoopcastApp {
         if self.focus.is_none() && window.is_fullscreen() {
             window.toggle_fullscreen();
         }
-        cx.notify();
+        if self.window_visible {
+            cx.notify();
+        }
     }
 
     /// Toasts for changes the user did not cause: back online. (A watched
@@ -1365,7 +1384,11 @@ impl LoopcastApp {
             self.over_stream_controls = None;
             self.volume_open = None;
             self.update_video_sizes(cx);
-            self.reveal_video_controls(cx);
+            if self.focus.is_some() {
+                self.reveal_video_controls(cx);
+            } else {
+                self.video_controls_until = None;
+            }
             cx.notify();
         }
     }
@@ -1624,10 +1647,9 @@ impl LoopcastApp {
         self.video_controls_until = Some(Instant::now() + Duration::from_millis(2500));
     }
 
-    fn leave_video_controls(&mut self, cx: &mut Context<Self>) {
+    fn leave_video_controls(&mut self) {
         if self.video_controls_until.is_some() {
             self.video_controls_until = Some(Instant::now() + Duration::from_millis(150));
-            cx.notify();
         }
     }
 

@@ -74,23 +74,34 @@ impl LoopcastApp {
                 .text_xs()
                 .text_color(t.warning)
                 .child(div().size(px(7.)).rounded_full().bg(t.warning))
-                .child("正在重新连接…"),
+                .child("正在重新连接…")
+                .into_any_element(),
             _ => match s.network {
                 Some(net) => {
                     let color = network_color(net.signal_level(), cx);
-                    let label = if net.loss_ppm >= 10_000 {
+                    let tip = SharedString::from(super::widgets::network_summary(net));
+                    let label = if net.loss_ppm >= 1_000 {
                         format!("{} ms · 丢包 {:.1}%", net.rtt_ms, net.loss_ppm as f64 / 10_000.0)
                     } else {
                         format!("{} ms", net.rtt_ms)
                     };
-                    h_flex()
+                    div()
+                        .id("title-bar-network")
                         .flex_none()
-                        .gap_1p5()
-                        .items_center()
-                        .text_xs()
-                        .text_color(color)
-                        .child(signal_bars(net, false, cx))
-                        .child(label)
+                        .tooltip(move |window, cx| {
+                            gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+                        })
+                        .child(
+                            h_flex()
+                                .flex_none()
+                                .gap_1p5()
+                                .items_center()
+                                .text_xs()
+                                .text_color(color)
+                                .child(signal_bars(net, false, cx))
+                                .child(label),
+                        )
+                        .into_any_element()
                 }
                 None => h_flex()
                     .flex_none()
@@ -99,7 +110,8 @@ impl LoopcastApp {
                     .text_xs()
                     .text_color(t.success)
                     .child(div().size(px(7.)).rounded_full().bg(t.success))
-                    .child("QUIC 中继"),
+                    .child("QUIC 中继")
+                    .into_any_element(),
             },
         });
         let sharing = !s.share.is_off();

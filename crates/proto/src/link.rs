@@ -46,14 +46,18 @@ impl NetworkStats {
     }
 
     /// Returns `true` when the change from `prev` is large enough to warrant
-    /// broadcasting a peer network update across the room.
+    /// broadcasting a peer network update across the room or redrawing the UI.
+    /// Applies a small deadband around tier boundaries so `60 <-> 61 ms` jitter
+    /// cannot oscillate indefinitely, while always reporting clean recovery to 0% loss.
     pub fn changed_significantly(prev: Option<Self>, next: Self) -> bool {
         match prev {
             None => true,
             Some(old) => {
-                old.signal_level() != next.signal_level()
-                    || old.rtt_ms.abs_diff(next.rtt_ms) >= 15
-                    || old.loss_ppm.abs_diff(next.loss_ppm) >= 10_000
+                let rtt_diff = old.rtt_ms.abs_diff(next.rtt_ms);
+                let loss_diff = old.loss_ppm.abs_diff(next.loss_ppm);
+                let tier_changed = old.signal_level() != next.signal_level() && (rtt_diff >= 6 || loss_diff >= 3_000);
+                let loss_cleared = old.loss_ppm > 0 && next.loss_ppm == 0;
+                tier_changed || loss_cleared || rtt_diff >= 15 || loss_diff >= 10_000
             }
         }
     }
@@ -64,6 +68,7 @@ impl NetworkStats {
 pub struct LinkHealthTracker {
     prev_sent: u64,
     prev_lost: u64,
+    pending_lost: u64,
     loss_ewma: f64,
     initialized: bool,
 }
@@ -73,6 +78,7 @@ impl LinkHealthTracker {
         Self {
             prev_sent: sent,
             prev_lost: lost,
+            pending_lost: 0,
             loss_ewma: 0.0,
             initialized: true,
         }
@@ -83,6 +89,7 @@ impl LinkHealthTracker {
         if !self.initialized {
             self.prev_sent = sent;
             self.prev_lost = lost;
+            self.pending_lost = 0;
             self.loss_ewma = 0.0;
             self.initialized = true;
             return NetworkStats { rtt_ms, loss_ppm: 0 };
@@ -92,15 +99,22 @@ impl LinkHealthTracker {
         self.prev_sent = sent;
         self.prev_lost = lost;
         if d_sent > 0 {
-            let inst = (d_lost as f64 / d_sent as f64).clamp(0.0, 1.0);
-            let alpha = (d_sent as f64 / (d_sent as f64 + 20.0)).clamp(0.15, 0.50);
+            let total_lost = d_lost.saturating_add(self.pending_lost);
+            self.pending_lost = 0;
+            // Floor the denominator at 5 packets and avoid a fixed alpha floor so
+            // a single lost keepalive on an idle link cannot spike to 15% (Poor).
+            let inst = (total_lost as f64 / d_sent.max(5) as f64).clamp(0.0, 1.0);
+            let alpha = (d_sent as f64 / (d_sent as f64 + 20.0)).min(0.50);
             self.loss_ewma = self.loss_ewma * (1.0 - alpha) + inst * alpha;
+        } else if d_lost > 0 {
+            // Delayed loss declared during a quiet tick: carry to the next active tick.
+            self.pending_lost = self.pending_lost.saturating_add(d_lost).min(20);
         } else {
             // Decay stale loss when the connection is quiet between voice bursts.
             self.loss_ewma *= 0.7;
-            if self.loss_ewma < 0.0005 {
-                self.loss_ewma = 0.0;
-            }
+        }
+        if self.loss_ewma < 0.0005 {
+            self.loss_ewma = 0.0;
         }
         let loss_ppm = (self.loss_ewma * 1_000_000.0).round().clamp(0.0, 1_000_000.0) as u32;
         NetworkStats { rtt_ms, loss_ppm }
@@ -729,5 +743,67 @@ mod tests {
             last = tracker.sample(200, 20, Duration::from_millis(30));
         }
         assert_eq!(last.loss_ppm, 0);
+    }
+
+    #[test]
+    fn link_health_tracker_handles_keepalive_loss_delayed_loss_and_active_recovery() {
+        // Production constructor starts initialized from current QUIC counters.
+        let mut tracker = LinkHealthTracker::new(500, 5);
+
+        // Single lost keepalive (d_sent=1, d_lost=1) must not spike to Poor (>8%).
+        let keepalive = tracker.sample(501, 6, Duration::from_millis(25));
+        assert_eq!(keepalive.signal_level(), SignalLevel::Excellent);
+        assert!(keepalive.loss_ppm < 20_000, "loss_ppm={}", keepalive.loss_ppm);
+
+        // Delayed loss reported on a quiet tick (d_sent=0, d_lost=2) is carried
+        // to the next active tick rather than discarded.
+        let _quiet = tracker.sample(501, 8, Duration::from_millis(25));
+        let carried = tracker.sample(511, 8, Duration::from_millis(25));
+        assert!(carried.loss_ppm > keepalive.loss_ppm, "carried={carried:?}");
+
+        // Sustained active zero-loss traffic decays and snaps cleanly to 0 ppm.
+        let mut sent = 511u64;
+        let mut cur = carried;
+        for _ in 0..20 {
+            sent += 50;
+            cur = tracker.sample(sent, 8, Duration::from_millis(25));
+        }
+        assert_eq!(cur.loss_ppm, 0);
+    }
+
+    #[test]
+    fn changed_significantly_applies_tier_deadband_and_reports_zero_recovery() {
+        let edge_lo = NetworkStats {
+            rtt_ms: 60,
+            loss_ppm: 0,
+        };
+        let edge_hi = NetworkStats {
+            rtt_ms: 61,
+            loss_ppm: 0,
+        };
+        // 60 <-> 61 ms jitter crosses the nominal tier cutoff but stays within deadband.
+        assert!(!NetworkStats::changed_significantly(Some(edge_lo), edge_hi));
+        // Real movement across the boundary still triggers.
+        assert!(NetworkStats::changed_significantly(
+            Some(NetworkStats {
+                rtt_ms: 58,
+                loss_ppm: 0,
+            }),
+            NetworkStats {
+                rtt_ms: 66,
+                loss_ppm: 0,
+            }
+        ));
+        // Sub-1% loss recovering to exact 0% always publishes recovery.
+        assert!(NetworkStats::changed_significantly(
+            Some(NetworkStats {
+                rtt_ms: 25,
+                loss_ppm: 6_000,
+            }),
+            NetworkStats {
+                rtt_ms: 25,
+                loss_ppm: 0,
+            }
+        ));
     }
 }

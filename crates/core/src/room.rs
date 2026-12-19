@@ -891,7 +891,7 @@ impl Actor {
             && self.connection == Connection::Connected
         {
             let net = quic.sample_network_stats();
-            if self.local_network != Some(net) {
+            if NetworkStats::changed_significantly(self.local_network, net) {
                 self.local_network = Some(net);
                 if let Some(me) = self.participants.get_mut(&self.local_identity) {
                     me.network = Some(net);

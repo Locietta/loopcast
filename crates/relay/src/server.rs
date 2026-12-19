@@ -121,6 +121,15 @@ impl PeerHandle {
             self.conn.close(1u32.into(), b"control channel stalled");
         }
     }
+
+    /// Best-effort control send for optional periodic telemetry (such as signal
+    /// bars) that must never disconnect a congested peer or starve state updates.
+    fn try_control(&self, msg: ServerMsg) {
+        // Leave headroom in the bounded control channel for essential room events.
+        if self.control_tx.capacity() > 16 {
+            let _ = self.control_tx.try_send(msg);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -364,6 +373,7 @@ async fn drive_congestion_feedback(state: Arc<RelayState>) {
         };
         let now = Instant::now();
         for room in state.rooms.lock().values_mut() {
+            let mut cached_stats: HashMap<u32, quinn::ConnectionStats> = HashMap::new();
             if sample_health {
                 let mut changed: Vec<(u32, PeerSnapshot)> = Vec::new();
                 for (&pid, peer) in &mut room.peers {
@@ -371,6 +381,7 @@ async fn drive_congestion_feedback(state: Arc<RelayState>) {
                     let next = peer
                         .health
                         .sample(st.path.sent_packets, st.path.lost_packets, st.path.rtt);
+                    cached_stats.insert(pid, st);
                     let prev = peer.snapshot.network_stats();
                     if NetworkStats::changed_significantly(prev, next) {
                         peer.snapshot.rtt_ms = Some(next.rtt_ms);
@@ -381,7 +392,7 @@ async fn drive_congestion_feedback(state: Arc<RelayState>) {
                 for (pid, snap) in changed {
                     for (&other_id, other) in &room.peers {
                         if other_id != pid {
-                            other.control(ServerMsg::PeerUpdated(snap.clone()));
+                            other.try_control(ServerMsg::PeerUpdated(snap.clone()));
                         }
                     }
                 }
@@ -389,7 +400,7 @@ async fn drive_congestion_feedback(state: Arc<RelayState>) {
             let mut overflow_pairs: Vec<(u32, u32)> = Vec::new();
             let samples = viewer_budgets(&room.watchers, |vid| {
                 let viewer = room.peers.get_mut(&vid)?;
-                let st = viewer.conn.stats();
+                let st = cached_stats.remove(&vid).unwrap_or_else(|| viewer.conn.stats());
                 let metrics = viewer.conn.congestion_state().metrics();
                 let queue_age = viewer.video.queue_age();
                 let mut budget = viewer.link.update(
@@ -1326,18 +1337,27 @@ mod tests {
 
         // Viewer 1 subscribes -> negotiated codec is AV1 + PLI requested.
         send_ctrl(&mut v1_tx, &watch(7)).await;
+        let watchers_1 = loop {
+            match recv_ctrl(&mut host_rx).await {
+                ServerMsg::PeerUpdated(_) => continue,
+                other => break other,
+            }
+        };
         assert_eq!(
-            recv_ctrl(&mut host_rx).await,
+            watchers_1,
             ServerMsg::WatchersChanged {
                 share_id: 7,
                 count: 1,
                 negotiated_codec: Some(VideoCodec::Av1),
             }
         );
-        assert_eq!(
-            recv_ctrl(&mut host_rx).await,
-            ServerMsg::RequestKeyframe { share_id: 7 }
-        );
+        let kf_req = loop {
+            match recv_ctrl(&mut host_rx).await {
+                ServerMsg::PeerUpdated(_) => continue,
+                other => break other,
+            }
+        };
+        assert_eq!(kf_req, ServerMsg::RequestKeyframe { share_id: 7 });
 
         // Viewer 2 joins (H.264 only) and does NOT watch yet.
         let c_v2 = connect_client(server.local_addr(), server.cert_sha256()).await;
@@ -1452,7 +1472,7 @@ mod tests {
         send_ctrl(&mut v2_tx, &watch(7)).await;
         let watchers_msg = loop {
             match recv_ctrl(&mut host_rx).await {
-                ServerMsg::BitrateFeedback { .. } => continue,
+                ServerMsg::BitrateFeedback { .. } | ServerMsg::PeerUpdated(_) => continue,
                 other => break other,
             }
         };
@@ -1467,10 +1487,22 @@ mod tests {
 
         // 5. Switch share_id 7 -> 8; delayed share 7 datagrams must never reach viewer 2.
         send_ctrl(&mut host_tx, &presence(8)).await;
-        assert!(matches!(recv_ctrl(&mut v2_rx).await, ServerMsg::PeerUpdated(p) if p.share_id == 8));
+        loop {
+            match recv_ctrl(&mut v2_rx).await {
+                ServerMsg::PeerUpdated(p) if p.share_id == 8 => break,
+                ServerMsg::PeerUpdated(_) => continue,
+                other => panic!("unexpected message waiting for share 8: {other:?}"),
+            }
+        }
         send_ctrl(&mut v2_tx, &watch(7)).await;
+        let rejected = loop {
+            match recv_ctrl(&mut v2_rx).await {
+                ServerMsg::PeerUpdated(_) => continue,
+                other => break other,
+            }
+        };
         assert!(matches!(
-            recv_ctrl(&mut v2_rx).await,
+            rejected,
             ServerMsg::WatchRejected {
                 streamer_id,
                 share_id: 7,

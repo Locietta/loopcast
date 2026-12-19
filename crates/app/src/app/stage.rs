@@ -321,15 +321,24 @@ impl LoopcastApp {
             .on_hover(cx.listener({
                 let id = identity.clone();
                 move |this, over, _, cx| {
-                    if *over {
-                        this.over_stream_controls = Some(id.clone());
+                    let changed = if *over {
+                        let changed = this.over_stream_controls.as_deref() != Some(id.as_str());
+                        if changed {
+                            this.over_stream_controls = Some(id.clone());
+                        }
                         if focused {
                             this.reveal_video_controls(cx);
                         }
-                    } else if this.over_stream_controls.as_ref() == Some(&id) {
+                        changed
+                    } else if this.over_stream_controls.as_deref() == Some(id.as_str()) {
                         this.over_stream_controls = None;
+                        true
+                    } else {
+                        false
+                    };
+                    if changed && this.hovered_stream.as_deref() != Some(id.as_str()) {
+                        cx.notify();
                     }
-                    cx.notify();
                 }
             }));
         if !p.is_local {
@@ -473,17 +482,47 @@ impl LoopcastApp {
         // this tile, so normal base-layer hover works directly.
         if popped {
             let id_hover = identity.clone();
+            let id_move = identity.clone();
             let id_popin = identity.clone();
             let mut el = frame
                 .bg(t.secondary)
                 .on_hover(cx.listener(move |this, over, _, cx| {
                     if *over {
-                        this.hovered_stream = Some(id_hover.clone());
-                    } else if this.hovered_stream.as_ref() == Some(&id_hover) {
-                        this.hovered_stream = None;
+                        if this.hovered_stream.as_deref() != Some(id_hover.as_str()) {
+                            this.hovered_stream = Some(id_hover.clone());
+                            if !focused {
+                                cx.notify();
+                            }
+                        }
+                        if focused {
+                            this.reveal_video_controls(cx);
+                        }
+                    } else {
+                        let mut changed = false;
+                        if this.hovered_stream.as_deref() == Some(id_hover.as_str()) {
+                            this.hovered_stream = None;
+                            changed = true;
+                        }
+                        if this.over_stream_controls.as_deref() == Some(id_hover.as_str()) {
+                            this.over_stream_controls = None;
+                            changed = true;
+                        }
+                        if focused && this.volume_open.as_deref() != Some(id_hover.as_str()) {
+                            this.leave_video_controls();
+                        }
+                        if changed && !focused {
+                            cx.notify();
+                        }
                     }
-                    cx.notify();
                 }))
+                .when(focused, |d| {
+                    d.on_mouse_move(cx.listener(move |this, _, _, cx| {
+                        if this.hovered_stream.as_deref() != Some(id_move.as_str()) {
+                            this.hovered_stream = Some(id_move.clone());
+                        }
+                        this.reveal_video_controls(cx);
+                    }))
+                })
                 .child(
                     centered()
                         .text_color(t.muted_foreground)
@@ -539,28 +578,40 @@ impl LoopcastApp {
             .when(!focused, |d| d.cursor_pointer())
             .on_hover(cx.listener(move |this, over, _, cx| {
                 if *over {
-                    this.hovered_stream = Some(id_hover.clone());
+                    if this.hovered_stream.as_deref() != Some(id_hover.as_str()) {
+                        this.hovered_stream = Some(id_hover.clone());
+                        if !focused {
+                            cx.notify();
+                        }
+                    }
                     if focused {
                         this.reveal_video_controls(cx);
                     }
                 } else {
-                    if this.hovered_stream.as_ref() == Some(&id_hover) {
+                    let mut changed = false;
+                    if this.hovered_stream.as_deref() == Some(id_hover.as_str()) {
                         this.hovered_stream = None;
+                        changed = true;
                     }
-                    if this.over_stream_controls.as_ref() == Some(&id_hover) {
+                    if this.over_stream_controls.as_deref() == Some(id_hover.as_str()) {
                         this.over_stream_controls = None;
+                        changed = true;
                     }
-                    if focused && this.volume_open.as_ref() != Some(&id_hover) {
-                        this.leave_video_controls(cx);
+                    if focused && this.volume_open.as_deref() != Some(id_hover.as_str()) {
+                        this.leave_video_controls();
+                    }
+                    if changed && !focused {
+                        cx.notify();
                     }
                 }
-                cx.notify();
             }))
             .on_mouse_move(cx.listener(move |this, _, _, cx| {
                 if focused {
-                    this.hovered_stream = Some(id_move.clone());
+                    if this.hovered_stream.as_deref() != Some(id_move.as_str()) {
+                        this.hovered_stream = Some(id_move.clone());
+                    }
                     this.reveal_video_controls(cx);
-                } else if this.hovered_stream.as_ref() != Some(&id_move) {
+                } else if this.hovered_stream.as_deref() != Some(id_move.as_str()) {
                     this.hovered_stream = Some(id_move.clone());
                     cx.notify();
                 }
@@ -596,7 +647,9 @@ impl LoopcastApp {
         if !focused || show_controls {
             overlay = overlay.child(self.caption(p, name, h, cx));
         }
-        if let Some(stats_text) = local_stats {
+        if let Some(stats_text) = local_stats
+            && !(compact && show_controls)
+        {
             let badge = div()
                 .absolute()
                 .px_2()
@@ -605,7 +658,7 @@ impl LoopcastApp {
                 .bg(rgba(0x000000a0))
                 .text_color(white())
                 .when(compact, |d| d.top_1().left_1().text_xs())
-                .when(!compact, |d| d.right_2().bottom_2().text_sm())
+                .when(!compact, |d| d.top_2().left_2().text_sm())
                 .child(stats_text);
             overlay = overlay.child(badge);
         }
@@ -613,7 +666,7 @@ impl LoopcastApp {
             overlay = overlay.child(Self::speaking_ring(h));
         }
 
-        el.child(deferred(overlay).with_priority(0))
+        el.child(crate::video_view::clipped_deferred(overlay, 0))
     }
 
     /// Alone in the room: invite people instead of an empty stage.

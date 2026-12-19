@@ -1327,9 +1327,21 @@ impl QuicSession {
     }
 
     pub fn update_peer(&self, snap: &PeerSnapshot) -> bool {
+        let share_id = if snap.sharing { snap.share_id } else { 0 };
+        // Fast path for telemetry-only updates (e.g. periodic signal bars): avoid
+        // locking `audio_decoders` or cloning `encode_codecs` when media state is unchanged.
+        {
+            let media = self.media.lock();
+            if media
+                .peers
+                .get(&snap.peer_id)
+                .is_some_and(|old| old.share_id == share_id && old.encode_codecs == snap.encode_codecs)
+            {
+                return false;
+            }
+        }
         let mut decoders = self.audio_decoders.lock();
         let mut media = self.media.lock();
-        let share_id = if snap.sharing { snap.share_id } else { 0 };
         let previous = media.peers.insert(
             snap.peer_id,
             PeerMediaState {

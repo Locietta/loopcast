@@ -61,6 +61,21 @@ impl Probe {
             }
         }
     }
+
+    /// Reads control messages until `pred` matches, tolerating asynchronous
+    /// relay signal-bar `PeerUpdated` broadcasts that may arrive mid-probe.
+    async fn next_matching(&mut self, mut pred: impl FnMut(&ServerMsg) -> bool, context: &str) -> Result<ServerMsg> {
+        loop {
+            let msg = self.next().await?;
+            if pred(&msg) {
+                return Ok(msg);
+            }
+            if matches!(msg, ServerMsg::PeerUpdated(_)) {
+                continue;
+            }
+            bail!("{context}");
+        }
+    }
 }
 
 pub(super) async fn run(server: &str, room: Option<String>, pin: Option<&str>) -> Result<()> {
@@ -120,10 +135,11 @@ async fn check(server: &str, room: &str, pin: Option<&str>) -> Result<()> {
         bail!("观看端未收到中继 Welcome");
     };
     ensure!(peers.len() == 1 && peers[0].peer_id == host_id, "观看端成员列表异常");
-    ensure!(
-        matches!(host.next().await?, ServerMsg::PeerJoined(p) if p.peer_id == viewer_id),
-        "未收到观看端入房通知"
-    );
+    host.next_matching(
+        |m| matches!(m, ServerMsg::PeerJoined(p) if p.peer_id == viewer_id),
+        "未收到观看端入房通知",
+    )
+    .await?;
     println!("QUIC/TLS 握手及成员同步通过");
 
     const TEXT: &str = "loopcast-relay-check";
@@ -132,14 +148,14 @@ async fn check(server: &str, room: &str, pin: Option<&str>) -> Result<()> {
         text: TEXT.into(),
     })
     .await?;
-    ensure!(
-        matches!(host.next().await?, ServerMsg::ChatAck { id: 42 }),
-        "未收到 ChatAck"
-    );
-    ensure!(
-        matches!(viewer.next().await?, ServerMsg::Chat { from_peer_id, id: 42, text } if from_peer_id == host_id && text == TEXT),
-        "聊天内容或来源不符"
-    );
+    host.next_matching(|m| matches!(m, ServerMsg::ChatAck { id: 42 }), "未收到 ChatAck")
+        .await?;
+    viewer
+        .next_matching(
+            |m| matches!(m, ServerMsg::Chat { from_peer_id, id: 42, text } if *from_peer_id == host_id && text == TEXT),
+            "聊天内容或来源不符",
+        )
+        .await?;
     println!("聊天与 ChatAck 通过");
 
     host.send(ClientMsg::Presence {
@@ -154,10 +170,12 @@ async fn check(server: &str, room: &str, pin: Option<&str>) -> Result<()> {
     })
     .await?;
     // Wait for the broadcast before subscribing on a different connection.
-    ensure!(
-        matches!(viewer.next().await?, ServerMsg::PeerUpdated(p) if p.peer_id == host_id && p.sharing && p.share_id == 1),
-        "未收到共享通知"
-    );
+    viewer
+        .next_matching(
+            |m| matches!(m, ServerMsg::PeerUpdated(p) if p.peer_id == host_id && p.sharing && p.share_id == 1),
+            "未收到共享通知",
+        )
+        .await?;
     let watch = |subscribe| ClientMsg::Watch {
         streamer_id: host_id,
         share_id: 1,
@@ -168,7 +186,21 @@ async fn check(server: &str, room: &str, pin: Option<&str>) -> Result<()> {
         share_id: 1,
         count: 1,
         negotiated_codec: Some(codec),
-    } = host.next().await?
+    } = host
+        .next_matching(
+            |m| {
+                matches!(
+                    m,
+                    ServerMsg::WatchersChanged {
+                        share_id: 1,
+                        count: 1,
+                        negotiated_codec: Some(_),
+                    }
+                )
+            },
+            "订阅或编码协商失败",
+        )
+        .await?
     else {
         bail!("订阅或编码协商失败");
     };
@@ -185,17 +217,20 @@ async fn check(server: &str, room: &str, pin: Option<&str>) -> Result<()> {
     println!("合成视频数据报 + 逐跳 RS 恢复转发通过");
 
     viewer.send(watch(false)).await?;
-    ensure!(
-        matches!(
-            host.next().await?,
-            ServerMsg::WatchersChanged {
-                share_id: 1,
-                count: 0,
-                ..
-            }
-        ),
-        "取消订阅失败"
-    );
+    host.next_matching(
+        |m| {
+            matches!(
+                m,
+                ServerMsg::WatchersChanged {
+                    share_id: 1,
+                    count: 0,
+                    ..
+                }
+            )
+        },
+        "取消订阅失败",
+    )
+    .await?;
     endpoint.close(0u32.into(), b"done");
     endpoint.wait_idle().await;
     Ok(())
