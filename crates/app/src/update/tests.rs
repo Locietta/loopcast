@@ -23,31 +23,125 @@ fn release() -> Release {
 #[test]
 fn accepts_only_newer_stable_releases_with_verified_assets() -> Result<()> {
     let old = Version::parse("0.3.0-rc.2")?;
-    let package = release().newer_than(&old)?.unwrap();
-    assert_eq!(package.url, format!("{DOWNLOAD}/v0.3.0/loopcast-v0.3.0-windows-x64.7z"));
+    let package = release().newer_than(&old, GITHUB_DOWNLOAD)?.unwrap();
+    assert_eq!(
+        package.url,
+        format!("{GITHUB_DOWNLOAD}/v0.3.0/loopcast-v0.3.0-windows-x64.7z")
+    );
+    let mirror_pkg = release().newer_than(&old, MIRROR_DOWNLOAD)?.unwrap();
+    assert_eq!(
+        mirror_pkg.url,
+        format!("{MIRROR_DOWNLOAD}/v0.3.0/loopcast-v0.3.0-windows-x64.7z")
+    );
     verify(b"abc", &package)?;
     assert!(verify(b"abd", &package).is_err());
     assert!(verify(b"ab", &package).is_err());
-    assert!(release().newer_than(&package.version)?.is_none());
-    assert!(release().newer_than(&Version::new(1, 0, 0))?.is_none());
+    assert!(release().newer_than(&package.version, GITHUB_DOWNLOAD)?.is_none());
+    assert!(release().newer_than(&Version::new(1, 0, 0), GITHUB_DOWNLOAD)?.is_none());
     let mut r = release();
     r.prerelease = true;
-    assert!(r.newer_than(&old)?.is_none());
+    assert!(r.newer_than(&old, GITHUB_DOWNLOAD)?.is_none());
     let mut r = release();
     r.tag_name = "v0.4.0-beta.1".into();
-    assert!(r.newer_than(&old)?.is_none());
+    assert!(r.newer_than(&old, GITHUB_DOWNLOAD)?.is_none());
     let mut r = release();
     r.assets[0].name.push_str(".bad");
-    assert!(r.newer_than(&old).is_err());
+    assert!(r.newer_than(&old, GITHUB_DOWNLOAD).is_err());
     let mut r = release();
     r.assets[0].size = MAX_ARCHIVE + 1;
-    assert!(r.newer_than(&old).is_err());
+    assert!(r.newer_than(&old, GITHUB_DOWNLOAD).is_err());
     let mut r = release();
     r.assets[0].digest = Some("sha256:abc".into());
-    assert!(r.newer_than(&old).is_err());
+    assert!(r.newer_than(&old, GITHUB_DOWNLOAD).is_err());
     let mut r = release();
     r.assets[0].digest = None;
-    assert!(r.newer_than(&old).is_err());
+    assert!(r.newer_than(&old, GITHUB_DOWNLOAD).is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn mirror_fallback_prefers_cachy_and_tolerates_blocked_github() {
+    let v = Version::new(0, 5, 0);
+    let (state, _rx) = watch::channel(Status::Checking);
+
+    // 1. Mirror ready skips GitHub entirely.
+    let mut called_github = false;
+    let res = check_with(&state, |source| {
+        let v = v.clone();
+        if source.api == GITHUB_API {
+            called_github = true;
+        }
+        async move {
+            if source.api == MIRROR_API {
+                Ok(Status::Ready(v, Arc::new(vec![1])))
+            } else {
+                Err(anyhow::anyhow!("should not be called"))
+            }
+        }
+    })
+    .await;
+    assert!(!called_github);
+    assert!(matches!(res, Ok(Status::Ready(ver, _)) if ver == v));
+
+    // 2. Mirror current + blocked GitHub stays Current (never Failed).
+    let res = check_with(&state, |source| async move {
+        if source.api == MIRROR_API {
+            Ok(Status::Current)
+        } else {
+            Err(anyhow::anyhow!("github blocked"))
+        }
+    })
+    .await;
+    assert!(matches!(res, Ok(Status::Current)));
+
+    // 3. Mirror current + newer release on GitHub adopts GitHub.
+    let res = check_with(&state, |source| {
+        let v = v.clone();
+        async move {
+            if source.api == MIRROR_API {
+                Ok(Status::Current)
+            } else {
+                Ok(Status::Ready(v, Arc::new(vec![2])))
+            }
+        }
+    })
+    .await;
+    assert!(matches!(res, Ok(Status::Ready(ver, _)) if ver == v));
+
+    // 4. Off-mesh mirror failure falls back to GitHub.
+    let res = check_with(&state, |source| async move {
+        if source.api == MIRROR_API {
+            Err(anyhow::anyhow!("off-mesh"))
+        } else {
+            Ok(Status::Current)
+        }
+    })
+    .await;
+    assert!(matches!(res, Ok(Status::Current)));
+
+    // 5. Both failing propagates error.
+    let res = check_with(&state, |source| async move {
+        if source.api == MIRROR_API {
+            Err(anyhow::anyhow!("off-mesh"))
+        } else {
+            Err(anyhow::anyhow!("github down"))
+        }
+    })
+    .await;
+    assert!(res.is_err());
+}
+
+#[tokio::test]
+#[ignore = "downloads the current release from the EasyTier cachy mirror into memory"]
+async fn live_cachy_mirror_serves_verified_release() -> Result<()> {
+    let (state, _rx) = watch::channel(Status::Checking);
+    let old = Version::parse("0.0.1")?;
+    let status = check_source(MIRROR_SOURCE, &old, &state).await?;
+    let Status::Ready(version, bytes) = status else {
+        anyhow::bail!("expected Ready from cachy mirror");
+    };
+    assert!(version >= Version::new(0, 4, 0));
+    assert!(!bytes.is_empty());
     Ok(())
 }
 
