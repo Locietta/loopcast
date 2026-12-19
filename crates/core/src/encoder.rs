@@ -404,6 +404,7 @@ struct MfEncoder {
     need_input: u32,
     provides_samples: bool,
     output_size: u32,
+    scratch_sample: Option<(IMFSample, IMFMediaBuffer)>,
     fixer: BitstreamFixer,
     bitrate: u32,
     peak_constrained_vbr: bool,
@@ -592,6 +593,7 @@ impl MfEncoder {
                 need_input: 0,
                 provides_samples,
                 output_size: stream_info.cbSize.max(config.width * config.height),
+                scratch_sample: None,
                 fixer,
                 bitrate: targets.mean_bps,
                 peak_constrained_vbr,
@@ -711,9 +713,17 @@ impl MfEncoder {
             let sample = if self.provides_samples {
                 None
             } else {
-                let s = MFCreateSample()?;
-                s.AddBuffer(&MFCreateMemoryBuffer(self.output_size)?)?;
-                Some(s)
+                let (s, buf) = match &self.scratch_sample {
+                    Some(pair) => pair,
+                    None => {
+                        let s = MFCreateSample()?;
+                        let buf = MFCreateMemoryBuffer(self.output_size)?;
+                        s.AddBuffer(&buf)?;
+                        self.scratch_sample.insert((s, buf))
+                    }
+                };
+                buf.SetCurrentLength(0)?;
+                Some(s.clone())
             };
             let mut buffers = [MFT_OUTPUT_DATA_BUFFER {
                 dwStreamID: 0,
@@ -732,6 +742,7 @@ impl MfEncoder {
                     let t = self.transform.GetOutputAvailableType(0, 0)?;
                     self.transform.SetOutputType(0, &t, 0)?;
                     fixer_from_type(&mut self.fixer, &t);
+                    self.scratch_sample = None;
                     return Ok(true);
                 }
                 Err(e) => return Err(e).context("ProcessOutput"),

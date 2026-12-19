@@ -161,6 +161,7 @@ pub(super) fn supervise(state: &Shared, direction: Direction, mut stream: impl F
             return;
         }
     };
+    let _mmcss = crate::timer::MmcssGuard::pro_audio();
     let mut attempts = 0u32;
     while !state.stop.load(Relaxed) {
         let config = state.config.read().clone();

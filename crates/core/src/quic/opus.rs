@@ -144,6 +144,10 @@ impl OpusAudioDecoder {
         self.channels as u8
     }
 
+    pub(super) fn has_pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
     pub fn decode_to_stereo(&mut self, seq: u16, packet: &[u8]) -> Result<Vec<i16>> {
         self.decode_timestamped(seq, 0, packet)
     }
@@ -153,6 +157,20 @@ impl OpusAudioDecoder {
         let expected = *self.next_expected_seq.get_or_insert(seq);
         if seq.wrapping_sub(expected) >= 0x8000 || self.pending.contains_key(&seq) {
             return Ok(Vec::new());
+        }
+        // In-order fast path: decode directly without allocating/cloning into `pending`.
+        if seq == expected && self.pending.is_empty() {
+            self.next_expected_seq = Some(seq.wrapping_add(1));
+            let samples = self
+                .decoder
+                .decode(packet, FRAME_SAMPLES * 2, &mut self.scratch)
+                .map_err(|e| anyhow!("Opus decode failed: {e:?}"))?;
+            ensure!(matches!(samples, 480 | 960), "invalid Opus frame duration");
+            self.frame_samples = samples;
+            self.last_timestamp_ms = timestamp_ms;
+            let mut out = Vec::with_capacity(samples * 2);
+            append_f32_as_stereo(&self.scratch[..samples * self.channels], self.channels, &mut out);
+            return Ok(out);
         }
         let now = Instant::now();
         self.pending.insert(seq, (now, timestamp_ms, packet.to_vec()));
@@ -359,5 +377,21 @@ mod tests {
         let mut dec = OpusAudioDecoder::new(2).unwrap();
         assert_eq!(dec.decode_to_stereo(0, &pkt).unwrap().len(), 1920);
         assert!(OpusAudioEncoder::screen_audio_with_frame_ms(15).is_err());
+    }
+
+    #[test]
+    fn in_order_fast_path_leaves_pending_empty() {
+        let pkt = packet();
+        let mut dec = OpusAudioDecoder::new(1).unwrap();
+        assert!(!dec.has_pending());
+        assert_eq!(dec.decode_timestamped(0, 10, &pkt).unwrap().len(), 960);
+        assert!(!dec.has_pending());
+        assert_eq!(dec.last_timestamp_ms, 10);
+        // Out-of-order packet enters pending until the missing seq arrives.
+        assert!(dec.decode_timestamped(2, 30, &pkt).unwrap().is_empty());
+        assert!(dec.has_pending());
+        assert_eq!(dec.decode_timestamped(1, 20, &pkt).unwrap().len(), 1920);
+        assert!(!dec.has_pending());
+        assert_eq!(dec.last_timestamp_ms, 30);
     }
 }

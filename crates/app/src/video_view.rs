@@ -190,13 +190,17 @@ impl DirectPresentation {
             // commits the clip, offset and scaling together on the UI thread.
             unsafe { visual.SetClip2(&layout.clip)? };
             // ManagedPlatformSurface skips an unchanged rectangle. Reapply
-            // the root origin to commit clip-only changes and swap-chain binds.
+            // the root origin to commit clip-only changes and swap-chain binds,
+            // otherwise let `set_bounds` perform the single commit.
             if platform.bounds() == rect {
                 platform.set_parent_origin(Point::default())?;
+            } else {
+                platform.set_bounds(rect)?;
             }
             self.last_layout.set(Some(layout));
+        } else if platform.bounds() != layout.rect {
+            platform.set_bounds(layout.rect)?;
         }
-        platform.set_bounds(layout.rect)?;
         if !self.visible.get() {
             platform.set_visible(true)?;
             self.visible.set(true);
@@ -691,11 +695,9 @@ async fn frame_loop(
                     Err(_) => break,
                 }
                 shown = Some(generation);
-                // Copy off the UI thread; `frame` is released right after, so the
-                // producer can recycle its buffer.
-                cx.background_executor()
-                    .spawn(async move { render_image(&frame) })
-                    .await
+                // Copy off the UI thread; `frame` is moved directly without
+                // cloning when uniquely owned (e.g. superseded in the mailbox).
+                cx.background_executor().spawn(async move { render_image(frame) }).await
             }
             None if shown.is_some() || mailbox.generation() > 0 => {
                 shown = None;
@@ -715,8 +717,13 @@ async fn frame_loop(
 
 /// gpui's `RenderImage` stores BGRA bytes (despite the `RgbaImage` type), which
 /// is exactly the mailbox format.
-fn render_image(frame: &VideoFrame) -> Option<Arc<RenderImage>> {
-    let image = RgbaImage::from_raw(frame.width, frame.height, frame.bgra.clone())?;
+fn render_image(frame: Arc<VideoFrame>) -> Option<Arc<RenderImage>> {
+    let (width, height) = (frame.width, frame.height);
+    let bgra = match Arc::try_unwrap(frame) {
+        Ok(owned) => owned.bgra,
+        Err(shared) => shared.bgra.clone(),
+    };
+    let image = RgbaImage::from_raw(width, height, bgra)?;
     Some(Arc::new(RenderImage::new([Frame::new(image)])))
 }
 

@@ -1,10 +1,15 @@
-//! Process-wide ref-counted 1 ms Windows multimedia timer resolution guard.
+//! Process-wide ref-counted 1 ms Windows multimedia timer resolution guard
+//! and MMCSS thread priority registration helpers.
 //!
 //! Windows 11 scopes `timeBeginPeriod` per process and defaults to 15.625 ms
 //! ticks when no active request is held, which quantizes 60 fps encode pacing,
 //! 1–3 ms QUIC datagram scheduler/NACK wakes, and A/V sync waits.
 
 use std::sync::Mutex;
+
+use windows::Win32::Foundation::HANDLE;
+use windows::Win32::System::Threading::{AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW};
+use windows::core::{PCWSTR, w};
 
 #[link(name = "winmm")]
 unsafe extern "system" {
@@ -44,6 +49,37 @@ impl Drop for HighResTimerGuard {
             unsafe {
                 timeEndPeriod(1);
             }
+        }
+    }
+}
+
+/// RAII guard for Windows MMCSS thread scheduling (`AvSetMmThreadCharacteristicsW`).
+pub struct MmcssGuard {
+    handle: Option<HANDLE>,
+}
+
+impl MmcssGuard {
+    fn enter(task: PCWSTR) -> Self {
+        let mut index = 0u32;
+        let handle = unsafe { AvSetMmThreadCharacteristicsW(task, &mut index) }.ok();
+        Self { handle }
+    }
+
+    /// Registers the current thread with the Windows `"Capture"` MMCSS profile.
+    pub fn capture() -> Self {
+        Self::enter(w!("Capture"))
+    }
+
+    /// Registers the current thread with the Windows `"Pro Audio"` MMCSS profile.
+    pub fn pro_audio() -> Self {
+        Self::enter(w!("Pro Audio"))
+    }
+}
+
+impl Drop for MmcssGuard {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            let _ = unsafe { AvRevertMmThreadCharacteristics(handle) };
         }
     }
 }

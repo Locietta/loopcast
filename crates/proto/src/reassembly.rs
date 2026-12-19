@@ -487,7 +487,27 @@ impl VideoReassembler {
             }
         }
 
+        self.clear_stale_tx_gap();
         ready
+    }
+
+    /// Clears `has_tx_gap` once no remaining incomplete frame still spans
+    /// `last_tx_gap_seq`, restoring the O(1) fast path in `poll_nacks`.
+    fn clear_stale_tx_gap(&mut self) {
+        if !self.has_tx_gap {
+            return;
+        }
+        let still_relevant = self.frames.values().any(|f| {
+            f.assembled.is_none()
+                && (f.blocks.iter().any(|b| b.is_none())
+                    || f.blocks
+                        .iter()
+                        .flatten()
+                        .any(|b| !b.completed && (self.last_tx_gap_seq.wrapping_sub(b.first_tx_seq) as i32) >= 0))
+        });
+        if !still_relevant {
+            self.has_tx_gap = false;
+        }
     }
 
     /// Emits immediate selective NACKs for incomplete blocks whose missing symbols
@@ -790,6 +810,7 @@ impl VideoReassembler {
         }
 
         // 2. Emit selective NACKs for incomplete blocks within deadline.
+        self.clear_stale_tx_gap();
         actions.nacks = self.poll_nacks(now, hop_rtt, enable_nack);
 
         // 3. Periodic 100 ms per-hop loss/burst feedback.
@@ -1242,5 +1263,47 @@ mod tests {
         assert_eq!(fallback.len(), 1);
         assert_eq!(fallback[0].frame_id, 2);
         assert_eq!(fallback[0].missing_bitmap, 1 << 1);
+    }
+
+    #[test]
+    fn has_tx_gap_clears_after_gapped_frame_delivers() {
+        let now = Instant::now();
+        let mut rx = VideoReassembler::new(5, 10, now);
+        let kf = vec![0xAAu8; 2_500];
+        let blocks = packetize_frame(
+            FramePacketizeMeta {
+                streamer_id: 5,
+                share_id: 10,
+                gop_id: 1,
+                frame_id: 1,
+                timestamp_us: 1_000,
+                codec: VideoCodec::H264,
+                color_flags: crate::COLOR_BT709,
+                width: 1920,
+                height: 1080,
+                fps: 60,
+                keyframe: true,
+            },
+            &kf,
+            |_, _, _| 0,
+        )
+        .unwrap();
+        let pkts = interleave_frame_packets(&blocks, 5);
+        assert!(pkts.len() >= 3);
+        // Deliver out-of-order with a tx_seq jump (delta = 2) on packet 2,
+        // then arrive the missing packet 1 so the frame completes and delivers.
+        let p0 = VideoSymbolDatagram::decode(VideoSymbolDatagram::stamp_tx_seq(pkts[0].1.clone(), 1)).unwrap();
+        let p2 = VideoSymbolDatagram::decode(VideoSymbolDatagram::stamp_tx_seq(pkts[2].1.clone(), 3)).unwrap();
+        let p1 = VideoSymbolDatagram::decode(VideoSymbolDatagram::stamp_tx_seq(pkts[1].1.clone(), 2)).unwrap();
+        assert!(rx.on_datagram(p0, now).is_empty());
+        assert!(!rx.has_tx_gap);
+        assert!(rx.on_datagram(p2, now).is_empty());
+        assert!(rx.has_tx_gap, "sequence jump must set has_tx_gap");
+        let ready = rx.on_datagram(p1, now);
+        assert_eq!(ready.len(), 1);
+        assert!(
+            !rx.has_tx_gap,
+            "has_tx_gap must reset once the gapped frame has been delivered"
+        );
     }
 }
