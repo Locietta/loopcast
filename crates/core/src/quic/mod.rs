@@ -650,6 +650,7 @@ struct WatchedStream {
     player: Arc<HardwareVideoPlayer>,
     reassembler: Mutex<VideoReassembler>,
     request_keyframe: Arc<dyn Fn() + Send + Sync>,
+    _timer_guard: crate::timer::HighResTimerGuard,
 }
 
 struct PeerMediaState {
@@ -754,11 +755,10 @@ fn play_pcm(
 ) {
     if !stereo.is_empty() {
         let key = playback_key(id, kind);
-        v.add_pcm_remote(key.clone());
-        v.push_remote_pcm(&key, stereo);
+        let buffered_us = v.push_remote_pcm_and_sync(key, stereo);
         if kind == AudioKind::ScreenAudio
             && let Some(stream) = watched.get(&id)
-            && let Some(buffered_us) = v.screen_audio_buffered_us(&key.identity)
+            && let Some(buffered_us) = buffered_us
         {
             stream.player.sync_screen_audio(timestamp_ms, buffered_us);
         }
@@ -794,6 +794,7 @@ pub struct QuicSession {
     endpoint: Endpoint,
     conn: Connection,
     ctrl_tx: mpsc::UnboundedSender<ClientMsg>,
+    audio_tx: mpsc::Sender<AudioDatagram>,
     publication: Arc<Publication>,
     session_epoch: Instant,
     mic_attached: bool,
@@ -805,7 +806,6 @@ pub struct QuicSession {
     decode_codecs: Vec<VideoCodec>,
     preferred_gpu: Mutex<Option<String>>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
-    _timer_guard: crate::timer::HighResTimerGuard,
 }
 
 impl Drop for QuicSession {
@@ -1050,7 +1050,23 @@ impl QuicSession {
             }));
         }
 
-        // Unified QUIC datagram receiver & 5 ms maintenance task (handles audio,
+        // Dedicated audio datagram sender so real-time WASAPI capture threads
+        // never block on Quinn's connection mutex during heavy video upload.
+        let (audio_tx, mut audio_rx) = mpsc::channel::<AudioDatagram>(64);
+        {
+            let conn = conn.clone();
+            tasks.push(tokio::spawn(async move {
+                let failures = AtomicU64::new(0);
+                while let Some(pkt) = audio_rx.recv().await {
+                    if conn.close_reason().is_some() {
+                        break;
+                    }
+                    send_audio(&conn, pkt, &failures);
+                }
+            }));
+        }
+
+        // Unified QUIC datagram receiver & adaptive maintenance task (handles audio,
         // v4 video symbols, selective NACK, link feedback, and jitter-buffer drain).
         {
             let conn = conn.clone();
@@ -1060,10 +1076,11 @@ impl QuicSession {
             let voice = voice.clone();
             let enable_nack = fec_enabled_from_env();
             tasks.push(tokio::spawn(async move {
-                let mut timer = tokio::time::interval(Duration::from_millis(3));
-                timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 let mut cached_rtt = Duration::from_millis(30);
                 let mut drained: Vec<((u32, AudioKind), Vec<i16>, u32)> = Vec::new();
+                let mut streams: Vec<Arc<WatchedStream>> = Vec::new();
+                let mut next_tick = tokio::time::Instant::now() + Duration::from_millis(100);
+                let mut fast_tick = false;
                 loop {
                     tokio::select! {
                         raw = conn.read_datagram() => {
@@ -1076,6 +1093,10 @@ impl QuicSession {
                                         && let Ok(pkt) = AudioDatagram::decode(raw)
                                     {
                                         let _ = receive_audio_datagram(&audio_decoders, &media, v, pkt);
+                                        if !fast_tick && audio_decoders.lock().values().any(|d| d.has_pending()) {
+                                            fast_tick = true;
+                                            next_tick = tokio::time::Instant::now() + Duration::from_millis(3);
+                                        }
                                     }
                                 }
                                 VIDEO_DATAGRAM_MAGIC => {
@@ -1088,6 +1109,10 @@ impl QuicSession {
                                                 .cloned()
                                         };
                                         if let Some(stream) = stream {
+                                            if !fast_tick {
+                                                fast_tick = true;
+                                                next_tick = tokio::time::Instant::now() + Duration::from_millis(3);
+                                            }
                                             let (ready, nacks) = {
                                                 let mut r = stream.reassembler.lock();
                                                 let ready = r.on_datagram(pkt, now);
@@ -1116,8 +1141,9 @@ impl QuicSession {
                                 _ => {}
                             }
                         }
-                        _ = timer.tick() => {
+                        _ = tokio::time::sleep_until(next_tick) => {
                             let now = Instant::now();
+                            let mut any_audio_pending = false;
                             if let Some(v) = &voice {
                                 drained.clear();
                                 let mut decoders = audio_decoders.lock();
@@ -1127,7 +1153,11 @@ impl QuicSession {
                                     {
                                         drained.push((key, stereo, decoder.last_timestamp_ms));
                                     }
+                                    if decoder.has_pending() {
+                                        any_audio_pending = true;
+                                    }
                                 }
+                                drop(decoders);
                                 if !drained.is_empty() {
                                     let media = media.lock();
                                     for (key, stereo, ts) in drained.drain(..) {
@@ -1139,13 +1169,16 @@ impl QuicSession {
                                     }
                                 }
                             }
-                            let streams: Vec<Arc<WatchedStream>> = {
-                                media.lock().watched.values().cloned().collect()
-                            };
-                            if !streams.is_empty() {
+                            streams.clear();
+                            {
+                                let m = media.lock();
+                                streams.extend(m.watched.values().cloned());
+                            }
+                            let has_watched = !streams.is_empty();
+                            if has_watched {
                                 let rtt = conn.stats().path.rtt;
                                 cached_rtt = rtt;
-                                for stream in streams {
+                                for stream in streams.drain(..) {
                                     let actions = stream.reassembler.lock().poll_maintenance(now, rtt, enable_nack);
                                     for nack in actions.nacks {
                                         let _ = conn.send_datagram(nack.encode());
@@ -1159,6 +1192,13 @@ impl QuicSession {
                                     deliver_reassembled_frames(&stream, actions.ready_frames);
                                 }
                             }
+                            fast_tick = has_watched || any_audio_pending;
+                            let interval = if fast_tick {
+                                Duration::from_millis(3)
+                            } else {
+                                Duration::from_millis(100)
+                            };
+                            next_tick = tokio::time::Instant::now() + interval;
                         }
                     }
                 }
@@ -1217,6 +1257,7 @@ impl QuicSession {
             endpoint,
             conn,
             ctrl_tx,
+            audio_tx,
             publication,
             session_epoch,
             mic_attached: false,
@@ -1227,7 +1268,6 @@ impl QuicSession {
             decode_codecs,
             preferred_gpu: Mutex::new(preferred_gpu),
             tasks,
-            _timer_guard: crate::timer::HighResTimerGuard::acquire(),
         })
     }
 
@@ -1242,10 +1282,9 @@ impl QuicSession {
     pub fn attach_mic_sink(&mut self) -> Result<()> {
         // Hook microphone PCM into QUIC voice datagrams (Opus 32 kbps VBR + DTX + FEC).
         if let Some(v) = &self.voice {
-            let conn = self.conn.clone();
+            let audio_tx = self.audio_tx.clone();
             let seq = Arc::new(AtomicU16::new(0));
             let started = self.session_epoch;
-            let failures = AtomicU64::new(0);
             let opus_enc = Mutex::new(opus::OpusAudioEncoder::voice().context("create Opus voice encoder")?);
             v.set_mic_pcm_sink(Some(Arc::new(move |mono: &[i16]| {
                 let Ok(Some(payload)) = opus_enc.lock().encode_frame(mono) else {
@@ -1263,7 +1302,7 @@ impl QuicSession {
                     },
                     payload: Bytes::from(payload),
                 };
-                send_audio(&conn, pkt, &failures);
+                let _ = audio_tx.try_send(pkt);
             })));
             self.mic_attached = true;
         }
@@ -1341,6 +1380,7 @@ impl QuicSession {
                 player,
                 reassembler: Mutex::new(VideoReassembler::new(streamer_id, share_id, Instant::now())),
                 request_keyframe,
+                _timer_guard: crate::timer::HighResTimerGuard::acquire(),
             }),
         );
         self.send(ClientMsg::Watch {
@@ -1402,7 +1442,7 @@ impl QuicSession {
         let share_id = publication.begin(feedback.clone(), outbound.clone(), fec.clone(), nack_tx);
         let feedback_audio = feedback.clone();
         let session_epoch = self.session_epoch;
-        let conn_audio = self.conn.clone();
+        let audio_tx = self.audio_tx.clone();
         let conn = self.conn.clone();
         let has_audio = Arc::new(AtomicBool::new(opts.audio.is_some()));
         let audio_active = has_audio.clone();
@@ -1451,12 +1491,13 @@ impl QuicSession {
                 )?;
                 let audio = opts.audio.and_then(|target| {
                     let seq = AtomicU16::new(0);
-                    let failures = AtomicU64::new(0);
                     let active = audio_active.clone();
-                    opus::OpusAudioEncoder::screen_audio()
+                    let active_watchers = feedback_audio.clone();
+                    opus::OpusAudioEncoder::screen_audio_with_frame_ms(20)
                         .and_then(|mut opus_enc| {
-                            AudioCapture::start_observed(
+                            AudioCapture::start_gated(
                                 target,
+                                move || active_watchers.watcher_count.load(Ordering::Relaxed) > 0,
                                 move |chunk| {
                                     // Don't encode or upload screen audio when nobody is watching.
                                     if feedback_audio.watcher_count.load(Ordering::Relaxed) == 0 {
@@ -1478,7 +1519,7 @@ impl QuicSession {
                                         },
                                         payload: Bytes::from(payload),
                                     };
-                                    send_audio(&conn_audio, pkt, &failures);
+                                    let _ = audio_tx.try_send(pkt);
                                     Ok(())
                                 },
                                 move |err| {
@@ -1570,8 +1611,9 @@ async fn drive_video_upload(
     let mut gop_id: u32 = 0;
     let mut frame_id: u32 = 0;
     let mut tx_seq: u32 = 0;
-    let mut wait_spins = 0u8;
     let mut batch: Vec<ScheduledDatagram> = Vec::with_capacity(96);
+    let mut parity_samples: Vec<(usize, usize)> = Vec::with_capacity(32);
+    let mut timer_guard: Option<crate::timer::HighResTimerGuard> = None;
 
     loop {
         if conn.close_reason().is_some() || queue.closed.load(Ordering::Acquire) {
@@ -1610,6 +1652,11 @@ async fn drive_video_upload(
                 cache.clear();
             } else if gop_id == 0 {
                 continue;
+            } else if !sched.can_fit_delta(frame.data.len(), now) {
+                // Skip FEC/packetization work completely when the scheduler cannot
+                // fit this delta frame instead of truncating it mid-frame.
+                sched.dropped_overflow += 1;
+                continue;
             }
             frame_id = frame_id.wrapping_add(1).max(1);
             let meta = FramePacketizeMeta {
@@ -1625,18 +1672,25 @@ async fn drive_video_upload(
                 fps: stats.target_fps.load(Ordering::Relaxed).clamp(1, 240) as u8,
                 keyframe: frame.keyframe,
             };
-            let blocks = {
+            // Snapshot FEC parameters and run RS encoding completely lock-free so
+            // uplink feedback / control tasks never stall behind a lock convoy.
+            let fec_snap = fec.lock().snapshot();
+            parity_samples.clear();
+            let blocks =
+                packetize_frame_for_burst(meta, &frame.data, fec_snap.avg_burst(), |k, total_blocks, depth| {
+                    let m = fec_snap.choose_parity_m(k, total_blocks, depth, frame.keyframe);
+                    parity_samples.push((k, m));
+                    m
+                });
+            if !parity_samples.is_empty() {
                 let mut fec_guard = fec.lock();
-                let burst = fec_guard.avg_burst();
-                packetize_frame_for_burst(meta, &frame.data, burst, |k, total_blocks, depth| {
-                    fec_guard.choose_parity_m(k, total_blocks, depth, frame.keyframe)
-                })
-            };
+                for &(k, m) in &parity_samples {
+                    fec_guard.record_overhead(k, m);
+                }
+            }
             let Ok(blocks) = blocks else {
                 continue;
             };
-            let cached_sources: Vec<Vec<Bytes>> = blocks.iter().map(|b| b.sources.clone()).collect();
-            cache.insert_frame(frame_id, cached_sources);
             let ttl = if frame.keyframe {
                 Duration::from_millis(320)
             } else {
@@ -1644,20 +1698,21 @@ async fn drive_video_upload(
             };
             let deadline = frame.enqueued + ttl;
             let pkts = interleave_frame_packets(&blocks, 0);
-            for (is_parity, raw) in pkts {
-                sched.push_video(
-                    ScheduledDatagram {
-                        frame_id,
-                        gop_id,
-                        keyframe: frame.keyframe,
-                        parity: is_parity,
-                        enqueued: frame.enqueued,
-                        deadline,
-                        bytes: raw,
-                    },
-                    now,
-                );
-            }
+            let frame_pkts: Vec<ScheduledDatagram> = pkts
+                .into_iter()
+                .map(|(is_parity, raw)| ScheduledDatagram {
+                    frame_id,
+                    gop_id,
+                    keyframe: frame.keyframe,
+                    parity: is_parity,
+                    enqueued: frame.enqueued,
+                    deadline,
+                    bytes: raw,
+                })
+                .collect();
+            // Atomic frame admission: delta overflow drops the whole frame before
+            // anything enters `sched` or `cache`.
+            sched.push_video_frame(frame_pkts, frame.keyframe, now);
         }
 
         // 3. Admit scheduled video datagrams into Quinn strictly under the audio-safe cap.
@@ -1683,7 +1738,21 @@ async fn drive_video_upload(
                 continue;
             }
             let next_seq = tx_seq.wrapping_add(1);
+            // `pkt.bytes` is uniquely owned here because source symbols are cached
+            // lazily after stamping, avoiding a 1160 B heap copy per source packet.
             let wire = VideoSymbolDatagram::stamp_tx_seq(pkt.bytes, next_seq);
+            let cache_entry = if !pkt.parity && wire.len() >= loopcast_proto::video_dgram::VIDEO_SYMBOL_HEADER_LEN {
+                Some((
+                    pkt.frame_id,
+                    usize::from(wire[34]),
+                    usize::from(wire[35]),
+                    usize::from(wire[36]),
+                    usize::from(wire[37]),
+                    wire.clone(),
+                ))
+            } else {
+                None
+            };
             if conn.send_datagram(wire).is_err() {
                 if conn.close_reason().is_some() {
                     queue.set_sched_age(Duration::ZERO);
@@ -1691,26 +1760,64 @@ async fn drive_video_upload(
                 }
                 continue;
             }
+            if let Some((fid, bid, total_blocks, sid, k, raw)) = cache_entry {
+                cache.insert_source(fid, bid, total_blocks, sid, k, raw);
+            }
             tx_seq = next_seq;
             sent_any = true;
         }
         queue.set_sched_age(sched.queue_age(now));
 
         if waiting_for_space {
-            if sent_any || wait_spins < 4 {
-                wait_spins = if sent_any { 0 } else { wait_spins + 1 };
-                tokio::task::yield_now().await;
-            } else {
-                tokio::time::sleep(Duration::from_millis(1)).await;
+            if timer_guard.is_none() {
+                timer_guard = Some(crate::timer::HighResTimerGuard::acquire());
             }
-        } else if sent_any {
-            wait_spins = 0;
+            let remaining_avail = avail_bytes.saturating_sub(
+                QUINN_DATAGRAM_SEND_BUF
+                    .saturating_sub(conn.datagram_send_buffer_space())
+                    .saturating_sub(queued_in_quinn),
+            );
+            let wait = VideoSendScheduler::estimate_space_wait(
+                remaining_avail,
+                cap,
+                sched.queued_bytes(),
+                metrics.pacing_rate,
+            );
+            tokio::select! {
+                _ = tokio::time::sleep(wait) => {}
+                Some(nack) = nack_rx.recv() => {
+                    if nack.share_id == share_id && nack.remaining_deadline_ms >= 15 {
+                        let now = Instant::now();
+                        let deadline = now + Duration::from_millis(u64::from(nack.remaining_deadline_ms));
+                        for pkt in cache.resolve_nack(&nack, 0) {
+                            sched.push_repair(
+                                ScheduledDatagram {
+                                    frame_id: nack.frame_id,
+                                    gop_id,
+                                    keyframe: nack.keyframe,
+                                    parity: false,
+                                    enqueued: now,
+                                    deadline,
+                                    bytes: pkt,
+                                },
+                                now,
+                            );
+                        }
+                    }
+                }
+            }
+        } else if !sched.is_empty() && sent_any {
+            if timer_guard.is_none() {
+                timer_guard = Some(crate::timer::HighResTimerGuard::acquire());
+            }
             tokio::task::yield_now().await;
         } else {
-            wait_spins = 0;
             let notified = queue.notify.notified();
             if !queue.state.lock().frames.is_empty() {
                 continue;
+            }
+            if !sent_any {
+                timer_guard = None;
             }
             tokio::select! {
                 _ = notified => {}
@@ -1734,7 +1841,7 @@ async fn drive_video_upload(
                         }
                     }
                 }
-                _ = tokio::time::sleep(Duration::from_millis(20)) => {}
+                _ = tokio::time::sleep(Duration::from_millis(50)) => {}
             }
         }
     }

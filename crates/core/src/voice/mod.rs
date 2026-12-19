@@ -227,6 +227,17 @@ impl VoiceEngine {
         self.0.state.mixer.lock().push_pcm(key, interleaved_stereo);
     }
 
+    /// Ensures the remote stream exists, pushes PCM, and (for screen audio)
+    /// returns the buffered playout delay under a single mixer lock.
+    pub fn push_remote_pcm_and_sync(&self, key: PlaybackKey, interleaved_stereo: &[i16]) -> Option<i64> {
+        let mut mixer = self.0.state.mixer.lock();
+        let track_sync = key.kind == StreamKind::ScreenAudio;
+        let identity = track_sync.then(|| key.identity.clone());
+        mixer.add_pcm(key.clone());
+        mixer.push_pcm(&key, interleaved_stereo);
+        identity.and_then(|id| mixer.screen_audio_buffered_us(&id, std::time::Instant::now()))
+    }
+
     /// Switch devices or filters without losing stream subscriptions and gains.
     pub fn set_config(&self, config: VoiceConfig) -> Result<()> {
         validate(&config)?;

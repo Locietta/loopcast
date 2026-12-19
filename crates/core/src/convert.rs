@@ -52,16 +52,23 @@ fn color_space(format: DXGI_FORMAT) -> DXGI_COLOR_SPACE_TYPE {
 
 // Some D3D11 video processors (including RTX 40-series drivers) reject
 // scRGB input views. Use a GPU-only shoulder curve before the SDR processor
-// on those devices. Preserve neutral colors by scaling all channels together.
+// on those devices, downscaling directly into the target size so 4K HDR ->
+// 1080p/720p/preview avoids running millions of unnecessary shader threads.
 const TONEMAP: &str = r#"
 Texture2D<float4> source : register(t0);
+SamplerState linear_sampler : register(s0);
 RWTexture2D<float4> target : register(u0);
+cbuffer Params : register(b0) {
+    float2 uv_scale;
+    float2 _pad;
+};
 [numthreads(8,8,1)]
 void main(uint3 id : SV_DispatchThreadID) {
     uint width, height;
     target.GetDimensions(width, height);
     if (id.x >= width || id.y >= height) return;
-    float3 rgb = max(source.Load(int3(id.xy,0)).rgb, 0.0);
+    float2 uv = (float2(id.xy) + 0.5) / float2(width, height) * uv_scale;
+    float3 rgb = max(source.SampleLevel(linear_sampler, uv, 0).rgb, 0.0);
     float peak = max(rgb.r, max(rgb.g, rgb.b));
     // Preserve shadows and midtones. Compress highlights above 40 nits
     // smoothly into the remaining half of the linear SDR range.
@@ -73,8 +80,11 @@ void main(uint3 id : SV_DispatchThreadID) {
 
 struct ToneMapper {
     shader: ID3D11ComputeShader,
+    sampler: ID3D11SamplerState,
+    params: ID3D11Buffer,
     context: ID3D11DeviceContext,
     output: ID3D11Texture2D,
+    output_size: (u32, u32),
     view: ID3D11UnorderedAccessView,
     scratch: Option<ID3D11Texture2D>,
 }
@@ -100,6 +110,7 @@ impl ToneMapper {
                 errors: *mut *mut c_void,
             ) -> windows::core::HRESULT;
         }
+        let size = (size.0.max(2), size.1.max(2));
         unsafe {
             let mut raw = std::ptr::null_mut();
             D3DCompile(
@@ -121,6 +132,24 @@ impl ToneMapper {
             let bytes = std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
             let mut shader = None;
             gpu.device.CreateComputeShader(bytes, None, Some(&mut shader))?;
+            let sampler_desc = D3D11_SAMPLER_DESC {
+                Filter: D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT,
+                AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
+                AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
+                AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
+                MaxLOD: f32::MAX,
+                ..Default::default()
+            };
+            let mut sampler = None;
+            gpu.device.CreateSamplerState(&sampler_desc, Some(&mut sampler))?;
+            let params_desc = D3D11_BUFFER_DESC {
+                ByteWidth: 16,
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+                ..Default::default()
+            };
+            let mut params = None;
+            gpu.device.CreateBuffer(&params_desc, None, Some(&mut params))?;
             let mut context = None;
             gpu.device.CreateDeferredContext(0, Some(&mut context))?;
             let desc = D3D11_TEXTURE2D_DESC {
@@ -140,15 +169,24 @@ impl ToneMapper {
             gpu.device.CreateUnorderedAccessView(&output, None, Some(&mut view))?;
             Ok(Self {
                 shader: shader.unwrap(),
+                sampler: sampler.unwrap(),
+                params: params.unwrap(),
                 context: context.unwrap(),
                 output,
+                output_size: size,
                 view: view.unwrap(),
                 scratch: None,
             })
         }
     }
 
-    fn map(&mut self, gpu: &Gpu, input: &ID3D11Texture2D, desc: D3D11_TEXTURE2D_DESC) -> Result<ID3D11Texture2D> {
+    fn map(
+        &mut self,
+        gpu: &Gpu,
+        input: &ID3D11Texture2D,
+        desc: D3D11_TEXTURE2D_DESC,
+        content: (u32, u32),
+    ) -> Result<ID3D11Texture2D> {
         unsafe {
             let source = if desc.BindFlags & D3D11_BIND_SHADER_RESOURCE.0 as u32 == 0 {
                 if self.scratch.is_none() {
@@ -165,14 +203,24 @@ impl ToneMapper {
             } else {
                 input
             };
+            let uv_scale = [
+                (content.0.min(desc.Width) as f32) / (desc.Width.max(1) as f32),
+                (content.1.min(desc.Height) as f32) / (desc.Height.max(1) as f32),
+                0.0f32,
+                0.0f32,
+            ];
+            self.context
+                .UpdateSubresource(&self.params, 0, None, uv_scale.as_ptr().cast(), 0, 0);
             let mut srv = None;
             gpu.device.CreateShaderResourceView(source, None, Some(&mut srv))?;
             self.context.CSSetShader(&self.shader, None);
+            self.context.CSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
+            self.context.CSSetConstantBuffers(0, Some(&[Some(self.params.clone())]));
             self.context.CSSetShaderResources(0, Some(&[srv]));
             self.context
                 .CSSetUnorderedAccessViews(0, 1, Some(&Some(self.view.clone())), None);
             self.context
-                .Dispatch(desc.Width.div_ceil(8), desc.Height.div_ceil(8), 1);
+                .Dispatch(self.output_size.0.div_ceil(8), self.output_size.1.div_ceil(8), 1);
             let mut commands = None;
             self.context.FinishCommandList(false, Some(&mut commands))?;
             gpu.context.ExecuteCommandList(commands.as_ref().unwrap(), true);
@@ -256,7 +304,8 @@ impl Converter {
             outputs.push((tex, ov.unwrap()));
         }
         let tone_mapper = if input_format == DXGI_FORMAT_R16G16B16A16_FLOAT && !supports_scrgb(&enumerator, format) {
-            Some(ToneMapper::new(gpu, input)?)
+            let tm_size = fit_bgra(input, output);
+            Some(ToneMapper::new(gpu, tm_size)?)
         } else {
             None
         };
@@ -372,14 +421,20 @@ impl Converter {
                 self.format,
             )?;
         }
+        let cw = content.0.min(tex_size.0);
+        let ch = content.1.min(tex_size.1);
         let mapped = self
             .tone_mapper
             .as_mut()
-            .map(|m| m.map(&self.gpu, input, in_desc))
+            .map(|m| {
+                m.map(&self.gpu, input, in_desc, (cw, ch))
+                    .map(|tex| (tex, m.output_size))
+            })
             .transpose()?;
-        let input = mapped.as_ref().unwrap_or(input);
-        let cw = content.0.min(tex_size.0);
-        let ch = content.1.min(tex_size.1);
+        let (input, src_w, src_h) = match &mapped {
+            Some((tex, (w, h))) => (tex, *w, *h),
+            None => (input, cw, ch),
+        };
         let bounds = (self.out_width, self.out_height);
         let (dw, dh) = if self.format == DXGI_FORMAT_NV12 {
             fit_size((cw, ch), bounds)
@@ -422,8 +477,8 @@ impl Converter {
             let src = RECT {
                 left: 0,
                 top: 0,
-                right: cw as i32,
-                bottom: ch as i32,
+                right: src_w as i32,
+                bottom: src_h as i32,
             };
             let dst = RECT {
                 left: dx as i32,
@@ -647,7 +702,38 @@ impl DirectSwapChain {
         slice: u32,
         surface: &crate::view::DirectSurface,
     ) -> Result<()> {
-        let out_size = (content.0.max(2), content.1.max(2));
+        let _ = self.present_with_options(
+            texture,
+            surface,
+            PresentOptions {
+                tex_size,
+                content,
+                target_size: content,
+                slice,
+                non_blocking: false,
+            },
+        )?;
+        Ok(())
+    }
+
+    /// Presents `texture` scaled to `opts.target_size` (e.g. a downscaled
+    /// preview tile). When `opts.non_blocking` is true and the swap chain's
+    /// waitable latency handle is not immediately signaled, skips the frame and
+    /// returns `Ok(false)` instead of blocking the video encoding thread.
+    pub(crate) fn present_with_options(
+        &mut self,
+        texture: &ID3D11Texture2D,
+        surface: &crate::view::DirectSurface,
+        opts: PresentOptions,
+    ) -> Result<bool> {
+        let PresentOptions {
+            tex_size,
+            content,
+            target_size,
+            slice,
+            non_blocking,
+        } = opts;
+        let out_size = (target_size.0.max(2), target_size.1.max(2));
         if tex_size != self.input_size || out_size != self.out_size {
             let (enumerator, processor) = Converter::make_processor(&self.vdev, tex_size, out_size)?;
             if out_size != self.out_size {
@@ -684,22 +770,47 @@ impl DirectSwapChain {
             && !supports_scrgb(&self.enumerator, DXGI_FORMAT_B8G8R8A8_UNORM)
         {
             if self.tone_mapper.is_none() {
-                self.tone_mapper = Some(ToneMapper::new(&self.gpu, tex_size)?)
+                self.tone_mapper = Some(ToneMapper::new(&self.gpu, out_size)?)
             }
-            let mapped = self.tone_mapper.as_mut().unwrap().map(&self.gpu, texture, desc)?;
-            self.blit_slice(&mapped, content, 0)
+            let mapped = self
+                .tone_mapper
+                .as_mut()
+                .unwrap()
+                .map(&self.gpu, texture, desc, content)?;
+            self.blit_slice(&mapped, out_size, 0, non_blocking)
         } else {
-            self.blit_slice(texture, content, slice)
+            self.blit_slice(texture, content, slice, non_blocking)
         }
     }
 
     /// Blits `nv12` directly into the swap chain and calls `Present(0, 0)`
     /// (also usable standalone in GPU round-trip tests without a window visual).
     pub fn blit_and_present(&self, nv12: &ID3D11Texture2D, content: (u32, u32)) -> Result<()> {
-        self.blit_slice(nv12, content, 0)
+        let _ = self.blit_slice(nv12, content, 0, false)?;
+        Ok(())
     }
 
-    fn blit_slice(&self, texture: &ID3D11Texture2D, content: (u32, u32), slice: u32) -> Result<()> {
+    fn blit_slice(
+        &self,
+        texture: &ID3D11Texture2D,
+        content: (u32, u32),
+        slice: u32,
+        non_blocking: bool,
+    ) -> Result<bool> {
+        // Keep the wait bounded even while the window is occluded or detached.
+        // Non-blocking callers (local preview on the encode thread) skip a busy
+        // swap chain rather than stalling encoding or piling up DWM presents.
+        let wait_ms = if non_blocking { 0 } else { 8 };
+        match unsafe { WaitForSingleObject(self.latency, wait_ms) } {
+            WAIT_OBJECT_0 => {}
+            WAIT_TIMEOUT => {
+                unsafe { self.gpu.device.GetDeviceRemovedReason()? };
+                if non_blocking {
+                    return Ok(false);
+                }
+            }
+            _ => return Err(windows::core::Error::from_thread().into()),
+        }
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         unsafe { texture.GetDesc(&mut desc) };
         self.configure_colors(desc.Format);
@@ -739,8 +850,8 @@ impl DirectSwapChain {
         let src = RECT {
             left: 0,
             top: 0,
-            right: content.0.min(self.input_size.0) as i32,
-            bottom: content.1.min(self.input_size.1) as i32,
+            right: content.0.min(desc.Width) as i32,
+            bottom: content.1.min(desc.Height) as i32,
         };
         let dst = RECT {
             left: 0,
@@ -748,12 +859,6 @@ impl DirectSwapChain {
             right: self.out_size.0 as i32,
             bottom: self.out_size.1 as i32,
         };
-        // Keep the wait bounded even while the window is occluded or detached.
-        match unsafe { WaitForSingleObject(self.latency, 8) } {
-            WAIT_OBJECT_0 => {}
-            WAIT_TIMEOUT => unsafe { self.gpu.device.GetDeviceRemovedReason()? },
-            _ => return Err(windows::core::Error::from_thread().into()),
-        }
         let mut streams = [D3D11_VIDEO_PROCESSOR_STREAM {
             Enable: true.into(),
             pInputSurface: ManuallyDrop::new(Some(iv)),
@@ -776,12 +881,20 @@ impl DirectSwapChain {
         unsafe { self.swap_chain.Present(0, DXGI_PRESENT(0)) }
             .ok()
             .context("direct swap chain Present")?;
-        Ok(())
+        Ok(true)
     }
 
     pub fn gpu(&self) -> &Gpu {
         &self.gpu
     }
+}
+
+pub(crate) struct PresentOptions {
+    pub tex_size: (u32, u32),
+    pub content: (u32, u32),
+    pub target_size: (u32, u32),
+    pub slice: u32,
+    pub non_blocking: bool,
 }
 
 impl Drop for DirectSwapChain {

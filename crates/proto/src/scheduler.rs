@@ -28,6 +28,37 @@ pub fn video_quinn_buffer_cap(cwnd: u64, pacing_bps: Option<u64>) -> usize {
     cwnd_cap.min(time_cap.max(MIN_CAP)).clamp(MIN_CAP, MAX_CAP) as usize
 }
 
+/// Lock-free snapshot of [`HopFecState`] parameters used to compute parity
+/// counts outside the mutex during full-frame RS packetization.
+#[derive(Debug, Clone, Copy)]
+pub struct HopFecSnapshot {
+    enabled: bool,
+    loss_rate: f64,
+    avg_burst: f64,
+    queueing_congested: bool,
+}
+
+impl HopFecSnapshot {
+    pub fn avg_burst(&self) -> f64 {
+        self.avg_burst
+    }
+
+    pub fn choose_parity_m(&self, k: usize, total_blocks: usize, interleave_depth: usize, is_keyframe: bool) -> usize {
+        if !self.enabled {
+            return 0;
+        }
+        compute_adaptive_parity(AdaptiveFecInput {
+            k,
+            total_blocks,
+            interleave_depth,
+            loss_rate: self.loss_rate,
+            avg_burst: self.avg_burst,
+            is_keyframe,
+            queueing_congested: self.queueing_congested,
+        })
+    }
+}
+
 /// Per-hop adaptive FEC controller driven by receiver `LinkFeedbackDatagram`s
 /// and local queueing congestion signals.
 #[derive(Debug, Clone)]
@@ -84,6 +115,28 @@ impl HopFecState {
         }
     }
 
+    /// Takes a lightweight lock-free snapshot for computing parity counts
+    /// outside the mutex during full-frame RS packetization.
+    pub fn snapshot(&self) -> HopFecSnapshot {
+        HopFecSnapshot {
+            enabled: self.enabled,
+            loss_rate: self.loss_rate,
+            avg_burst: self.avg_burst,
+            queueing_congested: self.queueing_congested,
+        }
+    }
+
+    /// Records the observed `(k, m)` parity overhead from an off-lock
+    /// packetization pass into the smoothed `overhead_ewma`.
+    pub fn record_overhead(&mut self, k: usize, m: usize) {
+        if !self.enabled {
+            self.overhead_ewma = 0.0;
+            return;
+        }
+        let ratio = m as f64 / k.max(1) as f64;
+        self.overhead_ewma = self.overhead_ewma * 0.85 + ratio * 0.15;
+    }
+
     /// Computes adaptive parity symbol count `m` for one block on this hop.
     pub fn choose_parity_m(
         &mut self,
@@ -92,21 +145,10 @@ impl HopFecState {
         interleave_depth: usize,
         is_keyframe: bool,
     ) -> usize {
-        if !self.enabled {
-            self.overhead_ewma = 0.0;
-            return 0;
-        }
-        let m = compute_adaptive_parity(AdaptiveFecInput {
-            k,
-            total_blocks,
-            interleave_depth,
-            loss_rate: self.loss_rate,
-            avg_burst: self.avg_burst,
-            is_keyframe,
-            queueing_congested: self.queueing_congested,
-        });
-        let ratio = m as f64 / k.max(1) as f64;
-        self.overhead_ewma = self.overhead_ewma * 0.85 + ratio * 0.15;
+        let m = self
+            .snapshot()
+            .choose_parity_m(k, total_blocks, interleave_depth, is_keyframe);
+        self.record_overhead(k, m);
         m
     }
 
@@ -140,8 +182,8 @@ pub fn deduct_fec_budget(wire_budget_bps: u32, fec_overhead_ratio: f64) -> u32 {
 /// selective NACK repair (keeps up to `MAX_CACHED_FRAMES` recent frames).
 pub struct SenderBlockCache {
     max_frames: usize,
-    /// `frame_id -> (block_id -> Vec<source wire Bytes>)`
-    frames: BTreeMap<u32, Vec<Vec<Bytes>>>,
+    /// `frame_id -> (block_id -> Vec<Option<source wire Bytes>>)`
+    frames: BTreeMap<u32, Vec<Vec<Option<Bytes>>>>,
 }
 
 impl SenderBlockCache {
@@ -152,7 +194,10 @@ impl SenderBlockCache {
         }
     }
 
-    pub fn insert_frame(&mut self, frame_id: u32, blocks_sources: Vec<Vec<Bytes>>) {
+    fn evict_if_needed(&mut self, incoming_frame_id: u32) {
+        if self.frames.contains_key(&incoming_frame_id) {
+            return;
+        }
         while self.frames.len() >= self.max_frames {
             if let Some((&oldest, _)) = self.frames.iter().next() {
                 self.frames.remove(&oldest);
@@ -160,7 +205,45 @@ impl SenderBlockCache {
                 break;
             }
         }
-        self.frames.insert(frame_id, blocks_sources);
+    }
+
+    pub fn insert_frame(&mut self, frame_id: u32, blocks_sources: Vec<Vec<Bytes>>) {
+        self.evict_if_needed(frame_id);
+        let wrapped = blocks_sources
+            .into_iter()
+            .map(|sources| sources.into_iter().map(Some).collect())
+            .collect();
+        self.frames.insert(frame_id, wrapped);
+    }
+
+    /// Lazily caches a single source symbol datagram (typically after
+    /// `stamp_tx_seq` mutates the uniquely-owned buffer in place, avoiding a
+    /// redundant 1160-byte copy on every initial source transmission).
+    pub fn insert_source(
+        &mut self,
+        frame_id: u32,
+        block_id: usize,
+        total_blocks: usize,
+        symbol_id: usize,
+        k: usize,
+        raw: Bytes,
+    ) {
+        if block_id >= total_blocks || symbol_id >= k {
+            return;
+        }
+        self.evict_if_needed(frame_id);
+        let blocks = self
+            .frames
+            .entry(frame_id)
+            .or_insert_with(|| vec![Vec::new(); total_blocks]);
+        if blocks.len() < total_blocks {
+            blocks.resize_with(total_blocks, Vec::new);
+        }
+        let sources = &mut blocks[block_id];
+        if sources.len() < k {
+            sources.resize(k, None);
+        }
+        sources[symbol_id] = Some(raw);
     }
 
     pub fn clear(&mut self) {
@@ -180,6 +263,7 @@ impl SenderBlockCache {
         for (idx, raw) in sources.iter().enumerate() {
             if idx < 32
                 && ((nack.missing_bitmap >> idx) & 1) != 0
+                && let Some(raw) = raw
                 && let Ok(stamped) = VideoSymbolDatagram::restamp(raw.clone(), streamer_id, 0, true, 0)
             {
                 out.push(stamped);
@@ -237,6 +321,68 @@ impl VideoSendScheduler {
 
     pub fn queued_bytes(&self) -> usize {
         self.queued_bytes
+    }
+
+    pub fn max_queued_bytes(&self) -> usize {
+        self.max_queued_bytes
+    }
+
+    /// Returns true if an incoming delta frame of `estimated_bytes` can fit
+    /// after pruning expired packets.
+    pub fn can_fit_delta(&mut self, estimated_bytes: usize, now: Instant) -> bool {
+        self.prune_expired(now);
+        self.queued_bytes.saturating_add(estimated_bytes) <= self.max_queued_bytes
+    }
+
+    /// Estimates how long to sleep before Quinn's video datagram buffer has
+    /// drained enough space for the next burst, avoiding busy-spin `yield_now`
+    /// loops while maintaining full pacing throughput.
+    pub fn estimate_space_wait(
+        avail_bytes: usize,
+        cap_bytes: usize,
+        pending_bytes: usize,
+        pacing_bps: Option<u64>,
+    ) -> Duration {
+        const MIN_WAIT_US: u64 = 1_000;
+        const MAX_WAIT_US: u64 = 6_000;
+        let Some(bps) = pacing_bps.filter(|&p| p > 0) else {
+            return Duration::from_millis(2);
+        };
+        // Wait until at least ~1/3 of the Quinn buffer cap (or the remaining
+        // queued bytes, whichever is smaller) is available for a clean batch.
+        let target_bytes = (cap_bytes / 3)
+            .min(pending_bytes)
+            .clamp(MAX_VIDEO_DATAGRAM, cap_bytes.max(MAX_VIDEO_DATAGRAM));
+        let deficit = target_bytes.saturating_sub(avail_bytes).max(MAX_VIDEO_DATAGRAM);
+        // time_us = deficit_bytes * 8_000_000 / pacing_bps
+        let wait_us = (deficit as u128)
+            .saturating_mul(8_000_000)
+            .div_ceil(u128::from(bps))
+            .clamp(u128::from(MIN_WAIT_US), u128::from(MAX_WAIT_US)) as u64;
+        Duration::from_micros(wait_us)
+    }
+
+    /// Enqueues an entire frame atomically. For delta frames, drops the whole
+    /// frame cleanly on overflow rather than transmitting a truncated tail that
+    /// cannot be decoded and would trigger useless NACK repairs.
+    pub fn push_video_frame(&mut self, pkts: Vec<ScheduledDatagram>, keyframe: bool, now: Instant) -> bool {
+        self.prune_expired(now);
+        if pkts.is_empty() {
+            return false;
+        }
+        if now >= pkts[0].deadline {
+            self.dropped_expired += pkts.len() as u64;
+            return false;
+        }
+        let total_bytes: usize = pkts.iter().map(|p| p.bytes.len()).sum();
+        if !keyframe && self.queued_bytes.saturating_add(total_bytes) > self.max_queued_bytes {
+            self.dropped_overflow += pkts.len() as u64;
+            return false;
+        }
+        for pkt in pkts {
+            self.push_video(pkt, now);
+        }
+        true
     }
 
     pub fn is_empty(&self) -> bool {
@@ -519,5 +665,123 @@ mod tests {
         );
         let cap_80m = video_quinn_buffer_cap(300_000, Some(80_000_000));
         assert!((90_000..=112_000).contains(&cap_80m), "cap_80m={cap_80m}");
+    }
+
+    #[test]
+    fn hop_fec_snapshot_matches_stateful_parity_and_ewma() {
+        let now = Instant::now();
+        let mut a = HopFecState::new(true);
+        let mut b = HopFecState::new(true);
+        a.on_local_path_sample(0.03, false, now);
+        b.on_local_path_sample(0.03, false, now);
+
+        let snap = b.snapshot();
+        for &(k, blocks, depth, kf) in &[(32, 4, 4, true), (16, 2, 2, false), (8, 1, 1, false)] {
+            let ma = a.choose_parity_m(k, blocks, depth, kf);
+            let mb = snap.choose_parity_m(k, blocks, depth, kf);
+            assert_eq!(ma, mb);
+            b.record_overhead(k, mb);
+        }
+        assert!((a.overhead_ratio() - b.overhead_ratio()).abs() < 1e-12);
+    }
+
+    #[test]
+    fn sender_block_cache_lazy_insert_source_resolves_nack() {
+        use crate::VideoCodec;
+        use crate::video_dgram::{FramePacketizeMeta, packetize_frame};
+
+        let mut cache = SenderBlockCache::new(4);
+        let payload = vec![0xABu8; 3_000];
+        let blocks = packetize_frame(
+            FramePacketizeMeta {
+                streamer_id: 0,
+                share_id: 7,
+                gop_id: 1,
+                frame_id: 42,
+                timestamp_us: 1000,
+                codec: VideoCodec::H264,
+                color_flags: crate::COLOR_BT709,
+                width: 1920,
+                height: 1080,
+                fps: 60,
+                keyframe: true,
+            },
+            &payload,
+            |_, _, _| 0,
+        )
+        .unwrap();
+        let total_blocks = blocks.len();
+        for (bid, blk) in blocks.iter().enumerate() {
+            let k = blk.sources.len();
+            for (sid, raw) in blk.sources.iter().enumerate() {
+                // Simulate in-place stamp_tx_seq before lazy caching.
+                let stamped = VideoSymbolDatagram::stamp_tx_seq(raw.clone(), (sid + 1) as u32);
+                cache.insert_source(42, bid, total_blocks, sid, k, stamped);
+            }
+        }
+        let nack = NackDatagram {
+            keyframe: true,
+            streamer_id: 0,
+            share_id: 7,
+            frame_id: 42,
+            block_id: 0,
+            k: blocks[0].sources.len() as u8,
+            missing_bitmap: 0b101,
+            remaining_deadline_ms: 100,
+        };
+        let repairs = cache.resolve_nack(&nack, 9);
+        assert_eq!(repairs.len(), 2);
+        for repair in repairs {
+            let dec = VideoSymbolDatagram::decode(repair).unwrap();
+            assert!(dec.header.repair);
+            assert_eq!(dec.header.streamer_id, 9);
+        }
+    }
+
+    #[test]
+    fn push_video_frame_drops_entire_delta_on_overflow_without_partial_tail() {
+        let now = Instant::now();
+        let mut sched = VideoSendScheduler::new(3 * 1024 * 1024);
+        let cap = sched.max_queued_bytes();
+        // Fill almost to capacity so a 4-packet delta frame cannot fit whole.
+        let filler_pkts: Vec<ScheduledDatagram> = (0..(cap / 1024 - 2))
+            .map(|i| ScheduledDatagram {
+                frame_id: 1 + (i as u32 / 100),
+                gop_id: 1,
+                keyframe: false,
+                parity: false,
+                enqueued: now,
+                deadline: now + Duration::from_millis(200),
+                bytes: Bytes::from(vec![0u8; 1024]),
+            })
+            .collect();
+        assert!(sched.push_video_frame(filler_pkts, false, now));
+        let before_bytes = sched.queued_bytes();
+
+        let big_delta: Vec<ScheduledDatagram> = (0..4)
+            .map(|_| ScheduledDatagram {
+                frame_id: 999,
+                gop_id: 1,
+                keyframe: false,
+                parity: false,
+                enqueued: now,
+                deadline: now + Duration::from_millis(200),
+                bytes: Bytes::from(vec![1u8; 1024]),
+            })
+            .collect();
+        assert!(!sched.push_video_frame(big_delta, false, now));
+        assert_eq!(sched.queued_bytes(), before_bytes);
+        assert_eq!(sched.dropped_overflow, 4);
+    }
+
+    #[test]
+    fn estimate_space_wait_scales_with_pacing_and_is_bounded() {
+        let slow = VideoSendScheduler::estimate_space_wait(0, 12_000, 50_000, Some(4_000_000));
+        let fast = VideoSendScheduler::estimate_space_wait(0, 111_000, 200_000, Some(80_000_000));
+        let none = VideoSendScheduler::estimate_space_wait(0, 12_000, 50_000, None);
+        assert!((Duration::from_millis(1)..=Duration::from_millis(6)).contains(&slow));
+        assert!((Duration::from_millis(1)..=Duration::from_millis(6)).contains(&fast));
+        assert!(slow >= fast, "slow={slow:?} fast={fast:?}");
+        assert_eq!(none, Duration::from_millis(2));
     }
 }

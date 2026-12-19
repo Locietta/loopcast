@@ -10,6 +10,7 @@ use log::{info, warn};
 use wasapi::{AudioClient, Direction, SampleType, StreamMode, WaveFormat};
 
 use crate::com::Apartment;
+use crate::timer::MmcssGuard;
 
 pub const SAMPLE_RATE: u32 = 48_000;
 pub const CHANNELS: u32 = 2;
@@ -53,6 +54,15 @@ impl AudioCapture {
 
     pub(crate) fn start_observed(
         target: AudioTarget,
+        on_chunk: impl FnMut(Vec<i16>) -> Result<()> + Send + 'static,
+        on_error: impl FnOnce(&anyhow::Error) + Send + 'static,
+    ) -> Result<Self> {
+        Self::start_gated(target, || true, on_chunk, on_error)
+    }
+
+    pub(crate) fn start_gated(
+        target: AudioTarget,
+        is_active: impl Fn() -> bool + Send + 'static,
         mut on_chunk: impl FnMut(Vec<i16>) -> Result<()> + Send + 'static,
         on_error: impl FnOnce(&anyhow::Error) + Send + 'static,
     ) -> Result<Self> {
@@ -65,6 +75,7 @@ impl AudioCapture {
                 .spawn(move || {
                     let r = (|| -> Result<()> {
                         let _com = Apartment::enter().context("CoInitializeEx")?;
+                        let _mmcss = MmcssGuard::pro_audio();
                         let (pid, include) = match target {
                             AudioTarget::IncludeTree(p) => (p, true),
                             AudioTarget::ExcludeTree(p) => (p, false),
@@ -86,13 +97,14 @@ impl AudioCapture {
                         let _ = ready_tx.send(Ok(()));
                         info!("audio: capturing {target:?}");
 
-                        let mut bytes: VecDeque<u8> = VecDeque::new();
+                        let mut bytes: VecDeque<u8> = VecDeque::with_capacity(CHUNK_SAMPLES * 8);
                         let mut pending: Vec<i16> = Vec::with_capacity(CHUNK_SAMPLES * 4);
                         while !stop.load(Ordering::Relaxed) {
                             // Times out while the target is silent; just keep waiting.
                             if event.wait_for_event(200).is_err() {
                                 continue;
                             }
+                            let active = is_active();
                             loop {
                                 let frames = capture.get_next_packet_size().map_err(|e| anyhow!("{e}"))?.unwrap_or(0);
                                 if frames == 0 {
@@ -101,13 +113,23 @@ impl AudioCapture {
                                 capture
                                     .read_from_device_to_deque(&mut bytes)
                                     .map_err(|e| anyhow!("{e}"))?;
+                                if !active {
+                                    bytes.clear();
+                                }
                             }
-                            while bytes.len() >= 4 {
-                                let b = [bytes[0], bytes[1], bytes[2], bytes[3]];
-                                bytes.drain(..4);
+                            if !active {
+                                bytes.clear();
+                                pending.clear();
+                                continue;
+                            }
+                            let contiguous = bytes.make_contiguous();
+                            let (chunks, _) = contiguous.as_chunks::<4>();
+                            let sample_bytes = chunks.len() * 4;
+                            for &b in chunks {
                                 let s = f32::from_le_bytes(b).clamp(-1.0, 1.0);
                                 pending.push((s * i16::MAX as f32) as i16);
                             }
+                            bytes.drain(..sample_bytes);
                             let mut start = 0;
                             while pending.len() - start >= CHUNK_SAMPLES {
                                 on_chunk(pending[start..start + CHUNK_SAMPLES].to_vec())?;

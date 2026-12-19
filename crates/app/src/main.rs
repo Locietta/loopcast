@@ -47,9 +47,10 @@ fn main() {
     let settings = Settings::load();
     let writer = SettingsWriter::new();
     let app_writer = writer.clone();
+    let workers = std::thread::available_parallelism().map_or(4, |n| n.get().clamp(3, 6));
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
-        .worker_threads(3)
+        .worker_threads(workers)
         .thread_name("loopcast-rt")
         .build()
         .expect("tokio runtime");
@@ -65,8 +66,9 @@ fn main() {
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, initial_size(), cx))),
             window_min_size: Some(size(px(760.), px(520.))),
-            // Video tiles must not drop to ~30 fps while another app has focus.
-            inactive_frame_interval: None,
+            // Keep GPUI's default unfocused frame-rate throttle (~30 fps):
+            // DirectComposition video surfaces present at full 60 fps
+            // independently of GPUI chrome repaints.
             // Self-drawn title bar (app/title_bar.rs). The title still names
             // the taskbar / Alt-Tab entry, so it must not be `None`.
             titlebar: Some(TitlebarOptions {

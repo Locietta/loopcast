@@ -219,9 +219,10 @@ impl Capture {
         let report_dirty = session
             .SetDirtyRegionMode(GraphicsCaptureDirtyRegionMode::ReportOnly)
             .is_ok();
-        // Sample at twice the target cadence to avoid phase-locking to WGC.
+        // Sample slightly faster than target cadence (~1.18x) to avoid WGC
+        // phase-lock beats without paying the 2x full-resolution capture tax.
         let _ = session.SetMinUpdateInterval(TimeSpan {
-            Duration: 5_000_000i64.checked_div(max_fps as i64).unwrap_or(0),
+            Duration: wgc_min_interval_100ns(max_fps),
         });
 
         let slot = Arc::new(FrameSlot::default());
@@ -298,6 +299,15 @@ impl Capture {
         })
     }
 
+    /// Dynamically adjusts the WGC minimum update interval (Windows 11 24H2+)
+    /// so idle or down-laddered streams stop acquiring unnecessary full-resolution
+    /// frames. Unsupported OS builds silently ignore the request.
+    pub fn set_min_update_fps(&self, target_fps: u32) {
+        let _ = self.session.SetMinUpdateInterval(TimeSpan {
+            Duration: wgc_min_interval_100ns(target_fps),
+        });
+    }
+
     pub fn size(&self) -> (u32, u32) {
         self.item
             .Size()
@@ -311,6 +321,13 @@ impl Drop for Capture {
         let _ = self.session.Close();
         let _ = self.pool.Close();
     }
+}
+
+/// Computes the WGC `MinUpdateInterval` in 100 ns units with mild (~1.18x)
+/// headroom to avoid phase-locking without doubling full-res capture traffic.
+pub(crate) fn wgc_min_interval_100ns(target_fps: u32) -> i64 {
+    let fps = i64::from(target_fps.clamp(1, 240));
+    8_500_000 / fps
 }
 
 #[cfg(test)]
@@ -336,6 +353,15 @@ mod tests {
         for (w, h, expected) in [(0, 0, (2, 2)), (1, 300, (2, 300)), (640, 480, (640, 480))] {
             let size = pool_size(SizeInt32 { Width: w, Height: h });
             assert_eq!((size.Width, size.Height), expected);
+        }
+    }
+
+    #[test]
+    fn wgc_min_interval_avoids_2x_oversampling() {
+        for fps in [1u32, 5, 30, 60] {
+            let interval = wgc_min_interval_100ns(fps);
+            assert!(interval > 5_000_000 / i64::from(fps), "fps={fps} interval={interval}");
+            assert!(interval < 10_000_000 / i64::from(fps), "fps={fps} interval={interval}");
         }
     }
 }

@@ -55,10 +55,16 @@ fn room_invite(state: &RoomState) -> Option<String> {
         .map(|server| format_relay_invite(server, &state.room))
 }
 
-fn stage_presentation(identity: &str, focus: Option<&str>, popped: bool, reconnecting: bool) -> Presentation {
+fn stage_presentation(
+    identity: &str,
+    focus: Option<&str>,
+    popped: bool,
+    reconnecting: bool,
+    window_visible: bool,
+) -> Presentation {
     if popped {
         Presentation::PoppedOut
-    } else if reconnecting || focus.is_some_and(|focused| identity != focused) {
+    } else if !window_visible || reconnecting || focus.is_some_and(|focused| identity != focused) {
         Presentation::Hidden
     } else {
         Presentation::Visible
@@ -145,6 +151,7 @@ pub struct LoopcastApp {
     hotkeys: Option<Hotkeys>,
     notifications: Option<Notifications>,
     hwnd: Option<isize>,
+    window_visible: bool,
     quitting: bool,
     /// The one-time close-to-tray explanation is open.
     tray_notice_open: bool,
@@ -293,6 +300,16 @@ impl LoopcastApp {
                 }
             });
         }));
+        subscriptions.push(cx.observe_window_visibility(window, |this, visibility, _, cx| {
+            let visible = visibility.is_visible();
+            if this.window_visible != visible {
+                this.window_visible = visible;
+                this.update_video_sizes(cx);
+                if visible {
+                    cx.notify();
+                }
+            }
+        }));
         let weak = cx.entity().downgrade();
         window.on_window_should_close(cx, move |window, cx| {
             weak.update(cx, |this, cx| this.should_close(window, cx))
@@ -353,6 +370,7 @@ impl LoopcastApp {
             hotkeys,
             notifications,
             hwnd,
+            window_visible: window.is_visible(),
             quitting: false,
             tray_notice_open: false,
             _tasks: tasks,
@@ -459,6 +477,9 @@ impl LoopcastApp {
             loop {
                 cx.background_executor().timer(Duration::from_millis(80)).await;
                 let alive = this.update(cx, |this, cx| {
+                    if !this.window_visible {
+                        return;
+                    }
                     if this.video_controls_until.is_some_and(|t| t <= Instant::now()) {
                         this.video_controls_until = None;
                         cx.notify();
@@ -504,10 +525,11 @@ impl LoopcastApp {
 
     fn update_video_sizes(&mut self, cx: &mut App) {
         let reconnecting = self.stage_reconnecting();
+        let window_visible = self.window_visible;
         let mut sync = |identity: &str, view: &Entity<VideoView>| {
             let popped = self.popouts.contains_key(identity) || self.opening_popouts.contains(&view.entity_id());
             let focus = self.focus.as_deref();
-            let mode = stage_presentation(identity, focus, popped, reconnecting);
+            let mode = stage_presentation(identity, focus, popped, reconnecting, window_visible);
             view.update(cx, |v, cx| v.set_presentation(mode, cx));
             if popped || focus == Some(identity) {
                 None
@@ -790,7 +812,7 @@ impl LoopcastApp {
                     window.push_notification(note, cx);
                 }
             }
-            Event::ShareStats(_) => {}
+            Event::ShareStats(_) => return,
             Event::Error(e) => window.push_notification(Notification::error(e), cx),
             Event::Notice(e) => window.push_notification(Notification::warning(e), cx),
         }
@@ -981,6 +1003,8 @@ impl LoopcastApp {
         {
             if self.settings.ui.tray_notice_shown {
                 // No toast here: nobody would see it on the hidden window.
+                self.window_visible = false;
+                self.update_video_sizes(cx);
                 set_window_visible(hwnd, false);
             } else {
                 // First time: explain where the window goes (the mic stays live).
@@ -1029,6 +1053,8 @@ impl LoopcastApp {
                             this.settings.ui.tray_notice_shown = true;
                             this.save_settings(cx);
                             if let Some(hwnd) = this.hwnd {
+                                this.window_visible = false;
+                                this.update_video_sizes(cx);
                                 set_window_visible(hwnd, false);
                             }
                         });
@@ -1044,6 +1070,11 @@ impl LoopcastApp {
     fn show_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(hwnd) = self.hwnd {
             set_window_visible(hwnd, true);
+        }
+        if !self.window_visible {
+            self.window_visible = true;
+            self.update_video_sizes(cx);
+            cx.notify();
         }
         // gpui defers this to its executor (and handles the foreground lock).
         window.activate_window();
@@ -1648,12 +1679,17 @@ mod tests {
     fn focus_hides_other_tiles_without_taking_over_popouts() {
         use super::{Presentation::*, stage_presentation};
         for id in ["me", "peer"] {
-            assert_eq!(stage_presentation(id, None, false, false), Visible);
-            assert_eq!(stage_presentation(id, Some(id), false, false), Visible);
-            assert_eq!(stage_presentation(id, Some("other"), false, false), Hidden);
-            assert_eq!(stage_presentation(id, Some("other"), true, false), PoppedOut);
-            assert_eq!(stage_presentation(id, None, false, true), Hidden);
-            assert_eq!(stage_presentation(id, None, true, true), PoppedOut);
+            assert_eq!(stage_presentation(id, None, false, false, true), Visible);
+            assert_eq!(stage_presentation(id, Some(id), false, false, true), Visible);
+            assert_eq!(stage_presentation(id, Some("other"), false, false, true), Hidden);
+            assert_eq!(stage_presentation(id, Some("other"), true, false, true), PoppedOut);
+            assert_eq!(stage_presentation(id, None, false, true, true), Hidden);
+            assert_eq!(stage_presentation(id, None, true, true, true), PoppedOut);
+            // Minimized / hidden-to-tray / cloaked main window hides stage tiles
+            // while leaving popped-out windows visible.
+            assert_eq!(stage_presentation(id, None, false, false, false), Hidden);
+            assert_eq!(stage_presentation(id, Some(id), false, false, false), Hidden);
+            assert_eq!(stage_presentation(id, None, true, false, false), PoppedOut);
         }
     }
 

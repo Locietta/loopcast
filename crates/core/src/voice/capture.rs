@@ -73,6 +73,19 @@ struct Processor<'a> {
 impl Processor<'_> {
     fn process(&mut self, input: &Mono, capture_delay: u32) -> Result<()> {
         let state = self.state;
+        let monitoring = state.monitor.load(Relaxed);
+        let silenced = state.muted.load(Relaxed) || state.deafened.load(Relaxed);
+        if !monitoring && silenced {
+            // Skip 48 kHz AEC3/NS/AGC2 DSP completely while muted or deafened;
+            // drain reverse references so the ring buffer never backs up.
+            while self.reverse.pop().is_ok() {}
+            state.input_level.store(0.0f32.to_bits(), Relaxed);
+            let _ = self.gate.open(state.config.read().mode, 0.0, true);
+            state.transmitting.store(false, Relaxed);
+            state.submit_mic(&[0; FRAMES]);
+            state.captured.fetch_add(1, Relaxed);
+            return Ok(());
+        }
         let filters = Filters::read(state);
         if self.filters != filters {
             self.apm.apply_config(filters.config());
@@ -92,7 +105,6 @@ impl Processor<'_> {
         }
         let level = dsp::rms(&block);
         state.input_level.store(level.to_bits(), Relaxed);
-        let monitoring = state.monitor.load(Relaxed);
         if monitoring {
             let mut mixer = state.mixer.lock();
             if state.monitor.load(Relaxed) {
@@ -102,11 +114,7 @@ impl Processor<'_> {
                 mixer.monitor.push_back(block);
             }
         }
-        let open = self.gate.open(
-            state.config.read().mode,
-            level,
-            monitoring || state.muted.load(Relaxed) || state.deafened.load(Relaxed),
-        );
+        let open = self.gate.open(state.config.read().mode, level, monitoring || silenced);
         state.transmitting.store(open, Relaxed);
         if !open {
             block.fill(0);

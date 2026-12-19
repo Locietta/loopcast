@@ -9,7 +9,7 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use loopcast_core::view::FrameMailbox;
 
-use crate::video_view::{FrameSize, VideoView};
+use crate::video_view::{FrameSize, Presentation, VideoView};
 use crate::win32::{self, MIN_CLIENT, StreamAspect};
 
 const IDLE: Duration = Duration::from_millis(2500);
@@ -100,14 +100,25 @@ pub fn open(name: String, mailbox: FrameMailbox, local: bool, cx: &mut App) -> T
             ..Default::default()
         }),
         window_min_size: Some(size(px(MIN_CLIENT.0 as f32), px(MIN_CLIENT.1 as f32))),
-        inactive_frame_interval: None,
         is_resizable: true,
         ..Default::default()
     };
     let opened = gpui_kit::open_window(options, cx, move |window, cx| {
         let video = cx.new(|cx| VideoView::new(mailbox, window, cx));
         let controls = cx.new(|cx| Controls::new(name.into(), local, frame, video.clone(), window, cx));
-        cx.new(|_| Popout { video, controls })
+        cx.new(|cx| {
+            let video_for_vis = video.clone();
+            cx.observe_window_visibility(window, move |_: &mut Popout, visibility, _, cx| {
+                let mode = if visibility.is_visible() {
+                    Presentation::Visible
+                } else {
+                    Presentation::Hidden
+                };
+                video_for_vis.update(cx, |v, cx| v.set_presentation(mode, cx));
+            })
+            .detach();
+            Popout { video, controls }
+        })
     });
     cx.spawn(async move |_| {
         let (handle, view) = opened.await?;

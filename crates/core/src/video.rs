@@ -9,14 +9,12 @@ use anyhow::{Result, anyhow, bail};
 use log::{info, warn};
 use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
-use windows::Win32::System::Threading::{AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW};
-use windows::core::w;
 
 mod ladder;
 
 use self::ladder::QualityLadder;
 use crate::capture::{self, Capture};
-use crate::convert::{BgraReadback, Converter, DirectSwapChain, device_lost, fit_bgra, fit_size};
+use crate::convert::{BgraReadback, Converter, DirectSwapChain, PresentOptions, device_lost, fit_bgra, fit_size};
 use crate::encoder::{
     EncodedFrame, EncoderConfig, EncoderInfo, HardwareEncoder, VideoCodec, cached_hardware_encode_codecs_for_gpu,
     encoder_candidates, encoder_priority_for_adapter, hardware_encoders, scale_bitrate_for_codec,
@@ -270,12 +268,9 @@ impl VideoPipeline {
                 .name("loopcast-video".into())
                 .spawn(move || {
                     unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok()? };
-                    // Request 1 ms timer resolution while encoding so 60 fps pacing
-                    // is never quantized to Windows' 15.625 ms default tick.
-                    let _timer_guard = crate::timer::HighResTimerGuard::acquire();
                     // Give the capture clock its media scheduling class even when the
                     // UI is in the background. MMCSS can be disabled by local policy.
-                    let mmcss = unsafe { AvSetMmThreadCharacteristicsW(w!("Capture"), &mut 0) };
+                    let _mmcss = crate::timer::MmcssGuard::capture();
                     let r = run(
                         opts,
                         initial_codec,
@@ -286,9 +281,6 @@ impl VideoPipeline {
                         preview,
                         preview_control,
                     );
-                    if let Ok(handle) = mmcss {
-                        let _ = unsafe { AvRevertMmThreadCharacteristics(handle) };
-                    }
                     on_exit(&r);
                     unsafe { CoUninitialize() };
                     if let Err(e) = &r {
@@ -702,6 +694,8 @@ fn run<S: VideoSink>(
     let mut preview_binding = None;
     let mut failed_binding = None;
     let mut idle = false;
+    let mut last_capture_fps = opts.fps;
+    let mut timer_guard: Option<crate::timer::HighResTimerGuard> = None;
     let mut last_encode = started;
     let mut last_keyframe_at = started;
     let mut next_due = started;
@@ -959,6 +953,23 @@ fn run<S: VideoSink>(
         };
         let want_key = target_bps > 0 && keyframes.due(now, cooldown);
         let visible = preview.as_ref().filter(|m| !m.is_direct_hidden());
+        // Dynamically pace WGC capture and 1 ms timer resolution to match actual
+        // consumption: 1 fps when idle+hidden, 5 fps when idle with visible
+        // preview, and `active_fps` while actively encoding for viewers.
+        let desired_capture_fps = if idle {
+            if visible.is_some() { 5 } else { 1 }
+        } else {
+            active_fps
+        };
+        if desired_capture_fps != last_capture_fps {
+            capture.set_min_update_fps(desired_capture_fps);
+            last_capture_fps = desired_capture_fps;
+        }
+        if idle {
+            timer_guard = None;
+        } else if timer_guard.is_none() {
+            timer_guard = Some(crate::timer::HighResTimerGuard::acquire());
+        }
         let direct = visible.and_then(|m| m.active_direct_surface());
         let binding = direct.as_ref().map(|s| (s.id(), s.visual_epoch()));
         let preview_changed = preview_binding != binding;
@@ -977,7 +988,15 @@ fn run<S: VideoSink>(
             mailbox.push(frame);
         }
         let now = Instant::now();
-        let active_interval = if idle { Duration::from_millis(200) } else { interval };
+        let active_interval = if idle {
+            if visible.is_some() {
+                Duration::from_millis(200)
+            } else {
+                Duration::from_millis(500)
+            }
+        } else {
+            interval
+        };
         let due_for_keepalive = !idle && (want_key || last_encode.elapsed() >= Duration::from_millis(1200));
         if !ready_for_input
             || converter
@@ -988,10 +1007,15 @@ fn run<S: VideoSink>(
             continue;
         }
         if now < next_due {
-            let delay = (next_due - now).min(Duration::from_millis(16));
+            let max_sleep = if idle && visible.is_none() {
+                Duration::from_millis(100)
+            } else {
+                Duration::from_millis(16)
+            };
+            let delay = (next_due - now).min(max_sleep);
             // Wait on the WGC condvar instead of blind sleeping so new frames
             // wake up immediately once the pacing interval elapses.
-            if !capture.slot.has_frame() {
+            if !capture.slot.has_frame() || (idle && visible.is_none()) {
                 capture.slot.wait_ready(delay);
             } else {
                 std::thread::sleep(delay.min(Duration::from_millis(2)));
@@ -1005,9 +1029,14 @@ fn run<S: VideoSink>(
             && (last_preview_size != Some(preview_size) || (preview_dirty && now >= next_preview));
         if !capture.slot.has_frame() && !due_for_keepalive && !refresh_preview {
             // Static desktop / idle window: sleep on the WGC condvar (up to 16 ms
-            // so PLI/codec/stop checks stay snappy) and wake the instant a new
-            // compositor frame arrives — zero polling jitter and zero wasted encodes.
-            capture.slot.wait_ready(Duration::from_millis(16));
+            // while active, 100 ms when idle & hidden) and wake immediately on
+            // new frames.
+            let wait = if idle && visible.is_none() {
+                Duration::from_millis(100)
+            } else {
+                Duration::from_millis(16)
+            };
+            capture.slot.wait_ready(wait);
             continue;
         }
 
@@ -1040,16 +1069,32 @@ fn run<S: VideoSink>(
             if let Some(surface) = direct.as_ref()
                 && failed_binding != binding
             {
-                let result = (|| -> Result<()> {
+                let direct_size = fit_bgra(content, preview_size);
+                let result = (|| -> Result<bool> {
                     let sc = match &mut presenter {
                         Some(sc) => sc,
-                        None => presenter.insert(DirectSwapChain::new(&gpu, tex_size, content)?),
+                        None => presenter.insert(DirectSwapChain::new(&gpu, tex_size, direct_size)?),
                     };
-                    sc.present_slice(&frame.texture, tex_size, content, 0, surface)
+                    sc.present_with_options(
+                        &frame.texture,
+                        surface,
+                        PresentOptions {
+                            tex_size,
+                            content,
+                            target_size: direct_size,
+                            slice: 0,
+                            non_blocking: true,
+                        },
+                    )
                 })();
                 match result {
-                    Ok(()) => {
-                        mailbox.push_gpu_frame(content.0, content.1, timestamp_us);
+                    Ok(true) => {
+                        mailbox.push_gpu_frame(direct_size.0, direct_size.1, timestamp_us);
+                        presented = true;
+                    }
+                    Ok(false) => {
+                        // Swap chain busy with DWM; skip preview frame instead of
+                        // blocking encoding or falling back to CPU readback.
                         presented = true;
                     }
                     Err(e) if device_lost(&e) => return Err(e),
