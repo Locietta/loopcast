@@ -58,6 +58,14 @@ pub fn enable_dark_frame(h: isize) {
     }
 }
 
+/// Whether the window is visible, not minimized, and currently in the foreground.
+pub fn is_window_foreground(h: isize) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, IsIconic, IsWindowVisible};
+    let hwnd = hwnd(h);
+    // SAFETY: read-only Win32 queries on our own top-level window handle.
+    unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() && GetForegroundWindow() == hwnd }
+}
+
 /// Keeps the window above all non-topmost windows (or undoes that).
 /// `SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE` sends no size/activate messages.
 pub fn set_always_on_top(h: isize, on_top: bool) {

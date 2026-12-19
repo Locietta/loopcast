@@ -150,18 +150,23 @@ impl ChatPanel {
         }
     }
 
-    pub fn push(&mut self, msg: ChatMessage, cx: &mut Context<Self>) {
-        if let Some(old) = self.messages.iter_mut().find(|m| m.id == msg.id) {
+    /// Inserts a message (or updates an existing one with the same id).
+    /// Returns `true` if a new message was added.
+    pub fn push(&mut self, msg: ChatMessage, cx: &mut Context<Self>) -> bool {
+        let added = if let Some(old) = self.messages.iter_mut().find(|m| m.id == msg.id) {
             // Same stream id = an edit.
             old.text = msg.text;
+            false
         } else {
             if !self.visible && !msg.is_local {
                 self.unread += 1;
             }
             self.messages.push(msg);
             self.scroll.scroll_to_bottom();
-        }
+            true
+        };
         cx.notify();
+        added
     }
 
     /// Our message `id` was not sent: it stays, marked, with 重试 / 复制.

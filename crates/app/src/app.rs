@@ -43,10 +43,10 @@ use crate::chat::{ChatEvent, ChatPanel};
 use crate::popout::PopoutWindow;
 use crate::settings_view::{SettingsEvent, SettingsTab, SettingsView};
 use crate::share_picker::{PickerEvent, SharePicker};
-use crate::shell::{HotkeyEvent, Hotkeys, Tray, TrayEvent, TrayState};
+use crate::shell::{HotkeyEvent, Hotkeys, NotificationEvent, Notifications, Tray, TrayEvent, TrayState};
 use crate::video_adapter::{open_popout, video_view};
 use crate::video_view::{DisplaySizeChanged, Presentation, VideoView};
-use crate::win32::{enable_dark_frame, set_window_visible, window_hwnd};
+use crate::win32::{enable_dark_frame, is_window_foreground, set_window_visible, window_hwnd};
 
 fn room_invite(state: &RoomState) -> Option<String> {
     state
@@ -63,6 +63,17 @@ fn stage_presentation(identity: &str, focus: Option<&str>, popped: bool, reconne
     } else {
         Presentation::Visible
     }
+}
+
+fn should_notify_chat(
+    enabled: bool,
+    is_local: bool,
+    is_new: bool,
+    window_foreground: bool,
+    chat_visible: bool,
+    fullscreen_stage: bool,
+) -> bool {
+    enabled && !is_local && is_new && !(window_foreground && chat_visible && !fullscreen_stage)
 }
 
 struct Watched {
@@ -132,6 +143,7 @@ pub struct LoopcastApp {
     updates: Option<crate::update::Updater>,
     tray: Option<Tray>,
     hotkeys: Option<Hotkeys>,
+    notifications: Option<Notifications>,
     hwnd: Option<isize>,
     quitting: bool,
     /// The one-time close-to-tray explanation is open.
@@ -221,6 +233,16 @@ impl LoopcastApp {
             }
             Err(e) => {
                 warn!("tray unavailable: {e:#}");
+                None
+            }
+        };
+        let notifications = match Notifications::new() {
+            Ok((notifications, rx)) => {
+                tasks.push(Self::drain(rx, window, cx, Self::on_notification));
+                Some(notifications)
+            }
+            Err(e) => {
+                warn!("Windows notifications unavailable: {e:#}");
                 None
             }
         };
@@ -329,6 +351,7 @@ impl LoopcastApp {
             updates: None,
             tray,
             hotkeys,
+            notifications,
             hwnd,
             quitting: false,
             tray_notice_open: false,
@@ -634,6 +657,7 @@ impl LoopcastApp {
             Event::Joined { room } => {
                 if !self.state.room.is_empty() && self.state.room != room {
                     self.chat.update(cx, |c, cx| c.clear(window, cx));
+                    self.clear_chat_notifications();
                 }
                 info!("joined room");
                 self.join_error = None;
@@ -659,9 +683,30 @@ impl LoopcastApp {
                 self.sidebar_collapsed = None;
                 self.sliders.clear();
                 self.chat.update(cx, |c, cx| c.clear(window, cx));
+                self.clear_chat_notifications();
                 self.focus_join_field(window, cx);
             }
-            Event::Chat(m) => self.chat.update(cx, |c, cx| c.push(m, cx)),
+            Event::Chat(m) => {
+                let (is_local, sender, text) = (m.is_local, m.name.clone(), m.text.clone());
+                let is_new = self.chat.update(cx, |c, cx| c.push(m, cx));
+                let window_foreground = self
+                    .hwnd
+                    .map_or_else(|| window.is_window_active(), is_window_foreground);
+                let chat_visible = self.chat.read(cx).visible;
+                let fullscreen_stage = window.is_fullscreen() && self.focus.is_some();
+                if should_notify_chat(
+                    self.settings.ui.chat_notifications,
+                    is_local,
+                    is_new,
+                    window_foreground,
+                    chat_visible,
+                    fullscreen_stage,
+                ) && let Some(notifications) = &self.notifications
+                {
+                    let silent = !self.settings.ui.notification_sounds || self.state.deafened;
+                    notifications.show_chat(sender, text, self.state.room.clone(), silent);
+                }
+            }
             Event::ChatSent { id, message } => self.chat.update(cx, |c, cx| c.sent(id, message, cx)),
             Event::ChatFailed { id, text, error } => {
                 // The failed message stays in the chat with 重试 / 复制.
@@ -890,6 +935,26 @@ impl LoopcastApp {
         }
     }
 
+    fn on_notification(&mut self, ev: NotificationEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match ev {
+            NotificationEvent::OpenChat => {
+                self.show_window(window, cx);
+                if self.state.in_room() {
+                    if window.is_fullscreen() {
+                        window.toggle_fullscreen();
+                    }
+                    self.set_chat_open(true, window, cx);
+                }
+            }
+        }
+    }
+
+    fn clear_chat_notifications(&self) {
+        if let Some(notifications) = &self.notifications {
+            notifications.clear_chat();
+        }
+    }
+
     fn update_tray(&mut self) {
         let s = &self.state;
         let tray_state = TrayState {
@@ -925,6 +990,8 @@ impl LoopcastApp {
         }
         info!("main window close requested");
         self.quitting = true;
+        self.clear_chat_notifications();
+        self.notifications = None;
         self.tray = None;
         self.close_all_popouts(cx);
         self.client.send(Command::Leave);
@@ -974,17 +1041,22 @@ impl LoopcastApp {
         });
     }
 
-    fn show_window(&mut self, window: &mut Window, _cx: &mut Context<Self>) {
+    fn show_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(hwnd) = self.hwnd {
             set_window_visible(hwnd, true);
         }
         // gpui defers this to its executor (and handles the foreground lock).
         window.activate_window();
+        if self.chat.read(cx).visible && !(window.is_fullscreen() && self.focus.is_some()) {
+            self.clear_chat_notifications();
+        }
     }
 
     fn quit(&mut self, cx: &mut Context<Self>) {
         info!("quit requested");
         self.quitting = true;
+        self.clear_chat_notifications();
+        self.notifications = None;
         self.tray = None;
         self.client.send(Command::Leave);
         // Destroy every GPUI window before exiting the event loop so
@@ -1162,6 +1234,9 @@ impl LoopcastApp {
     fn set_chat_open(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.settings.ui.chat_open = open;
         self.chat.update(cx, |c, cx| c.set_visible(open, window, cx));
+        if open {
+            self.clear_chat_notifications();
+        }
         self.save_settings(cx);
         cx.notify();
     }
@@ -1334,6 +1409,9 @@ impl LoopcastApp {
         if old.ui.notification_sounds != new.ui.notification_sounds {
             self.client.send(Command::SetCues(new.ui.notification_sounds));
         }
+        if old.ui.chat_notifications && !new.ui.chat_notifications {
+            self.clear_chat_notifications();
+        }
         if old.relay_addr != new.relay_addr {
             self.editing_relay = false;
             self.join_error = None;
@@ -1504,6 +1582,7 @@ fn take_dialog_fields(to: &mut Settings, from: &Settings) {
     to.hotkeys.clone_from(&from.hotkeys);
     to.ui.close_to_tray = from.ui.close_to_tray;
     to.ui.notification_sounds = from.ui.notification_sounds;
+    to.ui.chat_notifications = from.ui.chat_notifications;
     to.ui.auto_update = from.ui.auto_update;
 }
 
@@ -1535,11 +1614,13 @@ mod tests {
         dialog.audio.noise_suppression = false;
         dialog.hotkeys.toggle_mute = Some("Ctrl+M".into());
         dialog.ui.close_to_tray = false;
+        dialog.ui.chat_notifications = false;
         take_dialog_fields(&mut app, &dialog);
         assert_eq!(app.display_name, "新名字");
         assert!(!app.audio.noise_suppression);
         assert_eq!(app.hotkeys.toggle_mute.as_deref(), Some("Ctrl+M"));
         assert!(!app.ui.close_to_tray);
+        assert!(!app.ui.chat_notifications);
         assert_eq!(app.recent_relay_rooms, ["游戏"]);
         assert_eq!(app.last_relay_room, "游戏");
         assert!(app.ui.chat_open && app.ui.join_muted);
@@ -1582,5 +1663,22 @@ mod tests {
         assert!(window_title(None).starts_with("loopcast"));
         assert!(window_title(Some("")).starts_with("loopcast"));
         assert!(window_title(Some("周末")).starts_with("loopcast · 周末"));
+    }
+
+    #[test]
+    fn chat_notification_policy() {
+        use super::should_notify_chat;
+        // Suppressed when disabled, local, or an edit of an existing message.
+        assert!(!should_notify_chat(false, false, true, false, false, false));
+        assert!(!should_notify_chat(true, true, true, false, false, false));
+        assert!(!should_notify_chat(true, false, false, false, false, false));
+        // Background/minimized/tray window always notifies.
+        assert!(should_notify_chat(true, false, true, false, false, false));
+        assert!(should_notify_chat(true, false, true, false, true, false));
+        // Foreground window notifies if chat panel is hidden or covered by fullscreen stage.
+        assert!(should_notify_chat(true, false, true, true, false, false));
+        assert!(should_notify_chat(true, false, true, true, true, true));
+        // Foreground window with chat panel actively visible suppresses redundant OS toast.
+        assert!(!should_notify_chat(true, false, true, true, true, false));
     }
 }

@@ -1186,6 +1186,17 @@ impl SettingsView {
                 cx,
             ))
             .child(Self::row(
+                "聊天通知",
+                Self::switch(
+                    "chat-notifications",
+                    "收到房间聊天消息时显示 Windows 通知",
+                    ui.chat_notifications,
+                    cx,
+                    |s, v| s.ui.chat_notifications = v,
+                ),
+                cx,
+            ))
+            .child(Self::row(
                 concat!("版本 ", env!("CARGO_PKG_VERSION")),
                 update_controls,
                 cx,

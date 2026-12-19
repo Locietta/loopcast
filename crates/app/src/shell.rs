@@ -23,6 +23,8 @@ mod instance;
 pub mod links;
 #[path = "shell/logging.rs"]
 mod logging;
+#[path = "shell/notifications.rs"]
+mod notifications;
 #[path = "shell/tray.rs"]
 mod tray;
 
@@ -30,6 +32,7 @@ pub use accelerator::normalize_accelerator;
 pub use hotkeys::Hotkeys;
 pub use instance::single_instance;
 pub use logging::{init_logging, log_dir};
+pub use notifications::Notifications;
 pub use tray::Tray;
 
 use futures::channel::mpsc::UnboundedReceiver;
@@ -64,4 +67,9 @@ pub struct TrayState {
 pub enum HotkeyEvent {
     ToggleMute,
     ToggleDeafen,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotificationEvent {
+    OpenChat,
 }
