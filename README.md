@@ -5,7 +5,7 @@ Windows 11 x64 语音和屏幕共享客户端。朋友们接入同一个 [EasyTi
 ## 安装与更新
 
 - **便携版**　从 [GitHub Releases](https://github.com/Locietta/loopcast/releases/latest) 下载 Windows x64 `.7z` 压缩包，解压到单独、可写的文件夹（Windows 11 资源管理器可直接解压，也可用 7-Zip），双击 `loopcast.exe`。程序未签名，可用 `Get-FileHash 文件名.7z -Algorithm SHA256` 核对发布页上的 SHA-256。
-- **自动更新**　便携版启动时及之后每六小时检查稳定版，下载后核对 GitHub 返回的 SHA-256，完全退出时安装。停留在托盘时不会安装。离开房间后也可点标题栏的「重启更新」。在「设置 → 常规」可关闭自动更新或手动检查。上一个程序保留为 `.loopcast-previous.exe`。
+- **自动更新**　便携版启动时及之后每六小时检查稳定版，优先从 EasyTier 内网镜像（`https://relay.wg.locietta.xyz/releases/latest.json`）直连下载，失败时自动回退到 GitHub Releases；下载后核对 SHA-256，完全退出时安装。停留在托盘时不会安装。离开房间后也可点标题栏的「重启更新」。在「设置 → 常规」可关闭自动更新或手动检查。上一个程序保留为 `.loopcast-previous.exe`。
 - **Scoop**　首次使用执行 `scoop bucket add sniffer https://github.com/Locietta/sniffer`，再执行 `scoop install sniffer/loopcast`。此版本由 Scoop 管理，退出后用 `scoop update loopcast` 更新。
 - **迁移**　设置在程序目录的 `config/config.toml`，最近五次运行日志在 `logs/`。首次启动时，若本地没有配置，会从 `%APPDATA%\loopcast\config.toml` 复制有效的旧配置，保留原件。换目录时可一起复制 `config/`。Scoop 升级保留这两个目录。分享给朋友时请直接发发布页链接，避免带上个人配置和日志。
 
@@ -101,9 +101,9 @@ pwsh -NoProfile -File scripts/dev.ps1 net-test app native_window_follows_mailbox
 
 1. 更新工作区版本、`Cargo.lock` 和 `release-notes/v版本号.md`，提交到 `main`。
    便携包为平铺 `.7z` 压缩包（LZMA2 + BCJ2），必须含 `loopcast.exe`，不能含子目录、`config`、`logs`、`profiles`、Scoop 清单或以 `.loopcast` 开头的文件。
-2. 可选试打包 `gh workflow run release.yml --ref main -f tag=v0.4.0`。工作流检查格式、Clippy、全目标构建和测试，并构建 Windows 发布版、解压核对文件和 CLI 版本。手动运行不会发布。
+2. 可选试打包 `gh workflow run release.yml --ref main -f tag=v0.4.1`。工作流检查格式、Clippy、全目标构建和测试，并构建 Windows 发布版、解压核对文件和 CLI 版本。手动运行不会发布。
 3. 推送版本标签。若 `main` 上同一提交最近一次成功试打包的对应产物仍在保留期内（14 天），发布任务复用该 `.7z` 压缩包。否则在标签工作流内执行全套检查和打包。核对 SHA-256 后仅发布 `.7z` 压缩包。
-4. 正式版发布成功后，工作流用仅有 `Locietta/sniffer` 写入权限的部署密钥（Actions 机密 `SNIFFER_DEPLOY_KEY`）更新 `bucket/loopcast.json`。带预发布后缀的标签不会更新稳定版下载入口或 Scoop。
+4. 正式版发布成功后，工作流用仅有 `Locietta/sniffer` 写入权限的部署密钥（Actions 机密 `SNIFFER_DEPLOY_KEY`）更新 `bucket/loopcast.json`；EasyTier 内网镜像会定时从 GitHub Releases 自动拉取并校验 SHA-256。带预发布后缀的标签不会更新稳定版下载入口、内网镜像或 Scoop。
 
 ## 实现
 
