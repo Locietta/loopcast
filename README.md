@@ -64,11 +64,12 @@ Windows 11 x64 语音和屏幕共享客户端。朋友们接入同一个 [EasyTi
 
 ## 开发与验证
 
-使用 PowerShell 7.4+、Rust MSVC 工具链（含 rustfmt 和 Clippy）和 Visual Studio C++ 生成工具。保留仓库的静态 CRT 配置和 `Cargo.lock`。在仓库根目录执行以下命令。
+使用 PowerShell 7.4+、[Forge](https://github.com/0xtlt/forge)（零 LLVM 的 Rust 代码生成后端与共享构建缓存；`install.ps1` 会自动安装配套的稳定版 Rust 工具链、rustfmt 和 Clippy）和 Visual Studio C++ 生成工具。保留仓库的静态 CRT 配置和 `Cargo.lock`。在仓库根目录执行以下命令。
 
 ```powershell
+irm https://raw.githubusercontent.com/0xtlt/forge/main/install.ps1 | iex
 pwsh -NoProfile -File scripts/dev.ps1 verify
-cargo build --locked --release -p loopcast -p loopcast-cli
+forge build --locked --release -p loopcast -p loopcast-cli
 ```
 
 `verify` 与 Windows CI 共用入口，依次执行 `format-check`、`lint`、`build`、`test`。各步骤可单独运行，`format` 会修改文件。常规测试包含本机回环中继，不依赖内网服务器。可用 `git config --local core.hooksPath hooks` 启用暂存区检查。协作约定见 [AGENTS.md](AGENTS.md)。

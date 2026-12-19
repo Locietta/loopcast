@@ -6,7 +6,15 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$metadata = cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
+if (!(Get-Command forge.exe -CommandType Application -ErrorAction SilentlyContinue)) {
+    $forgeHome = if ($env:FORGE_HOME) { $env:FORGE_HOME } else { Join-Path $HOME '.forge' }
+    $forgeBin = Join-Path $forgeHome 'bin'
+    if (Test-Path -LiteralPath (Join-Path $forgeBin 'forge.exe') -PathType Leaf) {
+        $env:PATH = "$forgeBin;$env:PATH"
+    }
+}
+if (!$env:FORGE_EXPERIMENTAL_WINDOWS) { $env:FORGE_EXPERIMENTAL_WINDOWS = '1' }
+$metadata = forge metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
 if ($LASTEXITCODE -ne 0 -or !$metadata.packages) { throw 'Cannot read workspace versions' }
 foreach ($package in $metadata.packages) {
     if ($Tag -cne "v$($package.version)") {

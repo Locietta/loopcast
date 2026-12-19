@@ -32,7 +32,7 @@ if ($test) {
         $build += '-p',$target,'--bin',$target
     }
 }
-$artifacts = @(cargo @build --locked --message-format=json-render-diagnostics |
+$artifacts = @(forge @build --locked --message-format=json-render-diagnostics |
     ForEach-Object { ConvertFrom-Json -InputObject $_ -AsHashtable } |
     Where-Object { $_.reason -eq 'compiler-artifact' -and $_.target.name -eq $target -and
         $_.executable -and $_.profile.test -eq $test })

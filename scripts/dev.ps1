@@ -1,7 +1,7 @@
-#requires -Version 7.4
+﻿#requires -Version 7.4
 <#
 .SYNOPSIS
-运行与 Windows CI 相同的检查，或通过固定开发槽位启动程序。
+运行与 Windows CI 相同的检查（使用 Forge 编译器后端），或通过固定开发槽位启动程序。
 .EXAMPLE
 pwsh -NoProfile -File scripts/dev.ps1 cli relay-check
 .EXAMPLE
@@ -17,12 +17,29 @@ $PSNativeCommandUseErrorActionPreference = $true
 Set-Location (Split-Path $PSScriptRoot -Parent)
 
 # Some shells inherit the Scoop rustup proxy on PATH without its paired homes.
-$cargoHome = Split-Path (Split-Path (Get-Command cargo.exe -CommandType Application).Source)
-$rustupHome = Join-Path (Split-Path $cargoHome) '.rustup'
-if ((Split-Path $cargoHome -Leaf) -eq '.cargo' -and (Test-Path "$rustupHome/settings.toml")) {
-    if (!$env:CARGO_HOME) { $env:CARGO_HOME = $cargoHome }
-    if (!$env:RUSTUP_HOME) { $env:RUSTUP_HOME = $rustupHome }
+$rustupCmd = Get-Command rustup.exe -CommandType Application -ErrorAction SilentlyContinue
+if ($rustupCmd) {
+    $cargoHome = Split-Path (Split-Path $rustupCmd.Source)
+    $rustupHome = Join-Path (Split-Path $cargoHome) '.rustup'
+    if ((Split-Path $cargoHome -Leaf) -eq '.cargo' -and (Test-Path "$rustupHome/settings.toml")) {
+        if (!$env:CARGO_HOME) { $env:CARGO_HOME = $cargoHome }
+        if (!$env:RUSTUP_HOME) { $env:RUSTUP_HOME = $rustupHome }
+    }
 }
+
+# Resolve Forge (`forge.exe`) from PATH, $env:FORGE_HOME\bin, or $HOME\.forge\bin.
+$forgeCmd = Get-Command forge.exe -CommandType Application -ErrorAction SilentlyContinue
+if (!$forgeCmd) {
+    $forgeHome = if ($env:FORGE_HOME) { $env:FORGE_HOME } else { Join-Path $HOME '.forge' }
+    $forgeBin = Join-Path $forgeHome 'bin'
+    if (Test-Path -LiteralPath (Join-Path $forgeBin 'forge.exe') -PathType Leaf) {
+        $env:PATH = "$forgeBin;$env:PATH"
+    } else {
+        throw "forge.exe not found. Install Forge via: irm https://raw.githubusercontent.com/0xtlt/forge/main/install.ps1 | iex"
+    }
+}
+if (!$env:FORGE_EXPERIMENTAL_WINDOWS) { $env:FORGE_EXPERIMENTAL_WINDOWS = '1' }
+if (!$env:FORGE_NO_LLVM_FALLBACK) { $env:FORGE_NO_LLVM_FALLBACK = '1' }
 
 function Test-StagedFormat {
     git diff --cached --check
@@ -43,11 +60,11 @@ $tasks = if ($Task -eq 'verify') { 'format-check', 'lint', 'build', 'test' } els
 foreach ($step in $tasks) {
     Write-Host "loopcast / $step"
     switch ($step) {
-        'format'       { cargo fmt --all }
-        'format-check' { cargo fmt --all --check }
-        'lint'         { cargo clippy --locked --workspace --all-targets -- -D warnings }
-        'build'        { cargo build --locked --workspace --all-targets }
-        'test'         { cargo test --locked --workspace }
+        'format'       { forge fmt --all }
+        'format-check' { forge fmt --all --check }
+        'lint'         { forge clippy --locked --workspace --all-targets -- -D warnings }
+        'build'        { forge build --locked --workspace --all-targets }
+        'test'         { forge test --locked --workspace }
         'staged'       { Test-StagedFormat }
         { $_ -in 'run','cli','example','net-test' } {
             & "$PSScriptRoot/dev-build.ps1" -Task $step -Options $args

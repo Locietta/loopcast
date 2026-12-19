@@ -58,26 +58,55 @@ jobs:
     env:
       TAG: ${{ inputs.tag || github.ref_name }}
       CARGO_INCREMENTAL: '0'
+      FORGE_EXPERIMENTAL_WINDOWS: '1'
+      FORGE_NO_LLVM_FALLBACK: '1'
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Check version and notes
-        run: ./scripts/release.ps1 -Tag $env:TAG
-      - name: Tune runner (Defender exclusions & lld-link)
+      - name: Install Forge and matching stable Rust toolchain
+        id: forge
         run: |
-          Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, $env:CARGO_HOME
+          $paths = @($env:GITHUB_WORKSPACE, (Join-Path $HOME '.forge'), (Join-Path $HOME '.cargo'))
+          if ($env:CARGO_HOME) { $paths += $env:CARGO_HOME }
+          Add-MpPreference -ExclusionPath ($paths | Select-Object -Unique)
+          $script = Invoke-RestMethod 'https://raw.githubusercontent.com/0xtlt/forge/main/install.ps1'
+          & ([scriptblock]::Create($script)) -Version latest
+          $forgeHome = Join-Path $HOME '.forge'
+          $forgeBin = Join-Path $forgeHome 'bin'
+          $forgeBin >> $env:GITHUB_PATH
+          $env:PATH = "$forgeBin;$env:PATH"
+          $manifest = Get-Content -LiteralPath (Join-Path $forgeHome 'manifest.json') -Raw | ConvertFrom-Json
+          rustup default $manifest.rustc_toolchain
           if (Get-Command lld-link -ErrorAction SilentlyContinue) {
             "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=lld-link" >> $env:GITHUB_ENV
           }
-      - uses: Swatinem/rust-cache@v2
+          "version=$($manifest.version)" >> $env:GITHUB_OUTPUT
+          "toolchain=$($manifest.rustc_toolchain)" >> $env:GITHUB_OUTPUT
+          "store=$(forge store path)" >> $env:GITHUB_OUTPUT
+          forge doctor
+      - name: Check version and notes
+        run: ./scripts/release.ps1 -Tag $env:TAG
+      - name: Restore Forge release store
+        id: forge-store
+        uses: actions/cache/restore@v4
         with:
-          shared-key: release-win64
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: cargo build --locked --release -p loopcast -p loopcast-cli
+          path: ${{ steps.forge.outputs.store }}
+          key: forge-store-release-${{ steps.forge.outputs.version }}-${{ steps.forge.outputs.toolchain }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', '.cargo/config.toml') }}
+          restore-keys: |
+            forge-store-release-${{ steps.forge.outputs.version }}-${{ steps.forge.outputs.toolchain }}-
+      - run: forge build --locked --release -p loopcast -p loopcast-cli
       - name: Package, extract and test binaries
         run: ./scripts/release.ps1 -Tag $env:TAG -Mode Package
+      - name: Trim Forge release store
+        if: github.ref == 'refs/heads/main' && steps.forge-store.outputs.cache-hit != 'true'
+        run: forge store gc --max-size 2G
+      - name: Save Forge release store
+        if: github.ref == 'refs/heads/main' && steps.forge-store.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ steps.forge.outputs.store }}
+          key: ${{ steps.forge-store.outputs.cache-primary-key }}
       - uses: actions/upload-artifact@v7
         with:
           name: loopcast-${{ env.TAG }}-windows-x64
