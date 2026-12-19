@@ -22,14 +22,12 @@ jobs:
       - name: Install Forge and matching stable Rust toolchain
         id: forge
         run: |
-          $forgeHome = Join-Path $env:RUNNER_TEMP '.forge'
-          $env:FORGE_HOME = $forgeHome
-          "FORGE_HOME=$forgeHome" >> $env:GITHUB_ENV
-          $paths = @($env:GITHUB_WORKSPACE, $forgeHome, (Join-Path $HOME '.cargo'))
+          $paths = @($env:GITHUB_WORKSPACE, (Join-Path $HOME '.forge'), (Join-Path $HOME '.cargo'))
           if ($env:CARGO_HOME) { $paths += $env:CARGO_HOME }
           Add-MpPreference -ExclusionPath ($paths | Select-Object -Unique)
           $script = Invoke-RestMethod 'https://raw.githubusercontent.com/0xtlt/forge/main/install.ps1'
           & ([scriptblock]::Create($script)) -Version latest
+          $forgeHome = Join-Path $HOME '.forge'
           $forgeBin = Join-Path $forgeHome 'bin'
           $forgeBin >> $env:GITHUB_PATH
           $env:PATH = "$forgeBin;$env:PATH"
@@ -81,14 +79,12 @@ jobs:
       - name: Install Forge and matching stable Rust toolchain
         id: forge
         run: |
-          $forgeHome = Join-Path $env:RUNNER_TEMP '.forge'
-          $env:FORGE_HOME = $forgeHome
-          "FORGE_HOME=$forgeHome" >> $env:GITHUB_ENV
-          $paths = @($env:GITHUB_WORKSPACE, $forgeHome, (Join-Path $HOME '.cargo'))
+          $paths = @($env:GITHUB_WORKSPACE, (Join-Path $HOME '.forge'), (Join-Path $HOME '.cargo'))
           if ($env:CARGO_HOME) { $paths += $env:CARGO_HOME }
           Add-MpPreference -ExclusionPath ($paths | Select-Object -Unique)
           $script = Invoke-RestMethod 'https://raw.githubusercontent.com/0xtlt/forge/main/install.ps1'
           & ([scriptblock]::Create($script)) -Version latest
+          $forgeHome = Join-Path $HOME '.forge'
           $forgeBin = Join-Path $forgeHome 'bin'
           $forgeBin >> $env:GITHUB_PATH
           $env:PATH = "$forgeBin;$env:PATH"
