@@ -58,6 +58,7 @@ jobs:
     env:
       TAG: ${{ inputs.tag || github.ref_name }}
       CARGO_INCREMENTAL: '0'
+      FORGE_HOME: ${{ runner.temp }}\.forge
       FORGE_EXPERIMENTAL_WINDOWS: '1'
       FORGE_NO_LLVM_FALLBACK: '1'
     steps:
@@ -67,12 +68,12 @@ jobs:
       - name: Install Forge and matching stable Rust toolchain
         id: forge
         run: |
-          $paths = @($env:GITHUB_WORKSPACE, (Join-Path $HOME '.forge'), (Join-Path $HOME '.cargo'))
+          $paths = @($env:GITHUB_WORKSPACE, $env:FORGE_HOME, (Join-Path $HOME '.cargo'))
           if ($env:CARGO_HOME) { $paths += $env:CARGO_HOME }
           Add-MpPreference -ExclusionPath ($paths | Select-Object -Unique)
           $script = Invoke-RestMethod 'https://raw.githubusercontent.com/0xtlt/forge/main/install.ps1'
           & ([scriptblock]::Create($script)) -Version latest
-          $forgeHome = Join-Path $HOME '.forge'
+          $forgeHome = $env:FORGE_HOME
           $forgeBin = Join-Path $forgeHome 'bin'
           $forgeBin >> $env:GITHUB_PATH
           $env:PATH = "$forgeBin;$env:PATH"

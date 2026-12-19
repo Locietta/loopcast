@@ -6,7 +6,14 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-if (!(Get-Command forge.exe -CommandType Application -ErrorAction SilentlyContinue)) {
+$repoRoot = Split-Path $PSScriptRoot -Parent
+$driveRoot = Split-Path -Qualifier $repoRoot
+$driveForgeHome = Join-Path "$driveRoot\" '.forge'
+$driveForgeBin = Join-Path $driveForgeHome 'bin'
+if (!$env:FORGE_HOME -and (Test-Path -LiteralPath (Join-Path $driveForgeBin 'forge.exe') -PathType Leaf)) {
+    $env:FORGE_HOME = $driveForgeHome
+    $env:PATH = "$driveForgeBin;$env:PATH"
+} elseif (!(Get-Command forge.exe -CommandType Application -ErrorAction SilentlyContinue)) {
     $forgeHome = if ($env:FORGE_HOME) { $env:FORGE_HOME } else { Join-Path $HOME '.forge' }
     $forgeBin = Join-Path $forgeHome 'bin'
     if (Test-Path -LiteralPath (Join-Path $forgeBin 'forge.exe') -PathType Leaf) {

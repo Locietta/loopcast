@@ -67,6 +67,7 @@ Windows 11 x64 语音和屏幕共享客户端。朋友们接入同一个 [EasyTi
 使用 PowerShell 7.4+、[Forge](https://github.com/0xtlt/forge)（零 LLVM 的 Rust 代码生成后端与共享构建缓存；`install.ps1` 会自动安装配套的稳定版 Rust 工具链、rustfmt 和 Clippy）和 Visual Studio C++ 生成工具。保留仓库的静态 CRT 配置和 `Cargo.lock`。在仓库根目录执行以下命令。
 
 ```powershell
+$env:FORGE_HOME = "$(Split-Path -Qualifier $PWD)\.forge" # 放到开发盘根目录，跨项目共享且不占 C 盘
 irm https://raw.githubusercontent.com/0xtlt/forge/main/install.ps1 | iex
 pwsh -NoProfile -File scripts/dev.ps1 verify
 forge build --locked --release -p loopcast -p loopcast-cli

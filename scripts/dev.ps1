@@ -14,7 +14,8 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
-Set-Location (Split-Path $PSScriptRoot -Parent)
+$repoRoot = Split-Path $PSScriptRoot -Parent
+Set-Location $repoRoot
 
 # Some shells inherit the Scoop rustup proxy on PATH without its paired homes.
 $rustupCmd = Get-Command rustup.exe -CommandType Application -ErrorAction SilentlyContinue
@@ -27,15 +28,31 @@ if ($rustupCmd) {
     }
 }
 
-# Resolve Forge (`forge.exe`) from PATH, $env:FORGE_HOME\bin, or $HOME\.forge\bin.
-$forgeCmd = Get-Command forge.exe -CommandType Application -ErrorAction SilentlyContinue
-if (!$forgeCmd) {
-    $forgeHome = if ($env:FORGE_HOME) { $env:FORGE_HOME } else { Join-Path $HOME '.forge' }
-    $forgeBin = Join-Path $forgeHome 'bin'
+# Prefer a Forge install at the project's drive root (e.g. E:\.forge) so caches
+# stay off C: and are shared across projects/worktrees on the same volume.
+$driveRoot = Split-Path -Qualifier $repoRoot
+$driveForgeHome = Join-Path "$driveRoot\" '.forge'
+$driveForgeBin = Join-Path $driveForgeHome 'bin'
+if (!$env:FORGE_HOME) {
+    if (Test-Path -LiteralPath (Join-Path $driveForgeBin 'forge.exe') -PathType Leaf) {
+        $env:FORGE_HOME = $driveForgeHome
+        $env:PATH = "$driveForgeBin;$env:PATH"
+    } elseif (Get-Command forge.exe -CommandType Application -ErrorAction SilentlyContinue) {
+        if (!$env:FORGE_STORE -and $driveRoot -ine 'C:') {
+            $env:FORGE_STORE = Join-Path $driveForgeHome 'store'
+        }
+    } elseif (Test-Path -LiteralPath (Join-Path $HOME '.forge\bin\forge.exe') -PathType Leaf) {
+        $env:PATH = "$(Join-Path $HOME '.forge\bin');$env:PATH"
+        if (!$env:FORGE_STORE -and $driveRoot -ine 'C:') {
+            $env:FORGE_STORE = Join-Path $driveForgeHome 'store'
+        }
+    } else {
+        throw "forge.exe not found. Install Forge via: `$env:FORGE_HOME='$driveForgeHome'; irm https://raw.githubusercontent.com/0xtlt/forge/main/install.ps1 | iex"
+    }
+} elseif (!(Get-Command forge.exe -CommandType Application -ErrorAction SilentlyContinue)) {
+    $forgeBin = Join-Path $env:FORGE_HOME 'bin'
     if (Test-Path -LiteralPath (Join-Path $forgeBin 'forge.exe') -PathType Leaf) {
         $env:PATH = "$forgeBin;$env:PATH"
-    } else {
-        throw "forge.exe not found. Install Forge via: irm https://raw.githubusercontent.com/0xtlt/forge/main/install.ps1 | iex"
     }
 }
 if (!$env:FORGE_EXPERIMENTAL_WINDOWS) { $env:FORGE_EXPERIMENTAL_WINDOWS = '1' }
