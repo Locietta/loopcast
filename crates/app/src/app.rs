@@ -114,9 +114,31 @@ struct Preview {
     max_size: Option<Option<(u32, u32)>>,
 }
 
+#[derive(Clone)]
+struct VolumeControl {
+    slider: Entity<SliderState>,
+    last_audible: Rc<Cell<f32>>,
+}
+
+impl VolumeControl {
+    fn set(&self, percent: f32, window: &mut Window, cx: &mut App) {
+        self.slider.update(cx, |slider, cx| {
+            slider.set_value(percent, window, cx);
+            // Programmatic changes do not emit slider events.
+            cx.emit(SliderEvent::Release(slider.value()));
+        });
+    }
+
+    fn toggle_mute(&self, window: &mut Window, cx: &mut App) {
+        let current = self.slider.read(cx).value().start();
+        let next = if current > 0. { 0. } else { self.last_audible.get() };
+        self.set(next, window, cx);
+    }
+}
+
 struct VolumeSliders {
-    voice: Entity<SliderState>,
-    stream: Entity<SliderState>,
+    voice: VolumeControl,
+    stream: VolumeControl,
     _subs: [Subscription; 2],
 }
 
@@ -141,6 +163,7 @@ pub struct LoopcastApp {
     chat: Entity<ChatPanel>,
     watched: HashMap<String, Watched>,
     preview: Option<Preview>,
+    share_source: Option<String>,
     share_audio_target: Option<loopcast_core::audio::AudioTarget>,
     share_details: bool,
     /// Identity whose stream fills the stage.
@@ -356,29 +379,32 @@ impl LoopcastApp {
                 .unwrap_or(true)
         });
         let weak = cx.entity().downgrade();
+        let main_window = window.window_handle();
         // gpui runs these synchronously inside `update_window`, possibly while
         // we are being updated (closing a pop-out ourselves): defer.
         subscriptions.push(cx.on_window_closed(move |cx, closed| {
             let weak = weak.clone();
             cx.defer(move |cx| {
-                let _ = weak.update(cx, |this, cx| {
-                    let mut closed_stats = Vec::new();
-                    this.popouts.retain(|id, p| {
-                        if p.handle.window_id() == closed {
-                            closed_stats.push((id.clone(), p.view.read(cx).show_stats(cx)));
-                            false
-                        } else {
-                            true
-                        }
-                    });
-                    this.lingering.retain(|_, p| p.handle.window_id() != closed);
-                    if !closed_stats.is_empty() {
-                        for (id, stats) in closed_stats {
-                            this.set_stream_stats(&id, stats, cx);
+                let _ = main_window.update(cx, |_, window, cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.lingering.retain(|_, p| p.handle.window_id() != closed);
+                        let Some(id) = this
+                            .popouts
+                            .iter()
+                            .find(|(_, p)| p.handle.window_id() == closed)
+                            .map(|(id, _)| id.clone())
+                        else {
+                            return;
+                        };
+                        let popout = this.popouts.remove(&id).unwrap();
+                        this.set_stream_stats(&id, popout.view.read(cx).show_stats(cx), cx);
+                        if popout.view.read(cx).return_requested(cx) {
+                            this.set_focus(Some(id), cx);
+                            this.show_window(window, cx);
                         }
                         this.update_video_sizes(cx);
                         cx.notify();
-                    }
+                    });
                 });
             });
         }));
@@ -399,6 +425,7 @@ impl LoopcastApp {
             chat,
             watched: HashMap::new(),
             preview: None,
+            share_source: None,
             share_audio_target: None,
             share_details: false,
             focus: None,
@@ -782,6 +809,7 @@ impl LoopcastApp {
                 self.transmitting = false;
                 self.watched.clear();
                 self.preview = None;
+                self.share_source = None;
                 self.share_audio_target = None;
                 self.share_details = false;
                 self.client.set_preview_max_size(None);
@@ -888,6 +916,7 @@ impl LoopcastApp {
                 self.preview = Some(Preview { view, max_size: None });
             }
             Event::ShareStopped { reason } => {
+                self.share_source = None;
                 self.share_audio_target = None;
                 self.share_details = false;
                 // No preview yet: the share never went live.
@@ -1512,13 +1541,19 @@ impl LoopcastApp {
         let share = self.settings.share.clone();
         let picker = cx.new(|cx| SharePicker::new(share, window, cx));
         cx.subscribe_in(&picker, window, |this, _, ev: &PickerEvent, window, cx| match ev {
-            PickerEvent::Start { options, preset, audio } => {
+            PickerEvent::Start {
+                options,
+                preset,
+                audio,
+                source_title,
+            } => {
                 this.settings.share.preset = preset.clone();
                 match options.video.target {
                     CaptureTarget::Window(_) => this.settings.share.audio = *audio,
                     CaptureTarget::Monitor(_) => this.settings.share.screen_audio = *audio == ShareAudio::System,
                 }
                 this.save_settings(cx);
+                this.share_source = Some(source_title.clone());
                 this.share_audio_target = options.audio;
                 this.client.send(Command::StartShare(options.clone()));
                 window.close_dialog(cx);
@@ -1679,23 +1714,28 @@ impl LoopcastApp {
             return;
         }
         let vol = self.settings.volumes.get(&p.name).copied().unwrap_or_default();
-        let mk = |v: f32, cx: &mut Context<Self>| {
-            cx.new(|_| {
+        let mk = |v: f32, cx: &mut Context<Self>| VolumeControl {
+            last_audible: Rc::new(Cell::new(if v > 0. { v * 100. } else { 100. })),
+            slider: cx.new(|_| {
                 SliderState::new()
                     .min(0.0)
                     .max(200.0)
                     .step(5.0)
                     .default_value(v * 100.0)
-            })
+            }),
         };
         let voice = mk(vol.voice, cx);
         let stream = mk(vol.stream, cx);
-        let sub = |slider: &Entity<SliderState>, is_voice: bool, name: String, cx: &mut Context<Self>| {
-            cx.subscribe(slider, move |this, _, ev: &SliderEvent, cx| {
+        let sub = |control: &VolumeControl, is_voice: bool, name: String, cx: &mut Context<Self>| {
+            let last_audible = control.last_audible.clone();
+            cx.subscribe(&control.slider, move |this, _, ev: &SliderEvent, cx| {
                 let (value, persist) = match ev {
                     SliderEvent::Change(v) => (v.start(), false),
                     SliderEvent::Release(v) => (v.start(), true),
                 };
+                if persist && value > 0. {
+                    last_audible.set(value);
+                }
                 let entry = this
                     .settings
                     .volumes

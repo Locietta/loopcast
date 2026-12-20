@@ -56,6 +56,7 @@ pub enum PickerEvent {
     Start {
         options: ShareOptions,
         preset: String,
+        source_title: String,
         audio: ShareAudio,
     },
 }
@@ -261,6 +262,7 @@ impl SharePicker {
         cx.emit(PickerEvent::Start {
             options,
             preset: preset.key.to_string(),
+            source_title: source.title.clone(),
             audio,
         });
     }

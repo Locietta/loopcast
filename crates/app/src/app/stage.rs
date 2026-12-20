@@ -265,11 +265,7 @@ impl LoopcastApp {
                 })
             })
             .when(stream && p.is_local && !compact, |d| {
-                d.child(div().flex_none().text_xs().child(if p.stream_audio {
-                    "设备声音已开"
-                } else {
-                    "无设备声音"
-                }))
+                d.child(div().flex_none().text_xs().child(self.share_audio_labels().0))
             })
             .when(stream && p.stream_audio && !p.is_local, |d| {
                 d.child(small_icon(Lucide::Volume2, white()).xsmall())

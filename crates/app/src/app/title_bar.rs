@@ -12,7 +12,7 @@ use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::{ActiveTheme, Icon, IconName, Sizable, h_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use loopcast_core::room::Connection;
+use loopcast_core::room::{Connection, ShareState};
 
 use super::LoopcastApp;
 use super::widgets::{brand_mark, network_color, signal_bars, small_icon};
@@ -114,7 +114,7 @@ impl LoopcastApp {
                     .into_any_element(),
             },
         });
-        let sharing = !s.share.is_off();
+
         let ready = self
             .updates
             .as_ref()
@@ -174,23 +174,14 @@ impl LoopcastApp {
                                     ),
                             )
                             .children(status)
-                            .when(sharing, |d| {
-                                d.child(
-                                    h_flex()
-                                        .flex_none()
-                                        .gap_1()
-                                        .px_1p5()
-                                        .rounded(px(4.))
-                                        .bg(t.danger)
-                                        .text_color(white())
-                                        .text_xs()
-                                        .font_weight(FontWeight::BOLD)
-                                        .child(Icon::new(Lucide::ScreenShare).xsmall())
-                                        .child("你正在直播"),
-                                )
-                            })
                     }),
             )
+            .when(matches!(s.share, ShareState::Starting), |bar| {
+                bar.child(div().text_xs().text_color(t.muted_foreground).child("正在准备共享…"))
+            })
+            .when(matches!(s.share, ShareState::Live { .. }), |bar| {
+                bar.child(self.share_status(window.viewport_size().width, cx))
+            })
             .when_some(ready, |bar, version| {
                 bar.child(
                     Button::new("restart-update")

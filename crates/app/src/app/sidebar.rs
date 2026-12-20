@@ -11,8 +11,8 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use loopcast_core::room::ParticipantInfo;
 
-use super::LoopcastApp;
 use super::widgets::{avatar, network_summary, signal_bars, signal_indicator, small_icon, status_icons};
+use super::{LoopcastApp, VolumeControl};
 
 pub const SIDEBAR_W: f32 = 240.;
 pub const RAIL_W: f32 = 64.;
@@ -62,14 +62,42 @@ impl LoopcastApp {
                 return div().child("此人已离开房间").into_any_element();
             };
             let t = cx.theme().clone();
-            let voice_pct = voice.read(cx).value().start();
-            let stream_pct = stream.read(cx).value().start();
-            let row = |label: String, pct: f32| {
-                h_flex()
-                    .justify_between()
-                    .text_sm()
-                    .child(label)
-                    .child(div().text_color(t.muted_foreground).child(format!("{pct:.0}%")))
+            let has_stream = p.streaming && p.stream_audio;
+            let row = |id: &'static str, label: &'static str, control: &VolumeControl| {
+                let pct = control.slider.read(cx).value().start();
+                let muted = pct == 0.;
+                let toggle = control.clone();
+                v_flex()
+                    .gap_1()
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_1()
+                            .text_sm()
+                            .child(
+                                Button::new(id)
+                                    .xsmall()
+                                    .ghost()
+                                    .icon(if muted { Lucide::VolumeX } else { Lucide::Volume2 })
+                                    .tooltip(if muted {
+                                        format!("恢复{label}音量")
+                                    } else {
+                                        format!("静音{label}")
+                                    })
+                                    .on_click(move |_, window, cx| toggle.toggle_mute(window, cx)),
+                            )
+                            .child(div().flex_1().child(format!("{label}音量")))
+                            .child(
+                                div()
+                                    .text_color(if muted { t.danger } else { t.muted_foreground })
+                                    .child(if muted {
+                                        "已静音".to_owned()
+                                    } else {
+                                        format!("{pct:.0}%")
+                                    }),
+                            ),
+                    )
+                    .child(Slider::new(&control.slider))
             };
             let switch = (placement == "sidebar"
                 && p.watched
@@ -135,19 +163,22 @@ impl LoopcastApp {
                 )
                 .children(switch)
                 .children(watch)
-                .child(
-                    v_flex()
-                        .gap_1()
-                        .child(row("语音音量".into(), voice_pct))
-                        .child(Slider::new(&voice)),
-                )
-                .when(p.streaming && p.stream_audio, |d| {
-                    d.child(
-                        v_flex()
-                            .gap_1()
-                            .child(row("直播音量".into(), stream_pct))
-                            .child(Slider::new(&stream)),
-                    )
+                .child(row("mute-voice", "语音", &voice))
+                .when(has_stream, |d| d.child(row("mute-stream", "直播", &stream)))
+                .child({
+                    let (voice, stream) = (voice.clone(), stream.clone());
+                    Button::new("reset-volume")
+                        .small()
+                        .ghost()
+                        .w_full()
+                        .label("恢复默认音量")
+                        .tooltip("将显示的音量恢复到 100%")
+                        .on_click(move |_, window, cx| {
+                            voice.set(100., window, cx);
+                            if has_stream {
+                                stream.set(100., window, cx);
+                            }
+                        })
                 })
                 .into_any_element()
         })
@@ -178,6 +209,9 @@ impl LoopcastApp {
                 if let Some(net) = p.network {
                     tip.push_str(" · ");
                     tip.push_str(&network_summary(net));
+                }
+                if !p.is_local {
+                    tip.push_str(" · 点击调节音量");
                 }
                 let tip = SharedString::from(tip);
                 let face = div()
@@ -222,11 +256,32 @@ impl LoopcastApp {
                     });
                 ListItem::new(key("participant")).p_0p5().rounded_full().child(face)
             } else {
+                let group = key("participant-row");
+                let face = div()
+                    .relative()
+                    .flex_none()
+                    .child(avatar(p, px(28.), cx))
+                    .when(!p.is_local, |face| {
+                        face.child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .rounded_full()
+                                .bg(t.sidebar)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .opacity(0.)
+                                .group_hover(group.clone(), |style| style.opacity(1.))
+                                .child(small_icon(Lucide::SlidersHorizontal, t.foreground)),
+                        )
+                    });
                 let row = h_flex()
+                    .group(group)
                     .w_full()
                     .gap_2()
                     .items_center()
-                    .child(avatar(p, px(28.), cx))
+                    .child(face)
                     .child(
                         div()
                             .flex_1()

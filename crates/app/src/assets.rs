@@ -24,6 +24,7 @@ gpui_kit::assets::icon_assets!(
         Users,
         Send,
         PictureInPicture2,
+        SquareArrowDownLeft,
         AppWindow,
         Monitor,
         LogOut,

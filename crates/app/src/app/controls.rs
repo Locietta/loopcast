@@ -15,7 +15,7 @@ use loopcast_core::settings::VoiceMode;
 
 use super::LoopcastApp;
 use super::sidebar::SIDEBAR_W;
-use super::widgets::{avatar, network_quality_label, signal_bars, speaking_color, with_hotkey};
+use super::widgets::{avatar, live_badge, network_quality_label, signal_bars, speaking_color, with_hotkey};
 
 const BAR_H: f32 = 64.;
 /// Narrower than this: icon-only buttons, narrower chat.
@@ -169,14 +169,49 @@ impl LoopcastApp {
             )
     }
 
-    fn share_status(&self, cx: &mut Context<Self>) -> Popover {
+    pub(super) fn share_audio_labels(&self) -> (&'static str, &'static str) {
+        let enabled = self.state.participant(&self.state.local_identity).map_or_else(
+            || matches!(&self.state.share, ShareState::Live { stats, .. } if stats.audio),
+            |p| p.stream_audio,
+        );
+        match (enabled, self.share_audio_target) {
+            (false, _) => ("仅画面", "未共享"),
+            (true, Some(AudioTarget::IncludeTree(_))) => ("应用声音", "仅所选应用"),
+            (true, Some(AudioTarget::ExcludeTree(_))) => ("系统声音", "系统声音（排除 loopcast）"),
+            (true, None) => ("设备声音已开", "已开启"),
+        }
+    }
+
+    pub(super) fn share_status(&self, width: Pixels, cx: &mut Context<Self>) -> Popover {
         let app = cx.entity().downgrade();
+        let source = self.share_source.as_deref().unwrap_or("共享画面");
+        let (audio, _) = self.share_audio_labels();
+        let viewers = viewer_label(&self.state);
+        let source_width = (width - px(670.)).clamp(px(90.), px(260.));
         Popover::new("share-status")
             .trigger(
                 Button::new("share-status-toggle")
                     .ghost()
-                    .icon(Lucide::ChartNoAxesColumn)
-                    .tooltip("直播状态"),
+                    .small()
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .text_xs()
+                            .child(live_badge(cx))
+                            .child(
+                                div()
+                                    .max_w(source_width)
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .child(source.to_owned()),
+                            )
+                            .child(div().flex_none().child(viewers))
+                            .child(div().flex_none().text_color(cx.theme().muted_foreground).child(audio))
+                            .child(Icon::new(Lucide::ChevronDown).xsmall()),
+                    )
+                    .tooltip(format!("{source} · 查看直播详情")),
             )
             .on_open_change(cx.listener(|this, open: &bool, _, cx| {
                 if !open {
@@ -200,15 +235,7 @@ impl LoopcastApp {
                 } else {
                     info.fps
                 };
-                let audio = if state.participant(&state.local_identity).is_some_and(|p| p.stream_audio) || stats.audio {
-                    match this.share_audio_target {
-                        Some(AudioTarget::IncludeTree(_)) => "仅所选应用",
-                        Some(AudioTarget::ExcludeTree(_)) => "系统声音（排除 loopcast）",
-                        None => "已开启",
-                    }
-                } else {
-                    "未共享"
-                };
+                let (_, audio) = this.share_audio_labels();
                 let t = cx.theme().clone();
                 let row = |label: &'static str, value: String| {
                     h_flex()
@@ -231,6 +258,18 @@ impl LoopcastApp {
                             .child(div().font_weight(FontWeight::SEMIBOLD).child("直播状态"))
                             .child(viewer_label(state)),
                     )
+                    .when_some(this.share_source.clone(), |d, title| {
+                        d.child(
+                            div()
+                                .text_sm()
+                                .text_color(t.muted_foreground)
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .child(title),
+                        )
+                    })
+                    .child(row("设备声音", audio.to_owned()))
                     .when(state.degraded, |d| {
                         d.child(
                             div()
@@ -275,7 +314,6 @@ impl LoopcastApp {
                                 ),
                         )
                     })
-                    .child(row("设备声音", audio.to_owned()))
                     .child(
                         Button::new("encoding-details")
                             .ghost()
@@ -452,10 +490,7 @@ impl LoopcastApp {
                     .child(mic)
                     .child(deafen)
                     .child(div().w(px(1.)).h(px(22.)).mx_1().bg(t.border))
-                    .child(share)
-                    .when(matches!(s.share, ShareState::Live { .. }), |d| {
-                        d.child(self.share_status(cx))
-                    }),
+                    .child(share),
             )
             .child(
                 h_flex()

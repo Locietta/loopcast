@@ -5,7 +5,9 @@ use super::{
 };
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::{AppContext, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size};
+use loopcast_core::audio::AudioTarget;
 use loopcast_core::room::{ChatMessage, ShareState};
+use loopcast_core::video::VideoInfo;
 use loopcast_core::view::VideoFrame;
 use std::sync::Arc;
 use std::time::Duration;
@@ -140,13 +142,32 @@ fn run_simulated_window(join_only: bool) {
                                         ..Default::default()
                                     },
                                 ],
-                                share: ShareState::Starting,
+                                watchers: 2,
+                                share: ShareState::Live {
+                                    info: VideoInfo {
+                                        width: 640,
+                                        height: 360,
+                                        fps: 30,
+                                        encoder: "test".into(),
+                                        gpu: "test".into(),
+                                        supported_codecs: Vec::new(),
+                                    },
+                                    stats: Default::default(),
+                                },
                                 mic_muted: true,
                                 voice_ok: true,
                                 input_ok: true,
                                 output_ok: true,
                                 ..Default::default()
                             });
+                            a.share_source = Some("窗口标题很长的共享演示".repeat(10));
+                            a.share_audio_target = Some(AudioTarget::IncludeTree(42));
+                            assert_eq!(a.share_audio_labels().0, "仅画面");
+                            Arc::make_mut(&mut a.state).participants[0].stream_audio = true;
+                            assert_eq!(a.share_audio_labels().0, "应用声音");
+                            a.share_audio_target = Some(AudioTarget::ExcludeTree(42));
+                            assert_eq!(a.share_audio_labels().0, "系统声音");
+                            assert_eq!(super::controls::viewer_label(&a.state), "2 人观看");
                             let mailbox = FrameMailbox::new();
                             a.preview = Some(Preview {
                                 view: LoopcastApp::stage_video(mailbox.clone(), window, cx),
@@ -162,10 +183,53 @@ fn run_simulated_window(join_only: bool) {
                         })
                     })?;
                     cx.background_executor().timer(Duration::from_millis(500)).await;
+                    let (voice, stream) = app.read_with(cx, |a, _| {
+                        let sliders = &a.sliders["other"];
+                        (sliders.voice.clone(), sliders.stream.clone())
+                    });
+                    handle.update(cx, |_, w, cx| {
+                        voice.set(75., w, cx);
+                        stream.set(150., w, cx);
+                    })?;
+                    handle.update(cx, |_, w, cx| voice.toggle_mute(w, cx))?;
+                    app.read_with(cx, |a, _| {
+                        let volume = a.settings.volumes["小周"];
+                        assert_eq!((volume.voice, volume.stream), (0., 1.5));
+                    });
+                    handle.update(cx, |_, w, cx| {
+                        voice.toggle_mute(w, cx);
+                        stream.toggle_mute(w, cx);
+                    })?;
+                    app.read_with(cx, |a, _| {
+                        let volume = a.settings.volumes["小周"];
+                        assert_eq!((volume.voice, volume.stream), (0.75, 0.));
+                    });
+                    handle.update(cx, |_, w, cx| {
+                        voice.set(100., w, cx);
+                        stream.set(100., w, cx);
+                    })?;
+                    app.read_with(cx, |a, _| assert_eq!(a.settings.volumes["小周"], Default::default()));
                     let grid = app.read_with(cx, |a, _| a.stage_size.get().unwrap());
-                    app.update(cx, |a, cx| a.set_focus(Some("me".into()), cx));
+                    app.update(cx, |a, cx| a.pop_out_stream("me", cx));
+                    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                    let (popup, view) = loop {
+                        if let Some(pair) =
+                            app.read_with(cx, |a, _| a.popouts.get("me").map(|p| (p.handle, p.view.clone())))
+                        {
+                            break pair;
+                        }
+                        anyhow::ensure!(std::time::Instant::now() < deadline, "preview did not pop out");
+                        cx.background_executor().timer(Duration::from_millis(20)).await;
+                    };
+                    popup.update(cx, |_, window, cx| {
+                        view.update(cx, |p, cx| p.test_return_to_main(window, cx));
+                    })?;
                     cx.background_executor().timer(Duration::from_millis(500)).await;
-                    let focus = app.read_with(cx, |a, _| a.stage_size.get().unwrap());
+                    let focus = app.read_with(cx, |a, _| {
+                        assert!(a.popouts.is_empty() && a.preview.is_some());
+                        assert_eq!(a.focus.as_deref(), Some("me"));
+                        a.stage_size.get().unwrap()
+                    });
                     anyhow::ensure!(focus.width > grid.width, "member list did not collapse");
                     let message = |id: usize| ChatMessage {
                         id: id.to_string(),
@@ -217,6 +281,7 @@ fn run_simulated_window(join_only: bool) {
                             a.on_event(Event::Chat(message(41)), w, cx);
                             assert_eq!(a.chat.read(cx).unread, 1);
                             a.on_event(Event::ShareStopped { reason: None }, w, cx);
+                            assert!(a.share_source.is_none() && a.share_audio_target.is_none());
                         })
                     })?;
                     cx.background_executor().timer(Duration::from_millis(500)).await;

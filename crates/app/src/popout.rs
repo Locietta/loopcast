@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::{IconName, Selectable, Sizable, h_flex};
+use gpui_kit::component::{Selectable, Sizable, h_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use loopcast_core::view::FrameMailbox;
@@ -27,6 +27,15 @@ pub struct Popout {
 }
 
 impl Popout {
+    #[cfg(test)]
+    pub(crate) fn test_return_to_main(&self, window: &mut Window, cx: &mut App) {
+        self.controls.update(cx, |controls, _| controls.return_to_main(window));
+    }
+
+    pub fn return_requested(&self, cx: &App) -> bool {
+        self.controls.read(cx).return_requested
+    }
+
     /// Whether the stats overlay toggle is currently enabled.
     pub fn show_stats(&self, cx: &App) -> bool {
         self.controls.read(cx).stats
@@ -147,6 +156,7 @@ struct Controls {
     stats: bool,
     visible: bool,
     ended: bool,
+    return_requested: bool,
     over_buttons: bool,
     keep_controls: bool,
     first_frame: bool,
@@ -226,6 +236,7 @@ impl Controls {
             stats,
             visible: true,
             ended: false,
+            return_requested: false,
             over_buttons: false,
             keep_controls: screenshot,
             first_frame: true,
@@ -342,6 +353,11 @@ impl Controls {
         window.toggle_fullscreen();
     }
 
+    fn return_to_main(&mut self, window: &mut Window) {
+        self.return_requested = true;
+        window.remove_window();
+    }
+
     fn buttons(&self, fullscreen: bool, cx: &mut Context<Self>) -> impl IntoElement {
         h_flex()
             .id("stream-controls")
@@ -410,12 +426,16 @@ impl Controls {
                     .on_click(cx.listener(|this, _, window, cx| this.toggle_fullscreen(window, cx))),
             )
             .child(
-                Button::new("close")
+                Button::new("return-to-main")
                     .ghost()
                     .small()
-                    .icon(IconName::Close)
-                    .tooltip("返回主窗口")
-                    .on_click(|_, window, _| window.remove_window()),
+                    .icon(Lucide::SquareArrowDownLeft)
+                    .tooltip(if self.local {
+                        "将预览移回主窗口"
+                    } else {
+                        "移回主窗口，继续观看"
+                    })
+                    .on_click(cx.listener(|this, _, window, _| this.return_to_main(window))),
             )
     }
 }
