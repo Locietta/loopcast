@@ -210,7 +210,7 @@ impl LoopcastApp {
                     .pb(px(if h < 130. { 18. } else { 0. }))
                     .child(avatar(p, px(avatar_size), cx)),
             )
-            .child(self.caption(p, name, h, cx));
+            .child(self.caption(p, name, h, mode, cx));
         if p.speaking && !focused {
             el = el.child(Self::speaking_ring(h));
         }
@@ -227,8 +227,10 @@ impl LoopcastApp {
     }
 
     /// Name, live badge, audio icon, and member signal bars.
-    fn caption(&self, p: &ParticipantInfo, name: String, h: f32, cx: &App) -> Div {
+    fn caption(&self, p: &ParticipantInfo, name: String, h: f32, mode: TileMode, cx: &App) -> Div {
         let stream = self.is_stream_tile(&p.identity);
+        // The title bar already shows local sharing details outside fullscreen.
+        let preview = stream && p.is_local && mode != TileMode::Fullscreen;
         let compact = h < 130.;
         h_flex()
             .absolute()
@@ -244,28 +246,28 @@ impl LoopcastApp {
             .text_color(white())
             .when(compact, |d| d.text_xs())
             .when(!compact, |d| d.text_sm())
-            .when(stream && !compact, |d| d.child(live_badge(cx)))
+            .when(stream && !compact && !preview, |d| d.child(live_badge(cx)))
             .child(
                 div()
                     .min_w_0()
                     .overflow_hidden()
                     .text_ellipsis()
                     .whitespace_nowrap()
-                    .child(name),
+                    .child(if preview { "我的预览".to_owned() } else { name }),
             )
-            .when(stream && p.is_local, |d| {
+            .when(stream && p.is_local && !preview, |d| {
                 d.child(
                     div()
                         .flex_none()
                         .text_xs()
                         .child(super::controls::viewer_label(&self.state)),
                 )
-                .when(self.state.degraded, |d| {
-                    d.child(div().flex_none().text_xs().opacity(0.85).child("已降画质"))
+                .when(!compact, |d| {
+                    d.child(div().flex_none().text_xs().child(self.share_audio_labels().0))
                 })
             })
-            .when(stream && p.is_local && !compact, |d| {
-                d.child(div().flex_none().text_xs().child(self.share_audio_labels().0))
+            .when(stream && p.is_local && self.state.degraded, |d| {
+                d.child(div().flex_none().text_xs().opacity(0.85).child("已降画质"))
             })
             .when(stream && p.stream_audio && !p.is_local, |d| {
                 d.child(small_icon(Lucide::Volume2, white()).xsmall())
@@ -454,7 +456,7 @@ impl LoopcastApp {
                                 }))
                         }),
                 )
-                .child(self.caption(p, name, h, cx));
+                .child(self.caption(p, name, h, mode, cx));
             if p.speaking && !focused {
                 el = el.child(Self::speaking_ring(h));
             }
@@ -535,7 +537,7 @@ impl LoopcastApp {
                                 })),
                         ),
                 )
-                .child(self.caption(p, name, h, cx));
+                .child(self.caption(p, name, h, mode, cx));
             if show_controls && (!p.is_local || focused) {
                 el = el.child(self.stream_controls_bar(p, compact, mode, true, has_video, cx));
             }
@@ -641,7 +643,7 @@ impl LoopcastApp {
             overlay = overlay.child(self.stream_controls_bar(p, compact, mode, false, has_video, cx));
         }
         if !focused || show_controls {
-            overlay = overlay.child(self.caption(p, name, h, cx));
+            overlay = overlay.child(self.caption(p, name, h, mode, cx));
         }
         if let Some(stats_text) = local_stats
             && !(compact && show_controls)

@@ -433,7 +433,7 @@ impl LoopcastApp {
             ShareState::Live { .. } => Button::new("share")
                 .warning()
                 .icon(Lucide::ScreenShareOff)
-                .when(!compact, |b| b.label("停止共享"))
+                .label("停止共享")
                 .tooltip("停止共享")
                 .on_click(cx.listener(|this, _, _, _| this.client.send(Command::StopShare))),
         };
@@ -468,7 +468,7 @@ impl LoopcastApp {
         let leave = Button::new("leave")
             .danger()
             .icon(Lucide::PhoneOff)
-            .when(!compact, |b| b.label("离开"))
+            .label("离开")
             .tooltip("离开房间")
             .on_click(cx.listener(|this, _, window, cx| this.request_leave(window, cx)));
 

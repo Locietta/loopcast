@@ -260,6 +260,20 @@ fn main() {
             eprintln!("gallery ready");
             if std::env::args().any(|arg| arg == "check") {
                 use gpui_kit::component::dialog::{Cancel, Confirm};
+                if scene == "windows" && std::env::args().any(|arg| arg == "arrows") {
+                    handle
+                        .update(cx, |_, w, cx| {
+                            w.dispatch_event(
+                                PlatformInput::KeyDown(KeyDownEvent {
+                                    keystroke: Keystroke::parse("right").unwrap(),
+                                    is_held: false,
+                                    prefer_character_input: false,
+                                }),
+                                cx,
+                            );
+                        })
+                        .unwrap();
+                }
                 // Dispatch the same application actions as the dialog bindings, without OS input.
                 handle
                     .update(cx, |_, w, cx| {
@@ -275,7 +289,10 @@ fn main() {
                 if let Some(starts) = starts {
                     assert_eq!(
                         starts.get(),
-                        u8::from(matches!(scene.as_str(), "selected-screen" | "selected"))
+                        u8::from(
+                            matches!(scene.as_str(), "selected-screen" | "selected")
+                                || (scene == "windows" && std::env::args().any(|arg| arg == "arrows"))
+                        )
                     );
                 }
                 if scene == "capture" {

@@ -70,6 +70,7 @@ pub struct SharePicker {
     sources: Vec<SourceEntry>,
     thumbs: HashMap<usize, Arc<RenderImage>>,
     selected: [Option<PickedSource>; 2],
+    grid_scroll: ScrollHandle,
     focus: FocusHandle,
     focus_on_open: bool,
     scanning: bool,
@@ -81,6 +82,20 @@ pub struct SharePicker {
     screen_audio: Entity<SelectState<Vec<SharedString>>>,
     _subscriptions: Vec<Subscription>,
     _task: Option<Task<()>>,
+}
+
+fn grid_destination(key: &str, current: Option<usize>, count: usize, cols: usize) -> Option<usize> {
+    if count == 0 || !matches!(key, "left" | "right" | "up" | "down") {
+        return None;
+    }
+    let Some(i) = current else { return Some(0) };
+    Some(match key {
+        "left" => i.saturating_sub(1),
+        "right" => (i + 1).min(count - 1),
+        "up" => i.checked_sub(cols).unwrap_or(i),
+        _ if (i / cols + 1) * cols < count => (i + cols).min(count - 1),
+        _ => i,
+    })
 }
 
 impl SharePicker {
@@ -140,7 +155,8 @@ impl SharePicker {
             sources: Vec::new(),
             thumbs: HashMap::new(),
             selected: [None, None],
-            focus: cx.focus_handle(),
+            grid_scroll: ScrollHandle::new(),
+            focus: cx.focus_handle().tab_stop(true),
             focus_on_open: true,
             scanning: true,
             loading: false,
@@ -271,6 +287,7 @@ impl SharePicker {
         let t = cx.theme().clone();
         let selected = self.selected[self.tab] == Some(s.picked);
         let picked = s.picked;
+        let title = SharedString::from(s.title.clone());
         let thumb = match self.thumbs.get(&index) {
             Some(image) => img(ImageSource::Render(image.clone()))
                 .size_full()
@@ -296,7 +313,11 @@ impl SharePicker {
             .border_2()
             .bg(if selected { t.secondary } else { t.background })
             .border_color(if selected { t.primary } else { t.border })
-            .hover(|d| d.bg(t.secondary))
+            .hover(|d| {
+                d.bg(t.secondary_hover)
+                    .border_color(if selected { t.primary } else { t.muted_foreground })
+            })
+            .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(title.clone()).build(window, cx))
             .cursor_pointer()
             .on_click(cx.listener(move |this, _, window, cx| {
                 window.focus(&this.focus, cx);
@@ -310,7 +331,23 @@ impl SharePicker {
                     .rounded_sm()
                     .overflow_hidden()
                     .bg(black())
-                    .child(thumb),
+                    .relative()
+                    .child(thumb)
+                    .when(selected, |thumb| {
+                        thumb.child(
+                            div()
+                                .absolute()
+                                .top_1()
+                                .right_1()
+                                .size(px(22.))
+                                .rounded_full()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .bg(t.primary)
+                                .child(Icon::new(Lucide::Check).small().text_color(t.primary_foreground)),
+                        )
+                    }),
             )
             .child(
                 div()
@@ -356,6 +393,10 @@ impl Render for SharePicker {
             3
         };
         let grid = div()
+            .id("source-grid")
+            .max_h(px((f32::from(viewport.height) - 354.).clamp(116., 410.)))
+            .overflow_y_scroll()
+            .track_scroll(&self.grid_scroll)
             .grid()
             .grid_cols(cols)
             .gap_2()
@@ -378,6 +419,19 @@ impl Render for SharePicker {
             .w_full()
             .gap_2()
             .track_focus(&self.focus)
+            .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
+                if this.scanning || !this.focus.is_focused(window) || ev.keystroke.modifiers.modified() {
+                    return;
+                }
+                let mut sources = this.sources.iter().filter(|s| s.screen == (this.tab == 1));
+                let current = sources.clone().position(|s| Some(s.picked) == this.selected[this.tab]);
+                if let Some(next) = grid_destination(&ev.keystroke.key, current, sources.clone().count(), cols.into()) {
+                    this.selected[this.tab] = sources.nth(next).map(|s| s.picked);
+                    this.grid_scroll.scroll_to_item(next);
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }))
             // Enter starts the share only from the source grid (clicking a
             // card focuses the picker itself). On 刷新, a tab or a select it
             // activates that control instead; never let it reach the dialog.
@@ -406,8 +460,20 @@ impl Render for SharePicker {
                             .on_click(cx.listener(|this, ix: &usize, window, cx| {
                                 window.focus(&this.focus, cx);
                                 this.tab = *ix;
+                                let active = this
+                                    .sources
+                                    .iter()
+                                    .filter(|s| s.screen == (*ix == 1))
+                                    .position(|s| Some(s.picked) == this.selected[*ix]);
+                                this.grid_scroll.scroll_to_top_of_item(active.unwrap_or(0));
                                 cx.notify();
                             })),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(t.muted_foreground)
+                            .child("方向键选择 · Enter 共享"),
                     )
                     .child(
                         Button::new("refresh")
@@ -427,14 +493,7 @@ impl Render for SharePicker {
                         "没有可共享的窗口。打开应用后可点击刷新。"
                     }))
                 } else {
-                    d.child(
-                        div()
-                            .id("source-grid")
-                            // Only the source grid scrolls. Reserve room for the dialog, controls and start button.
-                            .max_h(px((f32::from(viewport.height) - 354.).clamp(116., 410.)))
-                            .overflow_y_scroll()
-                            .child(grid),
-                    )
+                    d.child(grid)
                 }
             })
             .child(
@@ -612,6 +671,19 @@ fn enumerate(generation: u64, tx: futures::channel::mpsc::UnboundedSender<Msg>, 
 #[cfg(test)]
 mod tests {
     use super::{HashMap, HashSet, playback_ancestors};
+    #[test]
+    fn keyboard_selection_handles_empty_and_partial_rows() {
+        use super::grid_destination as next;
+        assert_eq!(next("down", None, 0, 3), None);
+        assert_eq!(next("enter", None, 5, 3), None);
+        assert_eq!(next("right", None, 5, 3), Some(0));
+        assert_eq!(next("left", Some(0), 5, 3), Some(0));
+        assert_eq!(next("down", Some(2), 5, 3), Some(4));
+        assert_eq!(next("down", Some(3), 5, 3), Some(3));
+        assert_eq!(next("up", Some(4), 5, 3), Some(1));
+        assert_eq!(next("right", Some(4), 5, 3), Some(4));
+    }
+
     #[test]
     fn launcher_can_contain_playback() {
         let parents = HashMap::from([(40, 31), (31, 22), (22, 31), (90, 22)]);

@@ -4,7 +4,7 @@ use super::{
     SettingsWriter, dev_env,
 };
 use gpui_kit::component::{Theme, ThemeMode};
-use gpui_kit::{AppContext, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size};
+use gpui_kit::{AppContext, Bounds, Focusable, TitlebarOptions, WindowBounds, WindowOptions, px, size};
 use loopcast_core::audio::AudioTarget;
 use loopcast_core::room::{ChatMessage, ShareState};
 use loopcast_core::video::VideoInfo;
@@ -66,15 +66,46 @@ fn run_simulated_window(join_only: bool) {
                         let relay = super::format_relay_invite(addr, &room);
                         handle.update(cx, |_, w, cx| {
                             app.update(cx, |a, cx| {
+                                assert!(a.join_scroll.max_offset().y <= px(1.), "compact join form overflowed");
+                                a.editing_name = true;
+                                a.name_input.update(cx, |i, cx| {
+                                    i.set_value("临时昵称", w, cx);
+                                    i.focus(w, cx);
+                                });
+                                cx.notify();
+                            })
+                        })?;
+                        cx.background_executor().timer(Duration::from_millis(200)).await;
+                        handle.update(cx, |_, w, cx| {
+                            w.dispatch_event(
+                                gpui_kit::PlatformInput::KeyDown(gpui_kit::KeyDownEvent {
+                                    keystroke: gpui_kit::Keystroke::parse("escape").unwrap(),
+                                    is_held: false,
+                                    prefer_character_input: false,
+                                }),
+                                cx,
+                            );
+                        })?;
+                        handle.update(cx, |_, w, cx| {
+                            app.update(cx, |a, cx| {
+                                assert_eq!(a.name_input.read(cx).value().as_ref(), "小林");
+                                assert!(!a.editing_name);
                                 a.room_input.update(cx, |i, cx| i.replace_all(relay, w, cx));
                             })
                         })?;
                         cx.background_executor().timer(Duration::from_millis(300)).await;
                         handle.update(cx, |_, w, cx| {
                             app.update(cx, |a, cx| {
-                                assert!(!a.editing_relay);
+                                assert!(a.relay_before_edit.is_none());
                                 assert_eq!(a.relay_input.read(cx).value().to_string(), addr.to_string());
                                 assert_eq!(a.room_input.read(cx).value().to_string(), room);
+                                a.relay_before_edit = Some(a.relay_input.read(cx).value());
+                                a.relay_input.update(cx, |i, cx| {
+                                    i.set_value("temporary.example.org", w, cx);
+                                    i.focus(w, cx);
+                                });
+                                assert!(a.cancel_join_edit(w, cx));
+                                assert_eq!(a.relay_input.read(cx).value().as_ref(), addr);
                                 assert!(!a.is_joining() && !a.state.in_room());
                                 a.relay_secret.update(cx, |i, cx| i.set_value("test-only", w, cx));
                                 a.join_recent("另一个房间".into(), false, w, cx);
@@ -95,7 +126,7 @@ fn run_simulated_window(join_only: bool) {
                                     w,
                                     cx,
                                 );
-                                assert!(!a.editing_relay && !a.relay_secret.read(cx).value().is_empty());
+                                assert!(a.relay_before_edit.is_none() && !a.relay_secret.read(cx).value().is_empty());
                                 assert_eq!(a.join_error.as_deref(), Some("无法连接服务器"));
                                 assert!(!a.is_joining());
                             })
@@ -113,6 +144,8 @@ fn run_simulated_window(join_only: bool) {
                                 );
                                 assert!(a.relay_secret.read(cx).value().is_empty());
                                 assert_eq!(a.join_error.as_deref(), Some("房间密码不正确"));
+                                assert!(a.relay_secret.read(cx).focus_handle(cx).is_focused(w));
+                                assert!(a.join_scroll.max_offset().y <= px(1.), "retry form overflowed");
                             })
                         })?;
                         return Ok(());

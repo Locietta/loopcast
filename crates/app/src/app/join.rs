@@ -9,8 +9,8 @@ use gpui_kit::component::{ActiveTheme, Disableable, Icon, IconName, Sizable, h_f
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::widgets::small_icon;
-use super::{LoopcastApp, relay_server};
+use super::widgets::{brand_mark, small_icon};
+use super::{LoopcastApp, MAX_DISPLAY_NAME_BYTES, relay_server};
 
 /// Recent rooms shown as chips.
 const RECENT_CHIPS: usize = 6;
@@ -53,10 +53,67 @@ pub(super) fn disconnect_message(pending: bool, error: String) -> SharedString {
     }
 }
 
+pub(super) fn name_error(name: &str) -> Option<&'static str> {
+    if name.trim().is_empty() {
+        Some("请填写昵称")
+    } else if name.trim().len() > MAX_DISPLAY_NAME_BYTES {
+        Some("昵称过长，请缩短")
+    } else {
+        None
+    }
+}
+
 impl LoopcastApp {
+    pub(super) fn finish_name_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.name_input.read(cx).value();
+        if let Some(error) = name_error(&name) {
+            self.join_error = Some(error.into());
+            self.name_input.update(cx, |i, cx| i.focus(window, cx));
+        } else {
+            self.settings.display_name = name.trim().to_owned();
+            self.editing_name = false;
+            self.join_error = None;
+            self.save_settings(cx);
+            self.focus_join_field(window, cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn finish_server_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(server) = relay_server(&self.relay_input.read(cx).value()) {
+            set_server(&mut self.settings, &server);
+            self.relay_before_edit = None;
+            self.join_error = None;
+            self.save_settings(cx);
+            self.focus_join_field(window, cx);
+        } else {
+            self.join_error = Some("请输入有效的服务器地址".into());
+            self.relay_input.update(cx, |i, cx| i.focus(window, cx));
+        }
+        cx.notify();
+    }
+
+    pub(super) fn cancel_join_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.relay_input.read(cx).focus_handle(cx).is_focused(window)
+            && let Some(previous) = self.relay_before_edit.take()
+        {
+            self.relay_input.update(cx, |i, cx| i.set_value(previous, window, cx));
+        } else if self.editing_name && self.name_input.read(cx).focus_handle(cx).is_focused(window) {
+            self.name_input
+                .update(cx, |i, cx| i.set_value(self.settings.display_name.clone(), window, cx));
+            self.editing_name = false;
+        } else {
+            return false;
+        }
+        self.join_error = None;
+        self.focus_join_field(window, cx);
+        cx.notify();
+        true
+    }
+
     pub(super) fn render_join(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let t = cx.theme().clone();
-        let compact = window.viewport_size().height < px(600.);
+        let compact = window.viewport_size().height < px(640.);
         let connecting = self.is_joining();
         let muted = self.settings.ui.join_muted;
         let label = |text: &'static str| {
@@ -71,7 +128,7 @@ impl LoopcastApp {
             if compact {
                 h_flex()
                     .gap_2()
-                    .child(label(text).w(px(64.)).flex_none())
+                    .child(label(text).w(px(48.)).flex_none())
                     .child(div().flex_1().min_w_0().child(input))
             } else {
                 v_flex().gap_1p5().child(label(text)).child(input)
@@ -79,7 +136,7 @@ impl LoopcastApp {
         };
 
         let host = relay_server(&self.relay_input.read(cx).value());
-        let editing = self.editing_relay || host.is_none();
+        let editing = self.relay_before_edit.is_some() || host.is_none();
         let server = h_flex()
             .gap_2()
             .h(px(32.))
@@ -113,72 +170,104 @@ impl LoopcastApp {
                     .label(if editing { "完成" } else { "更改" })
                     .disabled(connecting || (editing && host.is_none()))
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.editing_relay = !editing;
-                        if let Some(server) = host.as_deref().filter(|_| editing) {
-                            set_server(&mut this.settings, server);
-                            this.save_settings(cx);
-                            this.focus_join_field(window, cx);
+                        if editing {
+                            this.finish_server_edit(window, cx);
                         } else {
+                            this.relay_before_edit = Some(this.relay_input.read(cx).value());
                             this.relay_input.update(cx, |i, cx| i.focus(window, cx));
                         }
                         cx.notify();
                     })),
             );
-        let recent = &self.settings.recent_relay_rooms;
-        let chips = h_flex()
-            .flex_wrap()
+        let editing_name = self.editing_name || self.settings.display_name.trim().is_empty();
+        let identity = h_flex()
+            .items_center()
             .gap_2()
-            .children(recent.iter().take(RECENT_CHIPS).map(|room| {
-                let (join_room, forget_room) = (room.clone(), room.clone());
-                h_flex()
-                    .id(SharedString::from(format!("recent-{room}")))
-                    .max_w(px(198.))
-                    .h(px(28.))
-                    .pl_3()
-                    .pr_1()
-                    .gap_1()
-                    .items_center()
-                    .rounded_full()
-                    .border_1()
-                    .border_color(t.border)
-                    .bg(t.background)
-                    .text_sm()
-                    .when(!connecting, |d| {
-                        d.cursor_pointer()
-                            .tooltip(move |window, cx| {
-                                gpui_kit::component::tooltip::Tooltip::new(if muted {
-                                    "单击填入，双击静音进入"
-                                } else {
-                                    "单击填入，双击开麦进入"
-                                })
-                                .build(window, cx)
-                            })
-                            .hover(|s| s.bg(t.secondary_hover).border_color(t.muted_foreground))
-                            .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
-                                this.join_recent(join_room.clone(), ev.click_count() == 2, window, cx)
-                            }))
+            .h(px(32.))
+            .child(label("昵称").w(px(48.)).flex_none())
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .when(editing_name, |d| {
+                        d.child(Input::new(&self.name_input).disabled(connecting))
                     })
-                    .child(small_icon(Lucide::Volume2, t.muted_foreground).xsmall())
-                    .child(
-                        div()
-                            .min_w_0()
-                            .overflow_hidden()
+                    .when(!editing_name, |d| {
+                        d.overflow_hidden()
                             .text_ellipsis()
                             .whitespace_nowrap()
-                            .child(room.clone()),
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(self.settings.display_name.clone())
+                    }),
+            )
+            .child(
+                Button::new("edit-name")
+                    .ghost()
+                    .small()
+                    .label(if editing_name { "完成" } else { "编辑" })
+                    .disabled(connecting)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if editing_name {
+                            this.finish_name_edit(window, cx);
+                        } else {
+                            this.editing_name = true;
+                            this.name_input.update(cx, |i, cx| i.focus(window, cx));
+                            cx.notify();
+                        }
+                    })),
+            );
+
+        let recent = &self.settings.recent_relay_rooms;
+        let current = self.room_input.read(cx).value();
+        let chips = div()
+            .grid()
+            .grid_cols(2)
+            .gap_1p5()
+            .children(recent.iter().take(RECENT_CHIPS).map(|room| {
+                let (join_room, forget_room) = (room.clone(), room.clone());
+                let selected = current.trim() == room;
+                let action = if muted { "静音进入" } else { "开麦进入" };
+                h_flex()
+                    .min_w_0()
+                    .h(px(30.))
+                    .items_center()
+                    .pr_0p5()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(if selected { t.primary } else { t.border })
+                    .bg(if selected { t.secondary } else { t.background })
+                    .when(!connecting, |d| d.hover(|s| s.border_color(t.muted_foreground)))
+                    .child(
+                        Button::new(SharedString::from(format!("recent-{room}")))
+                            .ghost()
+                            .small()
+                            .flex_1()
+                            .min_w_0()
+                            .disabled(connecting)
+                            .tooltip(format!("{room} · 单击填入，双击{action}"))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .overflow_hidden()
+                                    .text_ellipsis()
+                                    .whitespace_nowrap()
+                                    .child(room.clone()),
+                            )
+                            .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
+                                this.join_recent(join_room.clone(), ev.click_count() == 2, window, cx)
+                            })),
                     )
                     .child(
                         Button::new(SharedString::from(format!("forget-{room}")))
                             .ghost()
                             .xsmall()
-                            .rounded(px(999.))
+                            .flex_none()
                             .icon(Icon::new(IconName::Close).xsmall())
-                            .tooltip("从列表中移除")
+                            .tooltip(format!("从最近列表移除「{room}」"))
                             .disabled(connecting)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.forget_recent(&forget_room, cx);
-                            })),
+                            .on_click(cx.listener(move |this, _, _, cx| this.forget_recent(&forget_room, cx))),
                     )
             }));
 
@@ -232,11 +321,11 @@ impl LoopcastApp {
         };
 
         let card = v_flex()
-            .w(px(456.))
+            .w(px(492.))
             .max_w_full()
-            .gap_3()
-            .when(compact, |card| card.gap_2())
-            .p_4()
+            .gap_4()
+            .p_6()
+            .when(compact, |card| card.gap_2().p_4())
             .rounded_xl()
             .border_1()
             .border_color(t.border)
@@ -246,7 +335,14 @@ impl LoopcastApp {
                 h_flex()
                     .gap_3()
                     .items_center()
-                    .child(div().flex_1().text_xl().font_weight(FontWeight::BOLD).child("loopcast"))
+                    .child(brand_mark(24.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_xl()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("加入房间"),
+                    )
                     .child(
                         Button::new("join-settings")
                             .ghost()
@@ -256,13 +352,9 @@ impl LoopcastApp {
                             .on_click(cx.listener(|this, _, window, cx| this.open_settings(window, cx))),
                     ),
             )
-            .child(server)
-            .child(field("昵称", &self.name_input))
+            .child(identity)
             .child(field("房间", &self.room_input))
             .child(field("密码", &self.relay_secret))
-            .when(!recent.is_empty(), |d| {
-                d.child(v_flex().gap_1p5().child(label("最近的房间")).child(chips))
-            })
             .children(self.join_error.as_ref().map(|message| {
                 h_flex()
                     .gap_2()
@@ -272,24 +364,41 @@ impl LoopcastApp {
                     .child(small_icon(Lucide::TriangleAlert, t.danger))
                     .child(div().flex_1().min_w_0().child(message.clone()))
             }))
-            .child(join_row);
+            .child(join_row)
+            .when(!recent.is_empty(), |d| {
+                d.child(v_flex().gap_1p5().child(label("最近的房间")).child(chips))
+            })
+            .child(div().border_t_1().border_color(t.border).pt_2().child(server));
 
         // Scrolls when the window is shorter than the card.
-        div().id("join-scroll").size_full().overflow_y_scroll().child(
-            v_flex()
-                .min_h_full()
-                .w_full()
-                .items_center()
-                .justify_center()
-                .p_3()
-                .child(card),
-        )
+        div()
+            .id("join-scroll")
+            .size_full()
+            .overflow_y_scroll()
+            .track_scroll(&self.join_scroll)
+            .child(
+                v_flex()
+                    .min_h_full()
+                    .w_full()
+                    .items_center()
+                    .justify_center()
+                    .p_3()
+                    .child(card),
+            )
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{Settings, disconnect_message, set_server};
+
+    #[test]
+    fn nickname_validation_matches_the_join_limit() {
+        assert_eq!(super::name_error("  "), Some("请填写昵称"));
+        let longest = "a".repeat(super::MAX_DISPLAY_NAME_BYTES);
+        assert_eq!(super::name_error(&format!(" {longest} ")), None);
+        assert!(super::name_error(&format!("{longest}名")).is_some());
+    }
 
     #[test]
     fn manual_override_stays_with_its_server() {

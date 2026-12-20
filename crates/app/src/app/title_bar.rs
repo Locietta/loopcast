@@ -110,7 +110,7 @@ impl LoopcastApp {
                     .text_xs()
                     .text_color(t.success)
                     .child(div().size(px(7.)).rounded_full().bg(t.success))
-                    .child("QUIC 中继")
+                    .child("已连接")
                     .into_any_element(),
             },
         });

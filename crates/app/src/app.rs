@@ -155,7 +155,9 @@ pub struct LoopcastApp {
     room_input: Entity<InputState>,
     relay_secret: Entity<InputState>,
     name_input: Entity<InputState>,
-    editing_relay: bool,
+    join_scroll: ScrollHandle,
+    editing_name: bool,
+    relay_before_edit: Option<SharedString>,
     join_error: Option<SharedString>,
     /// Remains set until Joined or Left, including failures before the first snapshot.
     pending_join: bool,
@@ -256,14 +258,9 @@ impl LoopcastApp {
             })
         };
         let relay_input = input(&settings.relay_addr, DEFAULT_RELAY_SERVER, window, cx);
-        let room_input = input(
-            &settings.last_relay_room,
-            "输入或创建房间名，或粘贴邀请链接",
-            window,
-            cx,
-        );
+        let room_input = input(&settings.last_relay_room, "输入房间名或粘贴邀请链接", window, cx);
         let relay_secret = cx.new(|cx| InputState::new(window, cx).masked(true).placeholder("选填"));
-        let name_input = input(&settings.display_name, "", window, cx);
+        let name_input = input(&settings.display_name, "朋友们看到的名字", window, cx);
         let chat = cx.new(|cx| ChatPanel::new(client.clone(), settings.ui.chat_open, window, cx));
 
         let mut subscriptions = Vec::new();
@@ -419,7 +416,9 @@ impl LoopcastApp {
             room_input,
             relay_secret,
             name_input,
-            editing_relay: false,
+            join_scroll: ScrollHandle::new(),
+            editing_name: false,
+            relay_before_edit: None,
             join_error: None,
             pending_join: false,
             chat,
@@ -799,6 +798,7 @@ impl LoopcastApp {
             }
             Event::Left { error } => {
                 let pending = std::mem::take(&mut self.pending_join);
+                let error_is_password = pending && error.as_deref() == Some("房间密钥不匹配");
                 let retry = pending && error.as_deref().is_some_and(|e| !join::join_rejected(e));
                 if !retry {
                     self.relay_secret.update(cx, |i, cx| i.set_value("", window, cx));
@@ -823,7 +823,11 @@ impl LoopcastApp {
                 self.sliders.clear();
                 self.chat.update(cx, |c, cx| c.clear(window, cx));
                 self.clear_chat_notifications();
-                self.focus_join_field(window, cx);
+                if error_is_password {
+                    self.relay_secret.update(cx, |i, cx| i.focus(window, cx));
+                } else {
+                    self.focus_join_field(window, cx);
+                }
             }
             Event::Chat(m) => {
                 let (is_local, sender, text) = (m.is_local, m.name.clone(), m.text.clone());
@@ -1312,6 +1316,8 @@ impl LoopcastApp {
         cx: &mut Context<Self>,
     ) {
         match ev {
+            InputEvent::PressEnter { .. } if *input == self.relay_input => self.finish_server_edit(window, cx),
+            InputEvent::PressEnter { .. } if *input == self.name_input => self.finish_name_edit(window, cx),
             InputEvent::PressEnter { .. } => self.join(window, cx),
             InputEvent::Change => {
                 self.join_error = None;
@@ -1321,7 +1327,8 @@ impl LoopcastApp {
                         self.relay_secret.update(cx, |i, cx| i.set_value("", window, cx));
                     }
                 } else if *input == self.relay_input {
-                    self.editing_relay = true;
+                    self.relay_before_edit
+                        .get_or_insert_with(|| self.settings.relay_addr.clone().into());
                     self.relay_secret.update(cx, |i, cx| i.set_value("", window, cx));
                 }
                 cx.notify();
@@ -1336,7 +1343,7 @@ impl LoopcastApp {
         };
         self.relay_input.update(cx, |i, cx| i.set_value(server, window, cx));
         self.room_input.update(cx, |i, cx| i.set_value(room, window, cx));
-        self.editing_relay = false;
+        self.relay_before_edit = None;
         self.relay_secret.update(cx, |i, cx| i.set_value("", window, cx));
         self.join_error = None;
         self.focus_join_field(window, cx);
@@ -1366,10 +1373,9 @@ impl LoopcastApp {
         let name = self.name_input.read(cx).value().trim().to_owned();
         let room = self.room_input.read(cx).value().trim().to_owned();
         let server = relay_server(&self.relay_input.read(cx).value());
-        let error = if name.is_empty() {
-            Some(("请填写昵称", &self.name_input))
-        } else if name.len() > MAX_DISPLAY_NAME_BYTES {
-            Some(("昵称过长，请缩短", &self.name_input))
+        let error = if let Some(error) = join::name_error(&name) {
+            self.editing_name = true;
+            Some((error, &self.name_input))
         } else if server.is_none() {
             Some(("请输入有效的服务器地址", &self.relay_input))
         } else if room.is_empty() {
@@ -1389,7 +1395,8 @@ impl LoopcastApp {
         }
         self.settings.display_name.clone_from(&name);
         self.pending_join = true;
-        self.editing_relay = false;
+        self.editing_name = false;
+        self.relay_before_edit = None;
         let server = server.expect("validated relay server");
         join::set_server(&mut self.settings, &server);
         let command = Command::Join {
@@ -1670,13 +1677,14 @@ impl LoopcastApp {
             self.clear_chat_notifications();
         }
         if old.relay_addr != new.relay_addr {
-            self.editing_relay = false;
+            self.relay_before_edit = None;
             self.join_error = None;
             self.relay_input
                 .update(cx, |i, cx| i.set_value(new.relay_addr.clone(), window, cx));
             self.relay_secret.update(cx, |i, cx| i.set_value("", window, cx));
         }
         if old.display_name != new.display_name {
+            self.editing_name = false;
             let name = new.display_name.clone();
             self.name_input.update(cx, |i, cx| i.set_value(name, window, cx));
         }
@@ -1815,6 +1823,8 @@ impl LoopcastApp {
         }
         if self.is_joining() {
             self.cancel_join(cx);
+            cx.stop_propagation();
+        } else if self.state.connection == Connection::Idle && self.cancel_join_edit(window, cx) {
             cx.stop_propagation();
         } else if self.focus.is_some() {
             self.set_focus(None, cx);
