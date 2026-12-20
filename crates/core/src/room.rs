@@ -78,9 +78,8 @@ pub enum Command {
     /// Subscribe to a participant's screen share (video + its audio).
     Watch(String),
     Unwatch(String),
-    /// Volumes for everyone with this display name (identities change per join).
     SetVolume {
-        name: String,
+        identity: String,
         volume: VolumeSettings,
     },
     /// A chat message; `id` is the caller's handle for the matching
@@ -219,6 +218,8 @@ pub enum Connection {
 
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ParticipantInfo {
+    pub volume: VolumeSettings,
+    pub duplicate_name: bool,
     pub identity: String,
     pub name: String,
     pub is_local: bool,
@@ -243,6 +244,16 @@ pub enum ShareState {
         info: VideoInfo,
         stats: ShareStats,
     },
+}
+
+impl ParticipantInfo {
+    fn label(&self) -> String {
+        if self.duplicate_name {
+            format!("{} · #{}", self.name, self.identity)
+        } else {
+            self.name.clone()
+        }
+    }
 }
 
 impl ShareState {
@@ -633,6 +644,9 @@ impl Actor {
     fn publish_state(&mut self) {
         self.dirty = false;
         let mut participants: Vec<ParticipantInfo> = self.participants.values().cloned().collect();
+        for p in &mut participants {
+            p.name = p.label();
+        }
         sort_participants(&mut participants);
         let share = match &self.share {
             Share::Off => ShareState::Off,
@@ -650,7 +664,7 @@ impl Actor {
         let viewer_names = ids
             .iter()
             .filter_map(|id| self.participants.get(&id.to_string()))
-            .map(|p| p.name.clone())
+            .map(ParticipantInfo::label)
             .collect();
         let state = RoomState {
             relay_server: self.target.as_ref().map(|t| t.server.clone()),
@@ -725,11 +739,25 @@ impl Actor {
         }
     }
 
+    fn add_member(&mut self, mut p: ParticipantInfo) {
+        for other in self.participants.values_mut().filter(|other| other.name == p.name) {
+            other.duplicate_name = true;
+            p.duplicate_name = true;
+        }
+        if !p.duplicate_name {
+            p.volume = self.config.volumes.get(&p.name).copied().unwrap_or_default();
+        }
+        if let Some(v) = &self.voice {
+            self.apply_volumes_to(v, &p);
+        }
+        self.participants.insert(p.identity.clone(), p);
+    }
+
     fn apply_volumes_to(&self, v: &VoiceEngine, p: &ParticipantInfo) {
         if p.is_local {
             return;
         }
-        let vol = self.config.volumes.get(&p.name).copied().unwrap_or_default();
+        let vol = p.volume;
         v.set_volume(&key(&p.identity, StreamKind::Voice), vol.voice);
         v.set_volume(&key(&p.identity, StreamKind::ScreenAudio), vol.stream);
     }
@@ -766,12 +794,16 @@ impl Actor {
             Command::StopShare => self.stop_share(None),
             Command::Watch(identity) => self.watch(&identity),
             Command::Unwatch(identity) => self.unwatch(&identity, true, WatchEnd::Unwatched),
-            Command::SetVolume { name, volume } => {
-                self.config.volumes.insert(name.clone(), volume);
-                if let Some(v) = &self.voice {
-                    for p in self.participants.values().filter(|p| p.name == name) {
-                        self.apply_volumes_to(v, p);
+            Command::SetVolume { identity, volume } => {
+                if let Some(p) = self.participants.get_mut(&identity).filter(|p| !p.is_local) {
+                    p.volume = volume;
+                    if !p.duplicate_name {
+                        self.config.volumes.insert(p.name.clone(), volume);
                     }
+                    if let Some(v) = &self.voice {
+                        self.apply_volumes_to(v, &self.participants[&identity]);
+                    }
+                    self.dirty = true;
                 }
             }
             Command::SendChat { id, text } => self.send_chat(id, text),
@@ -796,6 +828,7 @@ impl Actor {
                 }
             }
             Command::SetMicTest(on) => {
+                let on = on && !self.local.deafened;
                 self.mic_test = on;
                 if on {
                     if let Some(v) = self.ensure_voice() {
@@ -820,6 +853,9 @@ impl Actor {
             return;
         }
         self.local = next;
+        if next.deafened && self.mic_test {
+            self.on_command(Command::SetMicTest(false));
+        }
         self.apply_local_voice();
         if let Some(c) = cue {
             self.cue(c);
@@ -1046,6 +1082,52 @@ mod tests {
         assert!(target.upgrade().is_none());
         assert_eq!(actor.connection, Connection::Idle);
         assert!(actor.rejoin_at.is_none() && actor.connecting.is_none());
+    }
+
+    #[tokio::test]
+    async fn deafen_ends_and_blocks_loopback() {
+        let mut a = Actor::new(
+            Handle::current(),
+            ClientConfig::default(),
+            mpsc::unbounded_channel().0,
+            Arc::default(),
+            Arc::default(),
+            PreviewControl::new(),
+            watch::channel(false).0,
+        );
+        a.mic_test = true;
+        a.on_command(Command::SetDeafened(true));
+        assert!(!a.mic_test);
+        a.on_command(Command::SetMicTest(true));
+        assert!(!a.mic_test);
+    }
+
+    #[tokio::test]
+    async fn same_name_volume_is_private_to_the_peer() {
+        let mut a = Actor::new(
+            Handle::current(),
+            ClientConfig::default(),
+            mpsc::unbounded_channel().0,
+            Arc::default(),
+            Arc::default(),
+            PreviewControl::new(),
+            watch::channel(false).0,
+        );
+        for id in ["1", "2"] {
+            a.add_member(ParticipantInfo {
+                identity: id.into(),
+                name: "小明".into(),
+                ..Default::default()
+            });
+        }
+        a.on_command(Command::SetVolume {
+            identity: "2".into(),
+            volume: VolumeSettings { voice: 0., stream: 0.5 },
+        });
+        assert_eq!(a.participants["1"].volume, VolumeSettings::default());
+        assert_eq!(a.participants["2"].volume.voice, 0.);
+        assert_ne!(a.participants["1"].label(), a.participants["2"].label());
+        assert!(a.config.volumes.is_empty());
     }
 
     #[test]

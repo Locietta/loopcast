@@ -172,6 +172,10 @@ impl Actor {
                         ..Default::default()
                     },
                 );
+                let mut counts = std::collections::HashMap::new();
+                for snap in &peers {
+                    *counts.entry(snap.display_name.clone()).or_insert(0) += 1;
+                }
                 for snap in peers {
                     if let Some(q) = &self.quic {
                         q.update_peer(&snap);
@@ -182,10 +186,8 @@ impl Actor {
                         ..Default::default()
                     };
                     apply_snapshot(&mut info, &snap);
-                    if let Some(v) = &self.voice {
-                        self.apply_volumes_to(v, &info);
-                    }
-                    self.participants.insert(pid, info);
+                    info.duplicate_name = counts[&info.name] > 1;
+                    self.add_member(info);
                 }
                 self.refresh_quic();
                 self.cue(Cue::SelfJoin);
@@ -202,10 +204,7 @@ impl Actor {
                     ..Default::default()
                 };
                 apply_snapshot(&mut info, &snap);
-                if let Some(v) = &self.voice {
-                    self.apply_volumes_to(v, &info);
-                }
-                self.participants.insert(pid, info);
+                self.add_member(info);
                 self.cue(Cue::PeerJoin);
                 self.dirty = true;
             }
@@ -235,7 +234,7 @@ impl Actor {
                 let name = self
                     .participants
                     .get(&identity)
-                    .map(|p| p.name.clone())
+                    .map(ParticipantInfo::label)
                     .unwrap_or_else(|| identity.clone());
                 self.emit(Event::Chat(ChatMessage {
                     id: format!("quic-{from_peer_id}-{id}"),
@@ -251,7 +250,7 @@ impl Actor {
                     let name = self
                         .participants
                         .get(&self.local_identity)
-                        .map(|p| p.name.clone())
+                        .map(ParticipantInfo::label)
                         .unwrap_or_default();
                     self.emit(Event::ChatSent {
                         id,

@@ -833,7 +833,8 @@ impl SettingsView {
                         .bg(t.foreground),
                 )
             });
-        let mic_test = self.client.state().mic_test;
+        let state = self.client.state();
+        let mic_test = state.mic_test;
         v_flex()
             .gap_2()
             .child(
@@ -867,13 +868,17 @@ impl SettingsView {
             ))
             .child(Self::row(
                 "输入电平",
-                if mic_test || self.client.state().in_room() {
+                if mic_test || (state.in_room() && !state.mic_muted) {
                     meter
                 } else {
                     div()
                         .text_xs()
                         .text_color(t.muted_foreground)
-                        .child("开始麦克风测试后显示输入电平")
+                        .child(if state.in_room() {
+                            "已静音，开始测试可查看输入电平"
+                        } else {
+                            "开始麦克风测试后显示输入电平"
+                        })
                 },
                 cx,
             ))
@@ -885,18 +890,20 @@ impl SettingsView {
                         Button::new("mic-test")
                             .small()
                             .when(mic_test, |b| b.danger())
+                            .disabled(state.deafened && !mic_test)
                             .label(if mic_test { "停止测试" } else { "开始测试" })
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.client.send(Command::SetMicTest(!mic_test));
                                 cx.notify();
                             })),
                     )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(t.muted_foreground)
-                            .child("测试时会听到自己处理后的声音（不会发给别人）"),
-                    ),
+                    .child(div().text_xs().text_color(t.muted_foreground).child(if state.deafened {
+                        "耳机已静音，请先恢复收听再测试"
+                    } else if mic_test {
+                        "正在测试，房间成员暂时听不到你"
+                    } else {
+                        "测试时仅自己能听到麦克风声音"
+                    })),
                 cx,
             ))
             .child(Self::section("扬声器", "", cx))

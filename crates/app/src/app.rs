@@ -1201,6 +1201,7 @@ impl LoopcastApp {
     }
 
     fn hide_to_tray(&mut self, hwnd: isize, cx: &mut Context<Self>) {
+        self.client.send(Command::SetMicTest(false));
         self.window_visible = false;
         self.update_video_sizes(cx);
         set_window_visible(hwnd, false);
@@ -1858,7 +1859,7 @@ impl LoopcastApp {
         if p.is_local || self.sliders.contains_key(&p.identity) {
             return;
         }
-        let vol = self.settings.volumes.get(&p.name).copied().unwrap_or_default();
+        let vol = p.volume;
         let mk = |v: f32, cx: &mut Context<Self>| VolumeControl {
             last_audible: Rc::new(Cell::new(if v > 0. { v * 100. } else { 100. })),
             slider: cx.new(|_| {
@@ -1871,7 +1872,8 @@ impl LoopcastApp {
         };
         let voice = mk(vol.voice, cx);
         let stream = mk(vol.stream, cx);
-        let sub = |control: &VolumeControl, is_voice: bool, name: String, cx: &mut Context<Self>| {
+        let sub = |control: &VolumeControl, cx: &mut Context<Self>| {
+            let identity = p.identity.clone();
             let last_audible = control.last_audible.clone();
             cx.subscribe(&control.slider, move |this, _, ev: &SliderEvent, cx| {
                 let (value, persist) = match ev {
@@ -1881,31 +1883,30 @@ impl LoopcastApp {
                 if persist && value > 0. {
                     last_audible.set(value);
                 }
-                let entry = this
-                    .settings
-                    .volumes
-                    .entry(name.clone())
-                    .or_insert_with(VolumeSettings::default);
-                if is_voice {
-                    entry.voice = value / 100.0;
-                } else {
-                    entry.stream = value / 100.0;
+                let Some(member) = this.state.participant(&identity) else {
+                    return;
+                };
+                let Some(sliders) = this.sliders.get(&identity) else {
+                    return;
+                };
+                let volume = VolumeSettings {
+                    voice: sliders.voice.slider.read(cx).value().start() / 100.,
+                    stream: sliders.stream.slider.read(cx).value().start() / 100.,
+                };
+                if !member.duplicate_name {
+                    this.settings.volumes.insert(member.name.clone(), volume);
+                    if persist {
+                        this.save_settings(cx);
+                    }
                 }
-                let volume = *entry;
                 this.client.send(Command::SetVolume {
-                    name: name.clone(),
+                    identity: identity.clone(),
                     volume,
                 });
-                if persist {
-                    this.save_settings(cx);
-                }
                 cx.notify();
             })
         };
-        let subs = [
-            sub(&voice, true, p.name.clone(), cx),
-            sub(&stream, false, p.name.clone(), cx),
-        ];
+        let subs = [sub(&voice, cx), sub(&stream, cx)];
         self.sliders.insert(
             p.identity.clone(),
             VolumeSliders {

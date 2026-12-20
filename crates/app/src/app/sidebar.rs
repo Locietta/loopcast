@@ -213,6 +213,12 @@ impl LoopcastApp {
                 if !p.is_local {
                     tip.push_str(" · 点击调节音量");
                 }
+                if p.volume.voice == 0. {
+                    tip.push_str(" · 语音已为你静音");
+                }
+                if p.stream_audio && p.volume.stream == 0. {
+                    tip.push_str(" · 直播已为你静音");
+                }
                 let tip = SharedString::from(tip);
                 let face = div()
                     .id(key("rail-face"))
@@ -297,6 +303,9 @@ impl LoopcastApp {
                                 p.name.clone()
                             }),
                     )
+                    .when(p.volume.voice == 0., |d| {
+                        d.child(div().text_xs().text_color(t.warning).child("已为你静音"))
+                    })
                     .child(status_icons(p, true, cx))
                     .when_some(p.network, |d, net| {
                         d.child(signal_indicator(key("sidebar-sig"), net, false, cx))
