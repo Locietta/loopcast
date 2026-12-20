@@ -86,6 +86,10 @@ fn stage_presentation(
     }
 }
 
+fn chat_in_view(window_foreground: bool, chat_visible: bool, fullscreen_stage: bool) -> bool {
+    window_foreground && chat_visible && !fullscreen_stage
+}
+
 fn should_notify_chat(
     enabled: bool,
     is_local: bool,
@@ -94,7 +98,7 @@ fn should_notify_chat(
     chat_visible: bool,
     fullscreen_stage: bool,
 ) -> bool {
-    enabled && !is_local && is_new && !(window_foreground && chat_visible && !fullscreen_stage)
+    enabled && !is_local && is_new && !chat_in_view(window_foreground, chat_visible, fullscreen_stage)
 }
 
 struct Watched {
@@ -331,7 +335,11 @@ impl LoopcastApp {
         subscriptions.push(cx.observe_window_activation(window, |this, window, cx| {
             // Losing focus can leave stale hover flags if Windows does not
             // deliver a mouse-leave event to the inline stream overlay.
-            if !window.is_window_active() {
+            if window.is_window_active() {
+                if this.chat.read(cx).unread > 0 {
+                    this.chat.update(cx, |_, cx| cx.notify());
+                }
+            } else {
                 let had_tile_hover = this.hovered_stream.take().is_some();
                 let had_controls_hover = this.over_stream_controls.take().is_some();
                 if this.focus.is_some() && this.volume_open.is_none() {
@@ -754,6 +762,7 @@ impl LoopcastApp {
                     self.clear_chat_notifications();
                 }
                 info!("joined room");
+                self.relay_secret.update(cx, |i, cx| i.set_value("", window, cx));
                 self.join_error = None;
                 if std::mem::take(&mut self.pending_join) {
                     self.settings.remember_relay_room(&room);
@@ -763,8 +772,11 @@ impl LoopcastApp {
             }
             Event::Left { error } => {
                 let pending = std::mem::take(&mut self.pending_join);
+                let retry = pending && error.as_deref().is_some_and(|e| !join::join_rejected(e));
+                if !retry {
+                    self.relay_secret.update(cx, |i, cx| i.set_value("", window, cx));
+                }
                 self.join_error = error.map(|e| join::disconnect_message(pending, e));
-                self.relay_secret.update(cx, |i, cx| i.set_value("", window, cx));
                 self.close_all_popouts(cx);
                 self.input_level = 0.;
                 self.transmitting = false;
@@ -787,12 +799,15 @@ impl LoopcastApp {
             }
             Event::Chat(m) => {
                 let (is_local, sender, text) = (m.is_local, m.name.clone(), m.text.clone());
-                let is_new = self.chat.update(cx, |c, cx| c.push(m, cx));
-                let window_foreground = self
-                    .hwnd
-                    .map_or_else(|| window.is_window_active(), is_window_foreground);
+                let window_foreground = self.window_visible
+                    && self
+                        .hwnd
+                        .map_or_else(|| window.is_window_active(), is_window_foreground);
                 let chat_visible = self.chat.read(cx).visible;
                 let fullscreen_stage = window.is_fullscreen() && self.focus.is_some();
+                let reading =
+                    chat_in_view(window_foreground, chat_visible, fullscreen_stage) && !window.has_active_dialog(cx);
+                let is_new = self.chat.update(cx, |c, cx| c.push(m, reading, cx));
                 if should_notify_chat(
                     self.settings.ui.chat_notifications,
                     is_local,
@@ -1082,6 +1097,7 @@ impl LoopcastApp {
                         window.toggle_fullscreen();
                     }
                     self.set_chat_open(true, window, cx);
+                    self.chat.update(cx, |c, cx| c.jump_to_latest(cx));
                 }
             }
         }
@@ -1272,7 +1288,9 @@ impl LoopcastApp {
                 self.join_error = None;
                 if *input == self.room_input {
                     let value = input.read(cx).value();
-                    self.take_invite(value.trim(), window, cx);
+                    if !self.take_invite(value.trim(), window, cx) && !self.relay_secret.read(cx).value().is_empty() {
+                        self.relay_secret.update(cx, |i, cx| i.set_value("", window, cx));
+                    }
                 } else if *input == self.relay_input {
                     self.editing_relay = true;
                     self.relay_secret.update(cx, |i, cx| i.set_value("", window, cx));
@@ -1352,7 +1370,7 @@ impl LoopcastApp {
             secret: self.relay_secret.read(cx).value().to_string(),
             name,
         };
-        self.relay_secret.update(cx, |i, cx| i.set_value("", window, cx));
+        // Keep the masked input available for a same-destination network retry.
         self.join_error = None;
         self.save_settings(cx);
         // Queue mute before Join so the publication starts in the selected state.

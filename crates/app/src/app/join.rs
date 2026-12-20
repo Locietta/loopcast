@@ -23,16 +23,21 @@ pub(super) fn set_server(settings: &mut Settings, server: &str) {
     server.clone_into(&mut settings.relay_addr);
 }
 
+/// Initial join rejections are terminal. Other errors are redacted transport failures.
+pub(super) fn join_rejected(error: &str) -> bool {
+    error == "房间密钥不匹配"
+        || error.starts_with("不支持的协议版本")
+        || error == "房间名或昵称无效"
+        || error.contains("房间名过长")
+        || error.contains("昵称过长")
+}
+
 pub(super) fn disconnect_message(pending: bool, error: String) -> SharedString {
     if error == "房间密钥不匹配" {
         return "房间密码不正确".into();
     }
     if pending {
-        if error.starts_with("不支持的协议版本")
-            || error == "房间名或昵称无效"
-            || error.contains("房间名过长")
-            || error.contains("昵称过长")
-        {
+        if join_rejected(&error) {
             return error.into();
         }
         // Transport error chains can include sensitive details.
@@ -299,6 +304,17 @@ mod tests {
         assert!(settings.relay_cert_sha256.is_none());
         set_server(&mut settings, "example.org:8443");
         assert!(settings.relay_cert_sha256.is_none());
+    }
+
+    #[test]
+    fn retry_only_preserves_password_for_transport_errors() {
+        for reason in ["房间密钥不匹配", "不支持的协议版本 3", "房间名或昵称无效", "昵称过长"]
+        {
+            assert!(super::join_rejected(reason));
+        }
+        for reason in ["连接中继超时", "无法解析服务器地址", "连接被重置"] {
+            assert!(!super::join_rejected(reason));
+        }
     }
 
     #[test]

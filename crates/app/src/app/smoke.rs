@@ -5,7 +5,7 @@ use super::{
 };
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::{AppContext, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size};
-use loopcast_core::room::ShareState;
+use loopcast_core::room::{ChatMessage, ShareState};
 use loopcast_core::view::VideoFrame;
 use std::sync::Arc;
 use std::time::Duration;
@@ -88,12 +88,12 @@ fn run_simulated_window(join_only: bool) {
                                 a.relay_secret.update(cx, |i, cx| i.set_value("test-only", w, cx));
                                 a.on_event(
                                     Event::Left {
-                                        error: Some("测试".into()),
+                                        error: Some("连接被重置".into()),
                                     },
                                     w,
                                     cx,
                                 );
-                                assert!(!a.editing_relay && a.relay_secret.read(cx).value().is_empty());
+                                assert!(!a.editing_relay && !a.relay_secret.read(cx).value().is_empty());
                                 assert_eq!(a.join_error.as_deref(), Some("无法连接服务器"));
                                 assert!(!a.is_joining());
                             })
@@ -109,6 +109,7 @@ fn run_simulated_window(join_only: bool) {
                                     w,
                                     cx,
                                 );
+                                assert!(a.relay_secret.read(cx).value().is_empty());
                                 assert_eq!(a.join_error.as_deref(), Some("房间密码不正确"));
                             })
                         })?;
@@ -166,6 +167,45 @@ fn run_simulated_window(join_only: bool) {
                     cx.background_executor().timer(Duration::from_millis(500)).await;
                     let focus = app.read_with(cx, |a, _| a.stage_size.get().unwrap());
                     anyhow::ensure!(focus.width > grid.width, "member list did not collapse");
+                    let message = |id: usize| ChatMessage {
+                        id: id.to_string(),
+                        identity: "other".into(),
+                        name: "小周".into(),
+                        text: format!("消息 {id}"),
+                        timestamp_ms: 1_700_000_000_000 + id as i64,
+                        is_local: false,
+                    };
+                    let chat = handle.update(cx, |_, w, cx| {
+                        app.update(cx, |a, cx| {
+                            a.settings.ui.chat_open = true;
+                            a.settings.ui.chat_notifications = false;
+                            a.chat.update(cx, |chat, cx| {
+                                chat.set_visible(true, w, cx);
+                                for id in 0..40 {
+                                    chat.push(message(id), true, cx);
+                                }
+                            });
+                            cx.notify();
+                            a.chat.clone()
+                        })
+                    })?;
+                    cx.background_executor().timer(Duration::from_millis(300)).await;
+                    let scroll = chat.read_with(cx, |chat, _| chat.test_scroll());
+                    anyhow::ensure!(scroll.max_offset().y > px(100.), "chat history did not overflow");
+                    scroll.set_offset(gpui_kit::point(px(0.), px(-80.)));
+                    chat.update(cx, |chat, cx| {
+                        assert!(chat.push(message(40), true, cx));
+                        assert!(!chat.push(message(40), true, cx));
+                        assert_eq!(chat.unread, 1);
+                    });
+                    cx.background_executor().timer(Duration::from_millis(250)).await;
+                    anyhow::ensure!(scroll.offset().y == px(-80.), "message moved the reader");
+                    chat.update(cx, |chat, cx| chat.jump_to_latest(cx));
+                    cx.background_executor().timer(Duration::from_millis(250)).await;
+                    anyhow::ensure!(
+                        scroll.offset().y + scroll.max_offset().y <= px(2.),
+                        "jump missed latest"
+                    );
                     handle.update(cx, |_, w, cx| {
                         app.update(cx, |a, cx| a.toggle_video_fullscreen("me", w, cx))
                     })?;
@@ -173,7 +213,11 @@ fn run_simulated_window(join_only: bool) {
                     let full = handle.update(cx, |_, w, _| w.is_fullscreen())?;
                     anyhow::ensure!(full, "fullscreen did not activate");
                     handle.update(cx, |_, w, cx| {
-                        app.update(cx, |a, cx| a.on_event(Event::ShareStopped { reason: None }, w, cx))
+                        app.update(cx, |a, cx| {
+                            a.on_event(Event::Chat(message(41)), w, cx);
+                            assert_eq!(a.chat.read(cx).unread, 1);
+                            a.on_event(Event::ShareStopped { reason: None }, w, cx);
+                        })
                     })?;
                     cx.background_executor().timer(Duration::from_millis(500)).await;
                     anyhow::ensure!(

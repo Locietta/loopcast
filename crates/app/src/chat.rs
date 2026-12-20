@@ -19,6 +19,11 @@ use loopcast_core::room::{ChatMessage, Command, RoomClient};
 /// A new sender header (name + time) after this much silence.
 const GROUP_GAP_MS: i64 = 5 * 60 * 1000;
 
+// GPUI reports a negative offset as the viewport moves down the list.
+fn at_latest(offset: Pixels, max_offset: Pixels) -> bool {
+    max_offset + offset <= px(2.)
+}
+
 pub enum ChatEvent {
     /// The header's close button.
     Close,
@@ -45,7 +50,7 @@ pub struct ChatPanel {
     next_id: u64,
     input: Entity<InputState>,
     scroll: ScrollHandle,
-    /// Messages received while the panel was hidden.
+    /// Remote messages received out of view or while reading history.
     pub unread: usize,
     pub visible: bool,
     /// Connected (sending is possible).
@@ -105,8 +110,7 @@ impl ChatPanel {
             failed: None,
             sent: None,
         });
-        self.scroll.scroll_to_bottom();
-        cx.notify();
+        self.jump_to_latest(cx);
     }
 
     fn retry(&mut self, id: u64, cx: &mut Context<Self>) {
@@ -140,7 +144,7 @@ impl ChatPanel {
         while i < self.pending.len() {
             if self.pending[i].sent.is_some() {
                 if let Some(msg) = self.pending.remove(i).sent {
-                    self.push(msg, cx);
+                    self.push(msg, true, cx);
                 }
             } else if self.pending[i].failed.is_none() {
                 break;
@@ -150,19 +154,51 @@ impl ChatPanel {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_scroll(&self) -> ScrollHandle {
+        self.scroll.clone()
+    }
+
+    fn at_latest(&self) -> bool {
+        at_latest(self.scroll.offset().y, self.scroll.max_offset().y)
+    }
+
+    // Wait for layout to apply the scroll and measure newly appended messages.
+    fn check_read_after_layout(&self, window: &Window, cx: &Context<Self>) {
+        let panel = cx.entity().downgrade();
+        let unread = self.unread;
+        window.on_next_frame(move |window, cx| {
+            if window.is_window_active() && !window.has_active_dialog(cx) {
+                let _ = panel.update(cx, |this, cx| {
+                    if this.visible && this.unread == unread && this.at_latest() {
+                        this.unread = 0;
+                        cx.notify();
+                    }
+                });
+            }
+        });
+    }
+
+    pub fn jump_to_latest(&mut self, cx: &mut Context<Self>) {
+        self.unread = 0;
+        self.scroll.scroll_to_bottom();
+        cx.notify();
+    }
+
     /// Inserts a message (or updates an existing one with the same id).
     /// Returns `true` if a new message was added.
-    pub fn push(&mut self, msg: ChatMessage, cx: &mut Context<Self>) -> bool {
+    pub fn push(&mut self, msg: ChatMessage, in_view: bool, cx: &mut Context<Self>) -> bool {
         let added = if let Some(old) = self.messages.iter_mut().find(|m| m.id == msg.id) {
             // Same stream id = an edit.
             old.text = msg.text;
             false
         } else {
-            if !self.visible && !msg.is_local {
+            if in_view && self.unread == 0 && self.at_latest() {
+                self.scroll.scroll_to_bottom();
+            } else if !msg.is_local {
                 self.unread += 1;
             }
             self.messages.push(msg);
-            self.scroll.scroll_to_bottom();
             true
         };
         cx.notify();
@@ -183,13 +219,13 @@ impl ChatPanel {
         }
         // Later messages no longer wait for this one.
         self.flush_sent(cx);
-        self.scroll.scroll_to_bottom();
         cx.notify();
     }
 
     pub fn clear(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.input.update(cx, |i, cx| i.set_value("", window, cx));
         self.messages.clear();
+        self.scroll = ScrollHandle::new();
         self.pending.clear();
         self.unread = 0;
         cx.notify();
@@ -205,8 +241,6 @@ impl ChatPanel {
     pub fn set_visible(&mut self, visible: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.visible = visible;
         if visible {
-            self.unread = 0;
-            self.scroll.scroll_to_bottom();
             self.input.update(cx, |i, cx| i.focus(window, cx));
         }
         cx.notify();
@@ -248,7 +282,7 @@ impl ChatPanel {
             msg(8, mine, "我这边声音有点小，等我调一下", 10 * min),
         ];
         for m in history {
-            self.push(m, cx);
+            self.push(m, self.visible, cx);
         }
     }
 }
@@ -338,7 +372,10 @@ fn message_text(ix: usize, text: &str, cx: &App) -> AnyElement {
 }
 
 impl Render for ChatPanel {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.unread > 0 && window.is_window_active() && self.at_latest() {
+            self.check_read_after_layout(window, cx);
+        }
         let theme = cx.theme().clone();
         let mut list = v_flex().p_3().pb_1();
         let mut prev: Option<&ChatMessage> = None;
@@ -501,6 +538,15 @@ impl Render for ChatPanel {
                     .border_b_1()
                     .border_color(theme.border)
                     .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("聊天"))
+                    .when(self.unread > 0, |header| {
+                        header.child(
+                            Button::new("chat-latest")
+                                .small()
+                                .primary()
+                                .label(format!("↓ {} 条新消息", self.unread))
+                                .on_click(cx.listener(|this, _, _, cx| this.jump_to_latest(cx))),
+                        )
+                    })
                     .child(
                         Button::new("chat-close")
                             .ghost()
@@ -517,6 +563,9 @@ impl Render for ChatPanel {
                     .min_h_0()
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll)
+                    .when(self.unread > 0, |list| {
+                        list.on_scroll(cx.listener(|this, _, window, cx| this.check_read_after_layout(window, cx)))
+                    })
                     .child(list),
             )
             .child(
@@ -573,6 +622,15 @@ mod tests {
 
     fn links(s: &str) -> Vec<&str> {
         find_links(s).into_iter().map(|r| &s[r]).collect::<Vec<_>>()
+    }
+
+    #[test]
+    fn chat_follows_only_at_the_bottom() {
+        use super::{at_latest, px};
+        assert!(at_latest(px(0.), px(0.)));
+        assert!(at_latest(px(-499.), px(500.)));
+        assert!(!at_latest(px(-400.), px(500.)));
+        assert!(!at_latest(px(0.), px(500.)));
     }
 
     #[test]

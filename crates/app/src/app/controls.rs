@@ -77,13 +77,10 @@ impl LoopcastApp {
         let s = self.state.clone();
         let mut out = Vec::new();
         match s.connection {
-            Connection::Reconnecting { attempt } => {
-                let text = if attempt == 0 {
-                    "网络中断，正在重新连接…".to_string()
-                } else {
-                    format!("正在重新加入房间（第 {attempt} 次）…")
-                };
-                out.push(banner(Lucide::RefreshCw, text, t.warning, black()).into_any_element());
+            Connection::Reconnecting { .. } if !self.stage_reconnecting() => {
+                out.push(
+                    banner(Lucide::RefreshCw, "网络中断，正在重新连接…".into(), t.warning, black()).into_any_element(),
+                );
             }
             Connection::Connected => {
                 let has_mic = s.participant(&s.local_identity).is_some_and(|p| p.has_mic);
