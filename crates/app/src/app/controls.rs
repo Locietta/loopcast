@@ -394,22 +394,21 @@ impl LoopcastApp {
                                 .child("已自动降低画质"),
                         )
                     })
-                    .child(row(
-                        "初始画质",
-                        format!("{}×{} · {} FPS", info.width, info.height, info.fps),
-                    ))
                     .child(row("当前目标", format!("{w}×{h} · {target} FPS")))
-                    .child(row(
-                        "实际发送",
-                        format!("{:.1} FPS · {:.1} Mbps", stats.fps, stats.video_kbps / 1000.),
-                    ))
+                    .when(state.watchers == 0, |d| {
+                        d.child(row("发送状态", "等待观众，已暂停编码".into()))
+                    })
                     .when_some(state.network, |d, net| {
                         let label = network_quality_label(net.signal_level());
-                        let detail = format!(
-                            "{label} · {} ms · 丢包 {:.1}%",
-                            net.rtt_ms,
-                            net.loss_ppm as f64 / 10_000.0
-                        );
+                        let detail = if details {
+                            format!(
+                                "{label} · {} ms · 丢包 {:.1}%",
+                                net.rtt_ms,
+                                net.loss_ppm as f64 / 10_000.0
+                            )
+                        } else {
+                            label.to_owned()
+                        };
                         d.child(
                             h_flex()
                                 .gap_3()
@@ -435,7 +434,7 @@ impl LoopcastApp {
                             } else {
                                 Lucide::ChevronRight
                             })
-                            .label("编码详情")
+                            .label("网络与编码详情")
                             .on_click(move |_, _, cx| {
                                 let _ = toggle.update(cx, |this, cx| {
                                     this.share_details = !this.share_details;
@@ -445,6 +444,14 @@ impl LoopcastApp {
                     )
                     .when(details, |d| {
                         d.child(row(
+                            "初始画质",
+                            format!("{}×{} · {} FPS", info.width, info.height, info.fps),
+                        ))
+                        .child(row(
+                            "实际发送",
+                            format!("{:.1} FPS · {:.1} Mbps", stats.fps, stats.video_kbps / 1000.),
+                        ))
+                        .child(row(
                             "视频编码",
                             stats.codec.map_or_else(
                                 || "等待编码数据".to_owned(),
@@ -577,11 +584,8 @@ impl LoopcastApp {
             .ghost()
             .selected(chat_open)
             .when(failed, |b| b.danger())
-            .icon(if failed {
-                Lucide::TriangleAlert
-            } else {
-                Lucide::MessageSquare
-            })
+            .icon(Lucide::MessageSquare)
+            .when(failed, |b| b.label("!"))
             .tooltip(if failed {
                 "有消息发送失败，打开聊天重试"
             } else if chat_open {
@@ -589,7 +593,12 @@ impl LoopcastApp {
             } else {
                 "显示聊天"
             })
-            .on_click(cx.listener(move |this, _, window, cx| this.set_chat_open(!chat_open, window, cx)));
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.set_chat_open(!chat_open, window, cx);
+                if failed {
+                    this.chat.update(cx, |c, cx| c.jump_to_latest(cx));
+                }
+            }));
         let chat_button: AnyElement = if unread > 0 && !chat_open {
             Badge::new().count(unread).child(chat_button).into_any_element()
         } else {

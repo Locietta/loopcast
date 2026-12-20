@@ -226,6 +226,7 @@ pub struct SettingsView {
 
     advanced_video: bool,
     advanced_audio: bool,
+    before_reset: Option<loopcast_core::settings::VoiceSettings>,
     testing_output: bool,
     gpus: Vec<GpuAdapter>,
     gpu_select: Choice,
@@ -504,6 +505,7 @@ impl SettingsView {
             mic_test: false,
             advanced_video: false,
             advanced_audio: false,
+            before_reset: None,
             testing_output: false,
             gpus: Vec::new(),
             gpu_select,
@@ -633,6 +635,9 @@ impl SettingsView {
     }
 
     fn changed(&mut self, persist: bool, cx: &mut Context<Self>) {
+        if !recommended_audio(&self.settings.audio) {
+            self.before_reset = None;
+        }
         cx.emit(SettingsEvent::Changed {
             settings: self.settings.clone(),
             persist,
@@ -915,7 +920,11 @@ impl SettingsView {
                     .child(
                         Button::new("speaker-test")
                             .small()
-                            .label("播放测试音")
+                            .label(if self.testing_output {
+                                "正在播放…"
+                            } else {
+                                "播放测试音"
+                            })
                             .loading(self.testing_output)
                             .disabled(self.testing_output)
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -987,13 +996,30 @@ impl SettingsView {
                     .child(
                         Button::new("reset-audio")
                             .small()
-                            .label("恢复推荐设置")
-                            .tooltip("重置音量、发言方式和音频处理，保留设备选择")
+                            .label(if self.before_reset.is_some() {
+                                "撤销重置"
+                            } else {
+                                "恢复推荐设置"
+                            })
+                            .disabled(self.before_reset.is_none() && recommended_audio(&v))
+                            .tooltip(if self.before_reset.is_some() {
+                                "恢复重置前的音频设置，保留当前设备"
+                            } else {
+                                "重置音量、发言方式和音频处理，保留设备选择"
+                            })
                             .on_click(cx.listener(|this, _, w, cx| {
-                                reset_audio(&mut this.settings.audio);
+                                if let Some(mut previous) = this.before_reset.take() {
+                                    previous.input_device = this.settings.audio.input_device.take();
+                                    previous.output_device = this.settings.audio.output_device.take();
+                                    this.settings.audio = previous;
+                                } else {
+                                    this.before_reset = Some(this.settings.audio.clone());
+                                    reset_audio(&mut this.settings.audio);
+                                }
                                 let v = &this.settings.audio;
+                                let index = MODES.iter().position(|(mode, _)| *mode == v.mode).unwrap_or(0);
                                 this.mode_select
-                                    .update(cx, |s, cx| s.set_selected_index(Some(IndexPath::new(0)), w, cx));
+                                    .update(cx, |s, cx| s.set_selected_index(Some(IndexPath::new(index)), w, cx));
                                 this.gain.update(cx, |s, cx| s.set_value(v.input_gain * 100., w, cx));
                                 this.threshold
                                     .update(cx, |s, cx| s.set_value(v.vad_threshold_db, w, cx));
@@ -1002,7 +1028,13 @@ impl SettingsView {
                     ),
             )
             .when(self.advanced_audio, |d| {
-                d.child(Self::row(
+                d.child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("外放时可开启回声消除。背景嘈杂时试试降噪，音量忽大忽小时可开启自动增益。"),
+                )
+                .child(Self::row(
                     "音频处理",
                     h_flex()
                         .flex_wrap()
@@ -1360,6 +1392,12 @@ impl SettingsView {
     }
 }
 
+fn recommended_audio(audio: &loopcast_core::settings::VoiceSettings) -> bool {
+    let mut recommended = audio.clone();
+    reset_audio(&mut recommended);
+    audio == &recommended
+}
+
 fn reset_audio(audio: &mut loopcast_core::settings::VoiceSettings) {
     *audio = loopcast_core::settings::VoiceSettings {
         input_device: audio.input_device.take(),
@@ -1419,7 +1457,13 @@ impl Render for SettingsView {
                     .text_color(cx.theme().muted_foreground)
                     .child("更改自动保存，文本按 Enter 或移开焦点确认"),
             )
-            .child(body.pb_1())
+            .child(
+                div()
+                    .id(("settings-body", self.tab as usize))
+                    .max_h(px((f32::from(window.viewport_size().height) - 240.).clamp(160., 620.)))
+                    .overflow_y_scroll()
+                    .child(body.pb_1()),
+            )
     }
 }
 
@@ -1437,7 +1481,9 @@ mod tests {
             mode: super::VoiceMode::AlwaysOn,
             ..Default::default()
         };
+        assert!(!super::recommended_audio(&v));
         super::reset_audio(&mut v);
+        assert!(super::recommended_audio(&v));
         assert_eq!(v.input_device.as_deref(), Some("mic"));
         assert_eq!(v.output_device.as_deref(), Some("speaker"));
         assert_eq!(v.input_gain, 1.);

@@ -358,6 +358,12 @@ impl LoopcastApp {
                             .child("加入房间"),
                     )
                     .child(
+                        div()
+                            .text_xs()
+                            .text_color(t.muted_foreground)
+                            .child("房间不存在时自动创建，首位成员设置密码"),
+                    )
+                    .child(
                         Button::new("join-settings")
                             .ghost()
                             .small()
