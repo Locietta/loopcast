@@ -104,6 +104,8 @@ impl RelayMetrics {
 }
 
 struct PeerHandle {
+    // None until this client opts in to photo messages.
+    photo: Option<String>,
     snapshot: PeerSnapshot,
     hello_encode_codecs: Vec<VideoCodec>,
     conn: Connection,
@@ -687,6 +689,7 @@ async fn handle_connection(conn: Connection, state: Arc<RelayState>) -> Result<(
     let init_stats = conn.stats();
     let init_rtt_ms = init_stats.path.rtt.as_millis().min(u32::MAX as u128) as u32;
     let snapshot = PeerSnapshot {
+        avatar: 0,
         peer_id,
         display_name,
         mic: false,
@@ -730,6 +733,7 @@ async fn handle_connection(conn: Connection, state: Arc<RelayState>) -> Result<(
                 peer_id,
                 PeerHandle {
                     hello_encode_codecs: snapshot.encode_codecs.clone(),
+                    photo: None,
                     snapshot: snapshot.clone(),
                     conn: conn.clone(),
                     control_tx: control_tx.clone(),
@@ -782,6 +786,7 @@ async fn handle_connection(conn: Connection, state: Arc<RelayState>) -> Result<(
         &mut ctrl_send,
         &ServerMsg::Welcome {
             protected: Some(!room_secret.is_empty()),
+            profiles: true,
             peer_id,
             room: room_name.clone(),
             peers: existing_peers,
@@ -915,6 +920,52 @@ fn handle_client_msg(peer_id: u32, room_name: &str, msg: ClientMsg, state: &Arc<
     };
     match msg {
         ClientMsg::Hello { .. } => {}
+        ClientMsg::Profile {
+            display_name,
+            avatar,
+            photo,
+        } => {
+            let name = display_name.trim();
+            if !loopcast_proto::valid_photo(&photo)
+                || name.is_empty()
+                || name.len() > loopcast_proto::MAX_DISPLAY_NAME_BYTES
+                || name.chars().any(char::is_control)
+            {
+                return;
+            }
+            let Some(peer) = room.peers.get_mut(&peer_id) else {
+                return;
+            };
+            let initial = peer.photo.is_none();
+            let changed = peer.snapshot.display_name != name || peer.snapshot.avatar != avatar;
+            let photo_changed = peer.photo.as_deref().unwrap_or_default() != photo;
+            peer.snapshot.display_name = name.to_owned();
+            peer.snapshot.avatar = avatar;
+            peer.photo = Some(photo);
+            let sender = &room.peers[&peer_id];
+            for (&id, other) in &room.peers {
+                if id == peer_id {
+                    continue;
+                }
+                if changed {
+                    other.control(ServerMsg::PeerUpdated(sender.snapshot.clone()));
+                }
+                if let Some(existing) = &other.photo {
+                    if initial && !existing.is_empty() {
+                        sender.control(ServerMsg::Photo {
+                            peer_id: id,
+                            photo: existing.clone(),
+                        });
+                    }
+                    if photo_changed {
+                        other.control(ServerMsg::Photo {
+                            peer_id,
+                            photo: sender.photo.clone().unwrap_or_default(),
+                        });
+                    }
+                }
+            }
+        }
         ClientMsg::Presence {
             mic,
             muted,
@@ -1258,6 +1309,7 @@ mod tests {
             ServerMsg::Welcome {
                 peer_id,
                 protected: Some(true),
+                profiles: true,
                 ..
             } => (conn, tx, rx, peer_id),
             other => panic!("{name}: unexpected {other:?}"),
@@ -1328,6 +1380,48 @@ mod tests {
         assert!(matches!(recv_ctrl(&mut v1_rx).await, ServerMsg::PeerUpdated(p) if p.share_id == 7));
         assert!(matches!(recv_ctrl(&mut bad_rx).await, ServerMsg::PeerJoined(_)));
         assert!(matches!(recv_ctrl(&mut bad_rx).await, ServerMsg::PeerUpdated(_)));
+        let pixels = "ff".repeat((loopcast_proto::AVATAR_SIDE.pow(2) * 4) as usize);
+        for name in ["   ", "Updated"] {
+            send_ctrl(
+                &mut host_tx,
+                &ClientMsg::Profile {
+                    photo: pixels.clone(),
+                    display_name: name.into(),
+                    avatar: 3,
+                },
+            )
+            .await;
+        }
+        for rx in [&mut v1_rx, &mut bad_rx] {
+            assert!(
+                matches!(recv_ctrl(rx).await, ServerMsg::PeerUpdated(p) if p.display_name=="Updated" && p.avatar==3 && p.share_id==7 && p.sharing)
+            );
+        }
+        // Opting in after the streamer sends a photo replays it without changing the subscription.
+        send_ctrl(
+            &mut v1_tx,
+            &ClientMsg::Profile {
+                display_name: "Viewer1".into(),
+                avatar: 0,
+                photo: String::new(),
+            },
+        )
+        .await;
+        assert!(
+            matches!(recv_ctrl(&mut v1_rx).await,ServerMsg::Photo{peer_id,photo} if peer_id==host_id && photo==pixels)
+        );
+        send_ctrl(
+            &mut host_tx,
+            &ClientMsg::Profile {
+                display_name: "Updated".into(),
+                avatar: 3,
+                photo: String::new(),
+            },
+        )
+        .await;
+        assert!(
+            matches!(recv_ctrl(&mut v1_rx).await,ServerMsg::Photo{peer_id,photo} if peer_id==host_id && photo.is_empty())
+        );
         send_ctrl(&mut bad_tx, &watch(7)).await;
         assert!(matches!(
             recv_ctrl(&mut bad_rx).await,

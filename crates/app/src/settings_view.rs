@@ -10,7 +10,7 @@ use gpui_kit::component::select::{Select, SelectEvent, SelectState};
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tab::{Tab, TabBar};
-use gpui_kit::component::{ActiveTheme, Disableable, IndexPath, Sizable, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme, Disableable, IndexPath, Selectable, Sizable, h_flex, v_flex};
 use gpui_kit::component::{WindowExt, notification::Notification};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -30,9 +30,13 @@ pub enum SettingsEvent {
 
 impl EventEmitter<SettingsEvent> for SettingsView {}
 
+pub(crate) const AVATARS: [&str; 9] = ["首字", "🐱", "🐶", "🐼", "🦊", "🐸", "🐧", "🌙", "🚀"];
+
 pub(crate) fn name_error(name: &str) -> Option<&'static str> {
     if name.trim().is_empty() {
         Some("请填写昵称")
+    } else if name.trim().chars().any(char::is_control) {
+        Some("昵称不能包含控制字符")
     } else if name.trim().len() > loopcast_core::quic::MAX_DISPLAY_NAME_BYTES {
         Some("昵称过长，请缩短")
     } else {
@@ -206,6 +210,8 @@ pub fn accelerator(k: &Keystroke) -> Option<String> {
 }
 
 pub struct SettingsView {
+    photo: Option<std::sync::Arc<RenderImage>>,
+    choosing_photo: bool,
     settings: Settings,
     client: RoomClient,
     updates: Option<crate::update::Updater>,
@@ -487,7 +493,15 @@ impl SettingsView {
         }));
         cx.on_release(|this, _| this.client.send(Command::SetMicTest(false)))
             .detach();
+        cx.on_release_in(window, |this: &mut Self, w, _| {
+            if let Some(image) = this.photo.take() {
+                let _ = w.drop_image(image);
+            }
+        })
+        .detach();
         Self {
+            photo: photo_image(&settings.photo),
+            choosing_photo: false,
             settings,
             client,
             updates,
@@ -1226,6 +1240,47 @@ impl SettingsView {
             .child(Self::row("Enter", "加入房间、发送消息或确认所选共享来源", cx))
     }
 
+    fn choose_photo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.choosing_photo = true;
+        cx.notify();
+        let picker = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("选择头像".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = match picker.await {
+                Ok(Ok(Some(paths))) if !paths.is_empty() => {
+                    Some(cx.background_spawn(async move { load_photo(&paths[0]) }).await)
+                }
+                Ok(Ok(_)) => None,
+                _ => Some(None),
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.choosing_photo = false;
+                match result {
+                    Some(Some(data)) => {
+                        if let Some(image) = this.photo.take() {
+                            let _ = window.drop_image(image);
+                        }
+                        this.photo = photo_image(&data);
+                        this.settings.photo = data;
+                        this.settings.avatar = 0;
+                        this.changed(true, cx);
+                    }
+                    Some(None) => window.push_notification(
+                        Notification::error("无法读取头像，请选择 10 MB 以内的 PNG、JPEG 或 WebP 图片"),
+                        cx,
+                    ),
+                    None => (),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn render_general(&mut self, cx: &mut Context<Self>) -> Div {
         use crate::update::Status;
         const ACTIONS: [(CloseAction, &str); 3] = [
@@ -1279,21 +1334,75 @@ impl SettingsView {
                     })
             }
         };
+        let state = self.client.state();
+        let hint = if !state.in_room() {
+            ""
+        } else if state.profiles {
+            "修改后同步给房间成员"
+        } else {
+            "中继暂不支持同步资料，昵称下次入房生效，头像仅自己可见"
+        };
+        let mut avatars = h_flex().gap_1().flex_wrap();
+        for (index, &label) in AVATARS.iter().enumerate() {
+            avatars = avatars.child(
+                Button::new(("avatar", index))
+                    .small()
+                    .label(label)
+                    .disabled(self.choosing_photo)
+                    .selected(self.photo.is_none() && self.settings.avatar as usize == index)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if let Some(image) = this.photo.take() {
+                            let _ = window.drop_image(image);
+                        }
+                        this.settings.photo.clear();
+                        this.settings.avatar = index as u8;
+                        this.changed(true, cx);
+                    })),
+            );
+        }
         v_flex()
             .gap_3()
+            .child(Self::section("个人资料", hint, cx))
+            .child(Self::row(
+                "头像",
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .children(
+                        self.photo
+                            .iter()
+                            .map(|photo| img(photo.clone()).size(px(36.)).rounded_full()),
+                    )
+                    .child(
+                        Button::new("upload-avatar")
+                            .small()
+                            .label("选择图片")
+                            .disabled(self.choosing_photo)
+                            .loading(self.choosing_photo)
+                            .on_click(cx.listener(|this, _, w, cx| this.choose_photo(w, cx))),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("居中裁剪，选择后同步缩略图"),
+                    ),
+                cx,
+            ))
+            .child(Self::row("", avatars, cx))
+            .child(Self::row("昵称", Input::new(&self.name), cx))
+            .when_some(name_error(&self.name.read(cx).value()), |view, error| {
+                view.child(Self::row("", Self::error(error, cx), cx))
+            })
             .child(Self::section(
                 "房间",
-                if self.client.state().in_room() {
-                    "下次入房生效"
+                if state.in_room() {
+                    "中继服务器下次入房生效"
                 } else {
                     ""
                 },
                 cx,
             ))
-            .child(Self::row("昵称", Input::new(&self.name), cx))
-            .when_some(name_error(&self.name.read(cx).value()), |view, error| {
-                view.child(Self::row("", Self::error(error, cx), cx))
-            })
             .child(Self::row("中继服务器", Input::new(&self.server), cx))
             .children(
                 server_value(&self.server.read(cx).value())
@@ -1392,6 +1501,73 @@ impl SettingsView {
     }
 }
 
+fn load_photo(path: &std::path::Path) -> Option<String> {
+    use std::io::Read;
+    const MAX: u64 = 10 * 1024 * 1024;
+    let mut data = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(MAX + 1)
+        .read_to_end(&mut data)
+        .ok()?;
+    if data.len() as u64 > MAX {
+        return None;
+    }
+    decode_photo(&data)
+}
+
+fn decode_photo(data: &[u8]) -> Option<String> {
+    use image::ImageDecoder;
+    use loopcast_core::quic::AVATAR_SIDE as SIDE;
+    use std::fmt::Write;
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(data))
+        .with_guessed_format()
+        .ok()?;
+    if !matches!(
+        reader.format()?,
+        image::ImageFormat::Png | image::ImageFormat::Jpeg | image::ImageFormat::WebP
+    ) {
+        return None;
+    }
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(8192);
+    limits.max_image_height = Some(8192);
+    limits.max_alloc = Some(128 * 1024 * 1024);
+    reader.limits(limits);
+    let mut decoder = reader.into_decoder().ok()?;
+    if decoder.total_bytes() > 128 * 1024 * 1024 {
+        return None;
+    }
+    let orientation = decoder.orientation().ok()?;
+    let mut image = image::DynamicImage::from_decoder(decoder).ok()?;
+    image.apply_orientation(orientation);
+    let side = image.width().min(image.height());
+    let square = image
+        .crop_imm((image.width() - side) / 2, (image.height() - side) / 2, side, side)
+        .resize_exact(SIDE, SIDE, image::imageops::FilterType::Triangle)
+        .into_rgba8();
+    let mut out = String::with_capacity((SIDE * SIDE * 8) as usize);
+    for pixel in square.pixels() {
+        let [r, g, b, a] = pixel.0;
+        write!(out, "{b:02x}{g:02x}{r:02x}{a:02x}").ok()?;
+    }
+    Some(out)
+}
+
+pub(crate) fn photo_image(data: &str) -> Option<std::sync::Arc<RenderImage>> {
+    use loopcast_core::quic::{AVATAR_SIDE as SIDE, valid_photo};
+    if data.is_empty() || !valid_photo(data) {
+        return None;
+    }
+    let pixels = (0..data.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&data[i..i + 2], 16))
+        .collect::<Result<Vec<_>, _>>()
+        .ok()?;
+    let image = image::RgbaImage::from_raw(SIDE, SIDE, pixels)?;
+    Some(std::sync::Arc::new(RenderImage::new([image::Frame::new(image)])))
+}
+
 fn recommended_audio(audio: &loopcast_core::settings::VoiceSettings) -> bool {
     let mut recommended = audio.clone();
     reset_audio(&mut recommended);
@@ -1471,6 +1647,23 @@ impl Render for SettingsView {
 mod tests {
     use super::accelerator;
     use gpui_kit::Keystroke;
+
+    #[test]
+    fn photo_crop_preserves_color_and_rejects_malformed_input() {
+        let mut src = image::RgbaImage::from_pixel(240, 80, image::Rgba([0, 0, 0, 255]));
+        for (x, _, pixel) in src.enumerate_pixels_mut() {
+            if (80..160).contains(&x) {
+                *pixel = image::Rgba([255, 128, 0, 255]);
+            }
+        }
+        let mut png = std::io::Cursor::new(Vec::new());
+        src.write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let data = super::decode_photo(png.get_ref()).unwrap();
+        assert!(data == "0080ffff".repeat(80 * 80));
+        assert!(super::photo_image(&data).is_some());
+        assert!(super::photo_image(&data[1..]).is_none());
+        assert!(super::decode_photo(b"invalid").is_none());
+    }
 
     #[test]
     fn reset_preserves_devices() {

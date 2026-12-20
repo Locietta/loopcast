@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use futures::StreamExt;
+use futures::{SinkExt, StreamExt, channel::mpsc, executor::block_on};
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::dialog::Confirm;
@@ -18,6 +18,8 @@ use loopcast_core::settings::{ShareAudio, ShareSettings};
 use loopcast_core::share::{ShareOptions, Thumbnailer};
 use loopcast_core::sources::{self, CaptureTarget};
 use loopcast_core::view::VideoFrame;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use crate::presets::{
     AUDIO_CHOICES, FRAME_RATES, PickedSource, Preset, RESOLUTIONS, audio_index, preset_for, preset_index, share_options,
@@ -43,14 +45,14 @@ enum Msg {
     Thumb {
         generation: u64,
         index: usize,
-        frame: VideoFrame,
+        frame: Option<VideoFrame>,
     },
     Done {
         generation: u64,
     },
 }
 
-type ScanSources = dyn Fn(u64, futures::channel::mpsc::UnboundedSender<Msg>) + Send + Sync;
+type ScanSources = dyn Fn(u64, mpsc::Sender<Msg>, Arc<AtomicUsize>) + Send + Sync;
 
 pub enum PickerEvent {
     Start {
@@ -66,6 +68,7 @@ impl EventEmitter<PickerEvent> for SharePicker {}
 pub struct SharePicker {
     settings: ShareSettings,
     scan: Arc<ScanSources>,
+    active_tab: Arc<AtomicUsize>,
     tab: usize,
     sources: Vec<SourceEntry>,
     thumbs: HashMap<usize, Arc<RenderImage>>,
@@ -104,7 +107,7 @@ impl SharePicker {
         let gpu = settings.gpu.clone();
         let mut picker = Self::with_scanner(
             settings,
-            Arc::new(move |generation, tx| enumerate(generation, tx, gpu.as_deref())),
+            Arc::new(move |generation, tx, tab| enumerate(generation, tx, tab, gpu.as_deref())),
             window,
             cx,
         );
@@ -154,6 +157,7 @@ impl SharePicker {
         let mut picker = Self {
             settings,
             scan,
+            active_tab: Arc::default(),
             tab: 0,
             sources: Vec::new(),
             thumbs: HashMap::new(),
@@ -178,6 +182,7 @@ impl SharePicker {
 
     /// Thumbnail images, for the owner to release with `Window::drop_image`.
     pub fn take_images(&mut self) -> Vec<Arc<RenderImage>> {
+        self._task = None;
         self.thumbs.drain().map(|(_, v)| v).collect()
     }
 
@@ -189,11 +194,12 @@ impl SharePicker {
         self.loading = true;
         self.scanning = true;
         let generation = self.generation;
-        let (tx, mut rx) = futures::channel::mpsc::unbounded::<Msg>();
+        let (tx, mut rx) = mpsc::channel::<Msg>(2);
+        let tab = self.active_tab.clone();
         let scan = self.scan.clone();
         if let Err(error) = std::thread::Builder::new()
             .name("loopcast-thumbs".into())
-            .spawn(move || scan(generation, tx))
+            .spawn(move || scan(generation, tx, tab))
         {
             warn!("source scan: {error}");
             self.loading = false;
@@ -201,9 +207,12 @@ impl SharePicker {
             self.sources.clear();
             self.selected = [None, None];
         }
-        self._task = Some(cx.spawn(async move |this, cx| {
+        self._task = Some(cx.spawn_in(window, async move |this, cx| {
             while let Some(msg) = rx.next().await {
-                if this.update(cx, |this, cx| this.on_msg(msg, cx)).is_err() {
+                if this
+                    .update_in(cx, |this, window, cx| this.on_msg(msg, window, cx))
+                    .is_err()
+                {
                     break;
                 }
             }
@@ -211,7 +220,7 @@ impl SharePicker {
         cx.notify();
     }
 
-    fn on_msg(&mut self, msg: Msg, cx: &mut Context<Self>) {
+    fn on_msg(&mut self, msg: Msg, window: &mut Window, cx: &mut Context<Self>) {
         match msg {
             Msg::Sources { generation, list } if generation == self.generation => {
                 for selection in &mut self.selected {
@@ -225,7 +234,10 @@ impl SharePicker {
                 index,
                 frame,
             } if generation == self.generation => {
-                if let Some(img) = frame_to_image(&frame) {
+                if let Some(old) = self.thumbs.remove(&index) {
+                    let _ = window.drop_image(old);
+                }
+                if let Some(img) = frame.as_ref().and_then(frame_to_image) {
                     self.thumbs.insert(index, img);
                 }
             }
@@ -464,6 +476,7 @@ impl Render for SharePicker {
                             .on_click(cx.listener(|this, ix: &usize, window, cx| {
                                 window.focus(&this.focus, cx);
                                 this.tab = *ix;
+                                this.active_tab.store(*ix, Ordering::Relaxed);
                                 let active = this
                                     .sources
                                     .iter()
@@ -613,7 +626,7 @@ fn playback_ancestors(mut pid: u32, parents: &HashMap<u32, u32>) -> HashSet<u32>
 }
 
 /// Worker thread: list sources, then capture thumbnails.
-fn enumerate(generation: u64, tx: futures::channel::mpsc::UnboundedSender<Msg>, preferred_gpu: Option<&str>) {
+fn enumerate(generation: u64, mut tx: mpsc::Sender<Msg>, tab: Arc<AtomicUsize>, preferred_gpu: Option<&str>) {
     let own = std::process::id();
     let mut list = Vec::new();
     for (i, m) in sources::monitors().into_iter().enumerate() {
@@ -644,37 +657,98 @@ fn enumerate(generation: u64, tx: futures::channel::mpsc::UnboundedSender<Msg>, 
         });
     }
     let targets: Vec<CaptureTarget> = list.iter().map(|s| s.picked.target).collect();
-    if tx.unbounded_send(Msg::Sources { generation, list }).is_err() {
+    if block_on(tx.send(Msg::Sources { generation, list })).is_err() {
         return;
     }
-    match Thumbnailer::with_gpu(preferred_gpu) {
-        Ok(mut thumbs) => {
-            for (index, target) in targets.into_iter().enumerate() {
-                match thumbs.capture(target, THUMB_W, THUMB_H) {
-                    Ok(frame) => {
-                        if tx
-                            .unbounded_send(Msg::Thumb {
-                                generation,
-                                index,
-                                frame,
-                            })
-                            .is_err()
-                        {
-                            return;
-                        }
-                    }
-                    Err(e) => log::debug!("thumbnail {target:?}: {e:#}"),
-                }
+    let mut thumbs = match Thumbnailer::with_gpu(preferred_gpu) {
+        Ok(t) => t,
+        Err(e) => {
+            warn!("thumbnailer unavailable: {e:#}");
+            let _ = block_on(tx.send(Msg::Done { generation }));
+            return;
+        }
+    };
+    preview_loop(generation, tx, tab, &targets, |target| {
+        thumbs.capture(target, THUMB_W, THUMB_H).ok()
+    });
+}
+
+fn preview_loop(
+    generation: u64,
+    mut tx: mpsc::Sender<Msg>,
+    tab: Arc<AtomicUsize>,
+    targets: &[CaptureTarget],
+    mut capture: impl FnMut(CaptureTarget) -> Option<VideoFrame>,
+) {
+    // Bound GPU work to one capture at a time and never queue a backlog of images.
+    let mut first = true;
+    while !tx.is_closed() {
+        let started = Instant::now();
+        let current = tab.load(Ordering::Relaxed);
+        for (index, &target) in targets.iter().enumerate() {
+            if tx.is_closed() {
+                return;
+            }
+            if current != tab.load(Ordering::Relaxed) {
+                break;
+            }
+            if matches!(target, CaptureTarget::Monitor(_)) != (current == 1) {
+                continue;
+            }
+            let frame = capture(target);
+            if block_on(tx.send(Msg::Thumb {
+                generation,
+                index,
+                frame,
+            }))
+            .is_err()
+            {
+                return;
             }
         }
-        Err(e) => warn!("thumbnailer unavailable: {e:#}"),
+        if first {
+            if block_on(tx.send(Msg::Done { generation })).is_err() {
+                return;
+            }
+            first = false;
+        }
+        while started.elapsed() < Duration::from_millis(500)
+            && current == tab.load(Ordering::Relaxed)
+            && !tx.is_closed()
+        {
+            std::thread::sleep(Duration::from_millis(40));
+        }
     }
-    let _ = tx.unbounded_send(Msg::Done { generation });
 }
 
 #[cfg(test)]
 mod tests {
     use super::{HashMap, HashSet, playback_ancestors};
+    #[test]
+    fn previews_repeat_switch_tabs_and_stop_on_close() {
+        use super::*;
+        let (tx, mut rx) = mpsc::channel(2);
+        let tab = Arc::new(AtomicUsize::new(0));
+        let active = tab.clone();
+        let worker = std::thread::spawn(move || {
+            preview_loop(
+                1,
+                tx,
+                active,
+                &[CaptureTarget::Window(1), CaptureTarget::Monitor(2)],
+                |_| None,
+            )
+        });
+        let next = |rx: &mut mpsc::Receiver<Msg>| block_on(rx.next()).unwrap();
+        assert!(matches!(next(&mut rx), Msg::Thumb { index: 0, .. }));
+        assert!(matches!(next(&mut rx), Msg::Done { .. }));
+        assert!(matches!(next(&mut rx), Msg::Thumb { index: 0, .. }));
+        tab.store(1, Ordering::Relaxed);
+        assert!(matches!(next(&mut rx), Msg::Thumb { index: 1, .. }));
+        drop(rx);
+        worker.join().unwrap();
+    }
+
     #[test]
     fn keyboard_selection_handles_empty_and_partial_rows() {
         use super::grid_destination as next;

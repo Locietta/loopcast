@@ -164,7 +164,7 @@ mod share_picker {
             target: CaptureTarget::Window(hwnd),
             pid: Some(std::process::id()),
         };
-        let scan = Arc::new(move |generation, tx: futures::channel::mpsc::UnboundedSender<Msg>| {
+        let scan = Arc::new(move |generation, mut tx: mpsc::Sender<Msg>, _: Arc<AtomicUsize>| {
             let Some(frame) = &frame else { return };
             let screen = SourceEntry {
                 screen: true,
@@ -181,18 +181,18 @@ mod share_picker {
                 subtitle: "dialogs.exe".into(),
                 picked: slide,
             };
-            let _ = tx.unbounded_send(Msg::Sources {
+            let _ = tx.try_send(Msg::Sources {
                 generation,
                 list: vec![screen, window],
             });
-            for index in 0..2 {
-                let _ = tx.unbounded_send(Msg::Thumb {
+            for index in [0, 1, 0, 1] {
+                let _ = block_on(tx.send(Msg::Thumb {
                     generation,
                     index,
-                    frame: frame.clone(),
-                });
+                    frame: Some(frame.clone()),
+                }));
             }
-            let _ = tx.unbounded_send(Msg::Done { generation });
+            let _ = block_on(tx.send(Msg::Done { generation }));
         });
         let view = cx.new(|cx| {
             let mut picker = SharePicker::with_scanner(ShareSettings::default(), scan, window, cx);

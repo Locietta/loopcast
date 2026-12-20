@@ -36,7 +36,7 @@ use loopcast_proto::{
     AUDIO_DATAGRAM_MAGIC, AudioCodec, AudioDatagram, AudioDatagramHeader, AudioKind, ClientMsg, MAX_CONTROL_FRAME,
     PRIORITY_CONTROL, PROTOCOL_VERSION, PeerSnapshot, ServerMsg, VideoCodec, decode_control, encode_control,
 };
-pub use loopcast_proto::{MAX_DISPLAY_NAME_BYTES, MAX_ROOM_BYTES};
+pub use loopcast_proto::{AVATAR_SIDE, MAX_DISPLAY_NAME_BYTES, MAX_ROOM_BYTES, valid_photo};
 use parking_lot::Mutex;
 use quinn::{Connection, Endpoint, RecvStream, VarInt};
 use tokio::sync::{Notify, mpsc};
@@ -212,12 +212,14 @@ fn percent_decode(input: &str) -> Option<String> {
 pub enum QuicEvent {
     Welcome {
         protected: Option<bool>,
+        profiles: bool,
         peer_id: u32,
         room: String,
         peers: Vec<PeerSnapshot>,
         relay_mode: bool,
         cert_sha256: Option<String>,
     },
+    Photo(u32, String),
     PeerJoined(PeerSnapshot),
     PeerUpdated(PeerSnapshot),
     PeerLeft(u32),
@@ -974,12 +976,14 @@ impl QuicSession {
                             let ev = match msg {
                                 ServerMsg::Welcome {
                                     protected,
+                                    profiles,
                                     peer_id,
                                     room,
                                     peers,
                                     relay_mode,
                                 } => QuicEvent::Welcome {
                                     protected,
+                                    profiles,
                                     peer_id,
                                     room,
                                     peers,
@@ -988,6 +992,7 @@ impl QuicSession {
                                 },
                                 ServerMsg::PeerJoined(p) => QuicEvent::PeerJoined(p),
                                 ServerMsg::PeerUpdated(p) => QuicEvent::PeerUpdated(p),
+                                ServerMsg::Photo { peer_id, photo } => QuicEvent::Photo(peer_id, photo),
                                 ServerMsg::PeerLeft { peer_id } => QuicEvent::PeerLeft(peer_id),
                                 ServerMsg::Chat { from_peer_id, id, text } => {
                                     QuicEvent::Chat { from_peer_id, id, text }
@@ -2104,6 +2109,7 @@ mod tests {
                 if attempt == 0 {
                     let welcome = ServerMsg::Welcome {
                         protected: None,
+                        profiles: false,
                         peer_id: 1,
                         room: "test".into(),
                         peers: vec![],
@@ -2174,6 +2180,7 @@ mod tests {
             assert!(matches!(hello, ClientMsg::Hello { .. }));
             let welcome = ServerMsg::Welcome {
                 protected: None,
+                profiles: false,
                 peer_id: 7,
                 room: "r".into(),
                 peers: vec![],

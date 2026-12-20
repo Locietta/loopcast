@@ -34,7 +34,7 @@ windows-sys = { version = "0.61", features = [
 windows = { workspace = true, features = ["Data_Xml_Dom", "UI_Notifications"] }
 windows-registry = "0.6"
 # Frame type of gpui's RenderImage (same major as gpui-pre uses).
-image = { version = "0.25", default-features = false }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 smallvec = "1"
 raw-window-handle = "0.6"

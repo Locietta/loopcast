@@ -59,33 +59,46 @@ pub fn avatar_color(name: &str) -> Hsla {
 }
 
 /// Round avatar with a green ring while speaking.
-pub fn avatar(p: &ParticipantInfo, size: Pixels, cx: &App) -> Div {
-    let ring = if p.speaking {
-        speaking_color()
-    } else {
-        cx.theme().transparent
-    };
-    let ring_w = if size >= px(64.) { px(3.) } else { px(2.) };
-    div()
-        .flex_none()
-        .size(size + ring_w * 2. + px(2.))
-        .rounded_full()
-        .border(ring_w)
-        .border_color(ring)
-        .p(px(1.))
-        .child(
-            div()
-                .size_full()
-                .rounded_full()
-                .bg(avatar_color(&p.name))
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_color(white())
-                .text_size(size * 0.45)
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(initial(&p.name)),
-        )
+impl super::LoopcastApp {
+    pub(super) fn avatar(&self, p: &ParticipantInfo, size: Pixels, cx: &App) -> Div {
+        let ring = if p.speaking {
+            speaking_color()
+        } else {
+            cx.theme().transparent
+        };
+        let ring_w = if size >= px(64.) { px(3.) } else { px(2.) };
+        div()
+            .flex_none()
+            .size(size + ring_w * 2. + px(2.))
+            .rounded_full()
+            .border(ring_w)
+            .border_color(ring)
+            .p(px(1.))
+            .child(
+                div()
+                    .size_full()
+                    .rounded_full()
+                    .bg(avatar_color(&p.name))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_color(white())
+                    .text_size(size * 0.45)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(if let Some(photo) = self.photos.get(&p.identity) {
+                        img(photo.clone()).size_full().rounded_full().into_any_element()
+                    } else {
+                        div()
+                            .child(
+                                crate::settings_view::AVATARS
+                                    .get(p.avatar as usize)
+                                    .filter(|_| p.avatar != 0)
+                                    .map_or_else(|| initial(&p.name), |icon| icon.to_string()),
+                            )
+                            .into_any_element()
+                    }),
+            )
+    }
 }
 
 pub fn small_icon(name: impl Into<Icon>, color: Hsla) -> Icon {

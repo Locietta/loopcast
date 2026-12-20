@@ -25,6 +25,8 @@ pub struct Settings {
     /// Optional pinned TLS certificate SHA-256 hex fingerprint for `relay_addr`.
     pub relay_cert_sha256: Option<String>,
     pub display_name: String,
+    pub photo: String,
+    pub avatar: u8,
     pub last_relay_room: String,
     /// Most recent first, at most 10 (QUIC relay rooms).
     pub recent_relay_rooms: Vec<RecentRoom>,
@@ -42,6 +44,8 @@ impl Default for Settings {
         Self {
             relay_addr: crate::quic::DEFAULT_RELAY_SERVER.into(),
             relay_cert_sha256: None,
+            photo: String::new(),
+            avatar: 0,
             display_name: std::env::var("USERNAME").unwrap_or_default(),
             last_relay_room: String::new(),
             recent_relay_rooms: Vec::new(),
@@ -316,6 +320,9 @@ impl Settings {
             });
         }
         let mut settings: Self = table.try_into()?;
+        if !loopcast_proto::valid_photo(&settings.photo) {
+            settings.photo.clear();
+        }
         settings.recent_relay_rooms.retain_mut(|entry| {
             let Some(server) = crate::quic::normalize_relay_server(&entry.server) else {
                 return false;

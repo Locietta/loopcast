@@ -200,6 +200,7 @@ pub struct LoopcastApp {
     volume_open: Option<String>,
     /// Stream identities whose persistent FPS/resolution stats badge is enabled.
     stream_stats: HashSet<String>,
+    photos: HashMap<String, Arc<RenderImage>>,
     sliders: HashMap<String, VolumeSliders>,
     input_level: f32,
     /// The microphone gate is open: other people hear us right now.
@@ -232,6 +233,8 @@ pub struct LoopcastApp {
 /// Room client preferences from the saved settings.
 pub fn client_config(settings: &Settings) -> ClientConfig {
     ClientConfig {
+        photo: settings.photo.as_str().into(),
+        avatar: settings.avatar,
         voice: settings.audio.to_config(),
         input_gain: settings.audio.input_gain,
         volumes: settings.volumes.clone(),
@@ -459,6 +462,7 @@ impl LoopcastApp {
             video_controls_until: None,
             volume_open: None,
             stream_stats: HashSet::new(),
+            photos: HashMap::new(),
             sliders: HashMap::new(),
             input_level: 0.0,
             transmitting: false,
@@ -796,6 +800,24 @@ impl LoopcastApp {
         match ev {
             Event::StateChanged => {
                 let old = std::mem::replace(&mut self.state, self.client.state());
+                self.photos.retain(|id, image| {
+                    let keep = old
+                        .participant(id)
+                        .zip(self.state.participant(id))
+                        .is_some_and(|(a, b)| Arc::ptr_eq(&a.photo, &b.photo));
+                    if !keep {
+                        let _ = window.drop_image(image.clone());
+                    }
+                    keep
+                });
+                for p in &self.state.participants {
+                    if !p.photo.is_empty()
+                        && !self.photos.contains_key(&p.identity)
+                        && let Some(img) = crate::settings_view::photo_image(&p.photo)
+                    {
+                        self.photos.insert(p.identity.clone(), img);
+                    }
+                }
                 self.on_state_transition(&old, window, cx);
                 let was_focused = self.focus.is_some();
                 self.prune();
@@ -1846,6 +1868,13 @@ impl LoopcastApp {
                 .update(cx, |i, cx| i.set_value(new.relay_addr.clone(), window, cx));
             self.relay_secret.update(cx, |i, cx| i.set_value("", window, cx));
         }
+        if old.display_name != new.display_name || old.avatar != new.avatar || old.photo != new.photo {
+            self.client.send(Command::SetProfile {
+                name: new.display_name.clone(),
+                photo: new.photo.as_str().into(),
+                avatar: new.avatar,
+            });
+        }
         if old.display_name != new.display_name {
             self.editing_name = false;
             let name = new.display_name.clone();
@@ -2025,6 +2054,8 @@ fn take_dialog_fields(to: &mut Settings, from: &Settings) {
     if to.relay_addr != from.relay_addr {
         join::set_server(to, &from.relay_addr);
     }
+    to.photo.clone_from(&from.photo);
+    to.avatar = from.avatar;
     to.display_name.clone_from(&from.display_name);
     to.audio.clone_from(&from.audio);
     to.share.clone_from(&from.share);

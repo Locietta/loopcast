@@ -24,6 +24,7 @@ fn now_ms() -> i64 {
 }
 
 fn apply_snapshot(target: &mut ParticipantInfo, snap: &PeerSnapshot) {
+    target.avatar = snap.avatar;
     target.name = snap.display_name.clone();
     target.has_mic = snap.mic;
     target.mic_muted = !snap.mic || snap.muted;
@@ -34,6 +35,36 @@ fn apply_snapshot(target: &mut ParticipantInfo, snap: &PeerSnapshot) {
 }
 
 impl Actor {
+    fn mark_duplicates(&mut self, name: &str) {
+        if self.participants.values().filter(|p| p.name == name).nth(1).is_some() {
+            for p in self.participants.values_mut().filter(|p| p.name == name) {
+                p.duplicate_name = true;
+            }
+        }
+    }
+
+    pub(super) fn sync_profile(&mut self) {
+        let Some(target) = &self.target else { return };
+        let Some(me) = self.participants.get_mut(&self.local_identity) else {
+            return;
+        };
+        me.photo = self.config.photo.clone();
+        me.avatar = self.config.avatar;
+        if self.profiles
+            && let Some(q) = &self.quic
+        {
+            me.name = target.name.clone();
+            q.send(ClientMsg::Profile {
+                photo: me.photo.to_string(),
+                display_name: me.name.clone(),
+                avatar: me.avatar,
+            });
+            let name = me.name.clone();
+            self.mark_duplicates(&name);
+        }
+        self.dirty = true;
+    }
+
     pub(super) fn start_quic(
         &mut self,
         server: String,
@@ -138,6 +169,7 @@ impl Actor {
         match event {
             QuicEvent::Welcome {
                 protected,
+                profiles,
                 peer_id,
                 room,
                 peers,
@@ -153,6 +185,7 @@ impl Actor {
                 let id = peer_id_str(peer_id);
                 self.welcome_deadline = None;
                 self.protected = protected;
+                self.profiles = profiles;
                 self.room_name = room.clone();
                 self.local_identity = id.clone();
                 self.quic_cert_sha256 = cert_sha256.or(self.quic_cert_sha256.take());
@@ -190,9 +223,19 @@ impl Actor {
                     self.add_member(info);
                 }
                 self.refresh_quic();
+                self.sync_profile();
                 self.cue(Cue::SelfJoin);
                 self.emit(Event::Joined { room });
                 self.dirty = true;
+            }
+            QuicEvent::Photo(id, photo) => {
+                if loopcast_proto::valid_photo(&photo)
+                    && let Some(p) = self.participants.get_mut(&peer_id_str(id))
+                    && !p.is_local
+                {
+                    p.photo = photo.into();
+                    self.dirty = true;
+                }
             }
             QuicEvent::PeerJoined(snap) => {
                 if let Some(q) = &self.quic {
@@ -215,7 +258,11 @@ impl Actor {
                     self.unwatch(&pid, false, WatchEnd::StreamEnded);
                 }
                 if let Some(p) = self.participants.get_mut(&pid) {
+                    let renamed = p.name != snap.display_name;
                     apply_snapshot(p, &snap);
+                    if renamed {
+                        self.mark_duplicates(&snap.display_name);
+                    }
                     self.dirty = true;
                 }
             }

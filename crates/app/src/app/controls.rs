@@ -15,7 +15,7 @@ use loopcast_core::settings::VoiceMode;
 
 use super::LoopcastApp;
 use super::sidebar::SIDEBAR_W;
-use super::widgets::{avatar, live_badge, network_quality_label, signal_bars, speaking_color, with_hotkey};
+use super::widgets::{live_badge, network_quality_label, signal_bars, speaking_color, with_hotkey};
 
 const BAR_H: f32 = 64.;
 /// Narrower than this: icon-only buttons, narrower chat.
@@ -136,28 +136,42 @@ impl LoopcastApp {
             .min_w_0()
             .gap_2()
             .items_center()
-            .children(me.as_ref().map(|p| avatar(p, px(28.), cx)))
             .child(
-                v_flex()
+                h_flex()
+                    .id("edit-profile")
                     .min_w_0()
-                    .max_w(px(180.))
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .overflow_hidden()
-                            .text_ellipsis()
-                            .whitespace_nowrap()
-                            .child(me.map(|p| p.name).unwrap_or_default()),
+                    .gap_2()
+                    .items_center()
+                    .cursor_pointer()
+                    .tooltip(|window, cx| {
+                        gpui_kit::component::tooltip::Tooltip::new("修改头像和昵称").build(window, cx)
+                    })
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.open_settings_tab(SettingsTab::General, window, cx)),
                     )
+                    .children(me.as_ref().map(|p| self.avatar(p, px(28.), cx)))
                     .child(
-                        div()
-                            .text_xs()
-                            .text_color(color)
-                            .overflow_hidden()
-                            .text_ellipsis()
-                            .whitespace_nowrap()
-                            .child(status),
+                        v_flex()
+                            .min_w_0()
+                            .max_w(px(180.))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .overflow_hidden()
+                                    .text_ellipsis()
+                                    .whitespace_nowrap()
+                                    .child(me.map(|p| p.name).unwrap_or_default()),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(color)
+                                    .overflow_hidden()
+                                    .text_ellipsis()
+                                    .whitespace_nowrap()
+                                    .child(status),
+                            ),
                     ),
             )
             .child(

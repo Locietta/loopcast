@@ -34,6 +34,8 @@ const SLOW_TICKS: u32 = 10;
 /// Initial client preferences (can be changed later with commands).
 #[derive(Debug, Clone)]
 pub struct ClientConfig {
+    pub photo: Arc<str>,
+    pub avatar: u8,
     pub voice: VoiceConfig,
     pub input_gain: f32,
     /// Per-person volumes keyed by display name.
@@ -46,6 +48,8 @@ pub struct ClientConfig {
 impl Default for ClientConfig {
     fn default() -> Self {
         Self {
+            photo: Arc::default(),
+            avatar: 0,
             voice: VoiceConfig::default(),
             input_gain: 1.0,
             volumes: BTreeMap::new(),
@@ -65,6 +69,11 @@ pub enum Command {
         name: String,
     },
     Leave,
+    SetProfile {
+        photo: Arc<str>,
+        name: String,
+        avatar: u8,
+    },
     SetMuted(bool),
     ToggleMute,
     SetDeafened(bool),
@@ -219,6 +228,8 @@ pub enum Connection {
 
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ParticipantInfo {
+    pub photo: Arc<str>,
+    pub avatar: u8,
     pub volume: VolumeSettings,
     pub duplicate_name: bool,
     pub identity: String,
@@ -281,6 +292,7 @@ pub struct RoomState {
     pub viewer_names: Vec<String>,
     pub live_share_id: Option<u64>,
     pub share_pause: Option<Arc<std::sync::atomic::AtomicU32>>,
+    pub profiles: bool,
     pub protected: Option<bool>,
     pub connection: Connection,
     pub room: String,
@@ -463,6 +475,7 @@ fn rejoin_delay(attempt: u32) -> Duration {
     Duration::from_secs((1u64 << attempt.saturating_sub(1).min(5)).min(30))
 }
 
+#[derive(Clone)]
 struct JoinRequest {
     server: String,
     cert_sha256: Option<String>,
@@ -515,6 +528,7 @@ struct Actor {
     connecting: Option<Connecting>,
     welcome_deadline: Option<Instant>,
     quic: Option<QuicSession>,
+    profiles: bool,
     protected: Option<bool>,
     quic_cert_sha256: Option<String>,
     quic_pending_chats: HashMap<u64, (String, Instant)>,
@@ -566,6 +580,7 @@ impl Actor {
             connecting: None,
             welcome_deadline: None,
             quic: None,
+            profiles: false,
             protected: None,
             quic_cert_sha256: None,
             quic_pending_chats: HashMap::new(),
@@ -680,6 +695,7 @@ impl Actor {
         let state = RoomState {
             relay_server: self.target.as_ref().map(|t| t.server.clone()),
             live_share_id,
+            profiles: self.profiles,
             protected: self.protected,
             share_pause: match &self.share {
                 Share::Live(s) => Some(s.paused.clone()),
@@ -812,6 +828,14 @@ impl Actor {
                     self.leave(None);
                 }
             }
+            Command::SetProfile { name, avatar, photo } => {
+                self.config.photo = photo;
+                self.config.avatar = avatar;
+                if let Some(target) = &mut self.target {
+                    Arc::make_mut(target).name = name;
+                    self.sync_profile();
+                }
+            }
             Command::SetMuted(m) => self.set_local(self.local.set_muted(m)),
             Command::ToggleMute => self.set_local(self.local.set_muted(!self.local.mic_muted())),
             Command::SetDeafened(d) => self.set_local(self.local.set_deafened(d)),
@@ -891,6 +915,7 @@ impl Actor {
     }
 
     fn reset_transport(&mut self) {
+        self.profiles = false;
         self.focused_audio = None;
         self.connecting = None;
         self.welcome_deadline = None;

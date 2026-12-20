@@ -10,7 +10,7 @@ use gpui_kit::*;
 use loopcast_core::room::{Command, Connection, ParticipantInfo, RoomState, ShareState};
 
 use super::LoopcastApp;
-use super::widgets::{avatar, live_badge, signal_indicator, small_icon, speaking_color, status_icons};
+use super::widgets::{live_badge, signal_indicator, small_icon, speaking_color, status_icons};
 
 #[derive(Clone, Copy, PartialEq)]
 enum TileMode {
@@ -181,6 +181,22 @@ impl LoopcastApp {
         )
     }
 
+    fn member_avatar(&self, p: &ParticipantInfo, size: Pixels, cx: &mut Context<Self>) -> AnyElement {
+        let face = self.avatar(p, size, cx);
+        if !p.is_local {
+            return face.into_any_element();
+        }
+        div()
+            .id("my-stage-avatar")
+            .cursor_pointer()
+            .child(face)
+            .tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new("修改头像和昵称").build(window, cx))
+            .on_click(
+                cx.listener(|this, _, window, cx| this.open_settings_tab(super::SettingsTab::General, window, cx)),
+            )
+            .into_any_element()
+    }
+
     /// Tile for `p` (its stream if streaming), `h` px tall.
     fn tile(&self, p: &ParticipantInfo, h: f32, mode: TileMode, cx: &mut Context<Self>) -> Stateful<Div> {
         let focused = mode != TileMode::Grid;
@@ -208,7 +224,7 @@ impl LoopcastApp {
                     .items_center()
                     .justify_center()
                     .pb(px(if h < 130. { 18. } else { 0. }))
-                    .child(avatar(p, px(avatar_size), cx)),
+                    .child(self.member_avatar(p, px(avatar_size), cx)),
             )
             .child(self.caption(p, name, h, mode, cx));
         if p.speaking && !focused {
@@ -474,7 +490,9 @@ impl LoopcastApp {
                 .child(
                     centered()
                         .pb(px(if compact { 18. } else { 0. }))
-                        .when(!compact, |d| d.child(avatar(p, px((h * 0.24).clamp(32., 96.)), cx)))
+                        .when(!compact, |d| {
+                            d.child(self.avatar(p, px((h * 0.24).clamp(32., 96.)), cx))
+                        })
                         .child({
                             let id = identity.clone();
                             Button::new(SharedString::from(format!("watch-{identity}")))
@@ -711,7 +729,7 @@ impl LoopcastApp {
                 .justify_center()
                 .gap_4()
                 .p_6()
-                .children(me.map(|p| avatar(&p, px(88.), cx)))
+                .children(me.map(|p| self.member_avatar(&p, px(88.), cx)))
                 .child(
                     div()
                         .text_lg()

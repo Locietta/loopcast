@@ -35,6 +35,13 @@ pub const MAX_ROOM_BYTES: usize = 256;
 /// Longest display name, in UTF-8 bytes, accepted by clients and the relay.
 pub const MAX_DISPLAY_NAME_BYTES: usize = 160;
 
+/// Fixed-size BGRA pixels encoded as hex. Never forward an original image file.
+pub const AVATAR_SIDE: u32 = 80;
+pub fn valid_photo(data: &str) -> bool {
+    data.is_empty()
+        || (data.len() == (AVATAR_SIDE * AVATAR_SIDE * 8) as usize && data.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
 /// Maximum serialized control message length (64 KiB).
 pub const MAX_CONTROL_FRAME: usize = 64 * 1024;
 
@@ -157,6 +164,8 @@ impl AudioCodec {
 pub struct PeerSnapshot {
     pub peer_id: u32,
     pub display_name: String,
+    #[serde(default)]
+    pub avatar: u8,
     pub mic: bool,
     pub muted: bool,
     pub deafened: bool,
@@ -201,6 +210,11 @@ pub enum ClientMsg {
         encode_codecs: Vec<VideoCodec>,
         #[serde(default)]
         decode_codecs: Vec<VideoCodec>,
+    },
+    Profile {
+        photo: String,
+        display_name: String,
+        avatar: u8,
     },
     Presence {
         #[serde(default)]
@@ -247,10 +261,16 @@ pub enum ServerMsg {
     Welcome {
         #[serde(default)]
         protected: Option<bool>,
+        #[serde(default)]
+        profiles: bool,
         peer_id: u32,
         room: String,
         peers: Vec<PeerSnapshot>,
         relay_mode: bool,
+    },
+    Photo {
+        peer_id: u32,
+        photo: String,
     },
     PeerJoined(PeerSnapshot),
     PeerUpdated(PeerSnapshot),
@@ -584,6 +604,7 @@ mod tests {
         let legacy = r#"{"peer_id":1,"display_name":"小林","mic":true,"muted":false,"deafened":false,"sharing":false,"stream_audio":false}"#;
         let decoded: PeerSnapshot = serde_json::from_str(legacy).unwrap();
         assert_eq!(decoded.network_stats(), None);
+        assert_eq!(decoded.avatar, 0);
     }
 
     #[test]

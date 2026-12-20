@@ -22,9 +22,11 @@ if ($test) {
     $runArgs = $Options
     if ($Task -eq 'example') {
         $target = $Options[0]
-        $examples = (Get-ChildItem -LiteralPath "$PSScriptRoot/../crates/app/examples" -Filter *.rs -File).BaseName
-        if ($target -notin $examples) { throw "Specify a Loopcast app example: $($examples -join ', ')" }
-        $build += '-p','loopcast','--example',$target
+        $package = if ($target -eq 'local_relay') { 'loopcast-relay' } else { 'loopcast' }
+        $crate = if ($target -eq 'local_relay') { 'relay' } else { 'app' }
+        $examples = (Get-ChildItem -LiteralPath "$PSScriptRoot/../crates/$crate/examples" -Filter *.rs -File).BaseName
+        if ($target -notin $examples) { throw "Specify a Loopcast example: $($examples -join ', ')" }
+        $build += '-p',$package,'--example',$target
         $runArgs = @($Options | Select-Object -Skip 1)
         if ($target -eq 'dialogs') { $env:LOOPCAST_DEV_PROFILE = 'dialogs' }
     } else {

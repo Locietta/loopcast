@@ -11,7 +11,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use loopcast_core::room::ParticipantInfo;
 
-use super::widgets::{avatar, network_summary, signal_bars, signal_indicator, small_icon, status_icons};
+use super::widgets::{network_summary, signal_bars, signal_indicator, small_icon, status_icons};
 use super::{LoopcastApp, VolumeControl};
 
 pub const SIDEBAR_W: f32 = 240.;
@@ -55,9 +55,10 @@ impl LoopcastApp {
         }))
         .content(move |_, _, cx| {
             // Read live state: the popover outlives the render that built it.
-            let info = app
-                .upgrade()
-                .and_then(|a| a.read(cx).state.participant(&identity).cloned());
+            let Some(entity) = app.upgrade() else {
+                return div().into_any_element();
+            };
+            let info = entity.read(cx).state.participant(&identity).cloned();
             let Some(p) = info else {
                 return div().child("此人已离开房间").into_any_element();
             };
@@ -137,29 +138,33 @@ impl LoopcastApp {
                 .w(px(248.))
                 .gap_3()
                 .child(
-                    h_flex().gap_2().items_center().child(avatar(&p, px(28.), cx)).child(
-                        v_flex()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .overflow_hidden()
-                                    .text_ellipsis()
-                                    .whitespace_nowrap()
-                                    .child(p.name.clone()),
-                            )
-                            .when_some(p.network, |d, net| {
-                                d.child(
-                                    h_flex()
-                                        .gap_1p5()
-                                        .items_center()
-                                        .text_xs()
-                                        .text_color(t.muted_foreground)
-                                        .child(signal_bars(net, false, cx))
-                                        .child(network_summary(net)),
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(entity.read(cx).avatar(&p, px(28.), cx))
+                        .child(
+                            v_flex()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .overflow_hidden()
+                                        .text_ellipsis()
+                                        .whitespace_nowrap()
+                                        .child(p.name.clone()),
                                 )
-                            }),
-                    ),
+                                .when_some(p.network, |d, net| {
+                                    d.child(
+                                        h_flex()
+                                            .gap_1p5()
+                                            .items_center()
+                                            .text_xs()
+                                            .text_color(t.muted_foreground)
+                                            .child(signal_bars(net, false, cx))
+                                            .child(network_summary(net)),
+                                    )
+                                }),
+                        ),
                 )
                 .children(switch)
                 .children(watch)
@@ -205,7 +210,7 @@ impl LoopcastApp {
             let sound = if audible { Lucide::Volume2 } else { Lucide::VolumeX };
             let item = if rail {
                 let mut tip = if p.is_local {
-                    format!("{}（我）", p.name)
+                    format!("{}（我） · 修改头像和昵称", p.name)
                 } else {
                     p.name.clone()
                 };
@@ -233,7 +238,7 @@ impl LoopcastApp {
                     .tooltip(move |window, cx| {
                         gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
                     })
-                    .child(avatar(p, px(34.), cx))
+                    .child(self.avatar(p, px(34.), cx))
                     .when(p.streaming, |d| {
                         // Live: a red dot (the full badge does not fit).
                         d.child(
@@ -284,7 +289,7 @@ impl LoopcastApp {
                 let face = div()
                     .relative()
                     .flex_none()
-                    .child(avatar(p, px(28.), cx))
+                    .child(self.avatar(p, px(28.), cx))
                     .when(!p.is_local, |face| {
                         face.child(
                             div()
@@ -332,7 +337,10 @@ impl LoopcastApp {
                 ListItem::new(key("participant")).py_1().px_1().rounded_md().child(row)
             };
             list = list.child(if p.is_local {
-                item.into_any_element()
+                item.on_click(
+                    cx.listener(|this, _, window, cx| this.open_settings_tab(super::SettingsTab::General, window, cx)),
+                )
+                .into_any_element()
             } else {
                 self.participant_popover(p, item, "sidebar", cx)
             });
