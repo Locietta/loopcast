@@ -10,7 +10,8 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::widgets::{brand_mark, small_icon};
-use super::{LoopcastApp, MAX_DISPLAY_NAME_BYTES, relay_server};
+use super::{LoopcastApp, relay_server};
+use crate::settings_view::name_error;
 
 /// Recent rooms shown as chips.
 const RECENT_CHIPS: usize = 6;
@@ -19,6 +20,7 @@ const RECENT_CHIPS: usize = 6;
 pub(super) fn set_server(settings: &mut Settings, server: &str) {
     if relay_server(&settings.relay_addr).as_deref() != Some(server) {
         settings.relay_cert_sha256 = None;
+        settings.last_relay_room.clear();
     }
     server.clone_into(&mut settings.relay_addr);
 }
@@ -50,16 +52,6 @@ pub(super) fn disconnect_message(pending: bool, error: String) -> SharedString {
         }
     } else {
         error.into()
-    }
-}
-
-pub(super) fn name_error(name: &str) -> Option<&'static str> {
-    if name.trim().is_empty() {
-        Some("请填写昵称")
-    } else if name.trim().len() > MAX_DISPLAY_NAME_BYTES {
-        Some("昵称过长，请缩短")
-    } else {
-        None
     }
 }
 
@@ -224,9 +216,12 @@ impl LoopcastApp {
             .grid()
             .grid_cols(2)
             .gap_1p5()
-            .children(recent.iter().take(RECENT_CHIPS).map(|room| {
-                let (join_room, forget_room) = (room.clone(), room.clone());
-                let selected = current.trim() == room;
+            .children(recent.iter().take(RECENT_CHIPS).map(|entry| {
+                let (join_room, forget_room) = (entry.clone(), entry.clone());
+                let room = &entry.room;
+                let server = &entry.server;
+                let same_server = host.as_ref() == Some(server);
+                let selected = same_server && current.trim() == room;
                 let action = if muted { "静音进入" } else { "开麦进入" };
                 h_flex()
                     .min_w_0()
@@ -239,13 +234,13 @@ impl LoopcastApp {
                     .bg(if selected { t.secondary } else { t.background })
                     .when(!connecting, |d| d.hover(|s| s.border_color(t.muted_foreground)))
                     .child(
-                        Button::new(SharedString::from(format!("recent-{room}")))
+                        Button::new(SharedString::from(format!("recent-{server}/{room}")))
                             .ghost()
                             .small()
                             .flex_1()
                             .min_w_0()
                             .disabled(connecting)
-                            .tooltip(format!("{room} · 单击填入，双击{action}"))
+                            .tooltip(format!("{room} · {server} · 单击填入，双击{action}"))
                             .child(
                                 div()
                                     .min_w_0()
@@ -255,17 +250,30 @@ impl LoopcastApp {
                                     .whitespace_nowrap()
                                     .child(room.clone()),
                             )
+                            .when(!same_server, |button| {
+                                button.child(
+                                    div()
+                                        .max_w(px(94.))
+                                        .min_w_0()
+                                        .text_xs()
+                                        .text_color(t.muted_foreground)
+                                        .overflow_hidden()
+                                        .text_ellipsis()
+                                        .whitespace_nowrap()
+                                        .child(server.clone()),
+                                )
+                            })
                             .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
-                                this.join_recent(join_room.clone(), ev.click_count() == 2, window, cx)
+                                this.join_recent(&join_room, ev.click_count() == 2, window, cx)
                             })),
                     )
                     .child(
-                        Button::new(SharedString::from(format!("forget-{room}")))
+                        Button::new(SharedString::from(format!("forget-{server}/{room}")))
                             .ghost()
                             .xsmall()
                             .flex_none()
                             .icon(Icon::new(IconName::Close).xsmall())
-                            .tooltip(format!("从最近列表移除「{room}」"))
+                            .tooltip(format!("从最近列表移除「{room} · {server}」"))
                             .disabled(connecting)
                             .on_click(cx.listener(move |this, _, _, cx| this.forget_recent(&forget_room, cx))),
                     )
@@ -395,7 +403,7 @@ mod tests {
     #[test]
     fn nickname_validation_matches_the_join_limit() {
         assert_eq!(super::name_error("  "), Some("请填写昵称"));
-        let longest = "a".repeat(super::MAX_DISPLAY_NAME_BYTES);
+        let longest = "a".repeat(loopcast_core::quic::MAX_DISPLAY_NAME_BYTES);
         assert_eq!(super::name_error(&format!(" {longest} ")), None);
         assert!(super::name_error(&format!("{longest}名")).is_some());
     }
@@ -405,12 +413,15 @@ mod tests {
         let mut settings = Settings {
             relay_addr: "https://Example.org:7885/".into(),
             relay_cert_sha256: Some("ab".repeat(32)),
+            last_relay_room: "周末".into(),
             ..Settings::default()
         };
         set_server(&mut settings, "example.org");
         assert!(settings.relay_cert_sha256.is_some());
+        assert_eq!(settings.last_relay_room, "周末");
         set_server(&mut settings, "example.org:8443");
         assert!(settings.relay_cert_sha256.is_none());
+        assert!(settings.last_relay_room.is_empty());
         set_server(&mut settings, "example.org:8443");
         assert!(settings.relay_cert_sha256.is_none());
     }

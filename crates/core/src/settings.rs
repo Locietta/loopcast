@@ -12,6 +12,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::voice::{InputMode, VoiceConfig};
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecentRoom {
+    pub server: String,
+    pub room: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -21,7 +27,7 @@ pub struct Settings {
     pub display_name: String,
     pub last_relay_room: String,
     /// Most recent first, at most 10 (QUIC relay rooms).
-    pub recent_relay_rooms: Vec<String>,
+    pub recent_relay_rooms: Vec<RecentRoom>,
     #[serde(alias = "voice")]
     pub audio: VoiceSettings,
     pub share: ShareSettings,
@@ -287,7 +293,32 @@ impl Settings {
             ui.get("close_action").is_none() && ui.get("close_to_tray").and_then(|v| v.as_bool()) == Some(false)
         });
         drop_unknown::<CloseAction>(&mut table, "ui", "close_action");
+        // Old profiles only recorded names. Bind them once to the saved endpoint.
+        let saved_server = table
+            .get("relay_addr")
+            .and_then(|v| v.as_str())
+            .unwrap_or(crate::quic::DEFAULT_RELAY_SERVER);
+        let server = crate::quic::normalize_relay_server(saved_server);
+        if let Some(rooms) = table.get_mut("recent_relay_rooms").and_then(|v| v.as_array_mut()) {
+            rooms.retain_mut(|entry| {
+                if let Some(room) = entry.as_str() {
+                    let Some(server) = &server else { return false };
+                    *entry = toml::Value::Table(toml::Table::from_iter([
+                        ("room".into(), toml::Value::String(room.to_owned())),
+                        ("server".into(), toml::Value::String(server.clone())),
+                    ]));
+                }
+                true
+            });
+        }
         let mut settings: Self = table.try_into()?;
+        settings.recent_relay_rooms.retain_mut(|entry| {
+            let Some(server) = crate::quic::normalize_relay_server(&entry.server) else {
+                return false;
+            };
+            entry.server = server;
+            true
+        });
         if legacy_quit {
             settings.ui.close_action = CloseAction::Quit;
         }
@@ -350,11 +381,26 @@ impl Settings {
         Ok(())
     }
 
-    pub fn remember_relay_room(&mut self, room: &str) {
-        self.last_relay_room = room.to_owned();
-        self.recent_relay_rooms.retain(|old| old != room);
-        self.recent_relay_rooms.insert(0, room.to_owned());
+    pub fn remember_relay_room(&mut self, server: &str, room: &str) {
+        if crate::quic::normalize_relay_server(&self.relay_addr).as_deref() == Some(server) {
+            self.last_relay_room = room.to_owned();
+        }
+        let entry = RecentRoom {
+            server: server.to_owned(),
+            room: room.to_owned(),
+        };
+        self.recent_relay_rooms.retain(|old| old != &entry);
+        self.recent_relay_rooms.insert(0, entry);
         self.recent_relay_rooms.truncate(10);
+    }
+
+    pub fn forget_relay_room(&mut self, entry: &RecentRoom) {
+        self.recent_relay_rooms.retain(|old| old != entry);
+        if self.last_relay_room == entry.room
+            && crate::quic::normalize_relay_server(&self.relay_addr).as_deref() == Some(&entry.server)
+        {
+            self.last_relay_room.clear();
+        }
     }
 }
 
@@ -521,7 +567,7 @@ mod tests {
         let path = dir.path().join("settings/config.toml");
         let mut settings = Settings::load_from(&path);
         assert_eq!(settings, Settings::default());
-        settings.remember_relay_room("周末");
+        settings.remember_relay_room(crate::quic::DEFAULT_RELAY_SERVER, "周末");
         settings.audio.input_device = Some("麦克风 A".into());
         settings.share.gpu = Some("NVIDIA GeForce RTX 4070 Laptop GPU".into());
         settings.save_to(&path).unwrap();
@@ -641,7 +687,8 @@ mod tests {
         "#;
         let settings = Settings::parse(text).unwrap();
         assert_eq!(settings.display_name, "小林");
-        assert_eq!(settings.recent_relay_rooms, ["current"]);
+        assert_eq!(settings.recent_relay_rooms[0].room, "current");
+        assert_eq!(settings.recent_relay_rooms[0].server, "example.invalid");
         assert_eq!(settings.audio.input_gain, 1.5);
         assert_eq!(settings.share.preset, "1080p60");
         assert_eq!(settings.share.bitrate_mbps, Some(8.0));
@@ -653,15 +700,37 @@ mod tests {
     }
 
     #[test]
+    fn same_name_on_two_servers_round_trips_and_forgets_independently() {
+        let mut settings = Settings {
+            relay_addr: "a.example".into(),
+            ..Settings::default()
+        };
+        settings.remember_relay_room("a.example", "周末");
+        settings.remember_relay_room("b.example:8443", "周末");
+        let mut saved = Settings::parse(&toml::to_string(&settings).unwrap()).unwrap();
+        assert_eq!(saved, settings);
+        assert_eq!(saved.recent_relay_rooms.len(), 2);
+        saved.forget_relay_room(&settings.recent_relay_rooms[0]);
+        assert_eq!(saved.last_relay_room, "周末");
+        assert_eq!(saved.recent_relay_rooms[0].server, "a.example");
+        saved.forget_relay_room(&settings.recent_relay_rooms[1]);
+        assert!(saved.last_relay_room.is_empty() && saved.recent_relay_rooms.is_empty());
+    }
+
+    #[test]
     fn recent_rooms_move_to_front_and_expire() {
         let mut settings = Settings::default();
         for i in 0..12 {
-            settings.remember_relay_room(&i.to_string());
+            settings.remember_relay_room(crate::quic::DEFAULT_RELAY_SERVER, &i.to_string());
         }
-        settings.remember_relay_room("5");
+        settings.remember_relay_room(crate::quic::DEFAULT_RELAY_SERVER, "5");
         assert_eq!(settings.last_relay_room, "5");
         assert_eq!(
-            settings.recent_relay_rooms,
+            settings
+                .recent_relay_rooms
+                .iter()
+                .map(|r| r.room.as_str())
+                .collect::<Vec<_>>(),
             ["5", "11", "10", "9", "8", "7", "6", "4", "3", "2"]
         );
     }

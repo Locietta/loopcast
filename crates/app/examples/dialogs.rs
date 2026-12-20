@@ -55,10 +55,18 @@ mod settings_view {
             }
             if scene == "bitrate" {
                 v.advanced_video = true;
-                v.bitrate.update(cx, |i, cx| i.replace_all("75", window, cx));
+                v.bitrate.update(cx, |i, cx| i.replace_all("7", window, cx));
+                let edited = v.bitrate.clone();
+                window.on_next_frame(move |window, cx| {
+                    edited.update(cx, |i, cx| i.replace_all("75", window, cx));
+                });
             }
             if scene == "invalid" {
-                v.server.update(cx, |i, cx| i.replace_all("https://", window, cx));
+                v.server.update(cx, |i, cx| i.replace_all("draft.example", window, cx));
+                let edited = v.server.clone();
+                window.on_next_frame(move |window, cx| {
+                    edited.update(cx, |i, cx| i.replace_all("https://", window, cx));
+                });
                 v.name.update(cx, |i, cx| i.replace_all("", window, cx));
             }
         });
@@ -71,18 +79,65 @@ mod settings_view {
                     v.name.update(cx, |i, cx| i.replace_all("小周", window, cx));
                     v.bitrate.update(cx, |i, cx| i.replace_all("4.75", window, cx));
                 });
-                cx.defer(move |cx| {
-                    let settings = &edited.read(cx).settings;
-                    assert_eq!(settings.relay_addr, "new.example.com");
-                    assert_eq!(settings.display_name, "小周");
-                    assert_eq!(settings.share.bitrate_mbps, Some(4.75));
-                });
             });
         }
         use gpui_kit::component::WindowExt;
         let dialog = view.clone();
-        window.open_dialog(cx, move |d, _, _| d.title("设置").w(px(640.)).child(dialog.clone()));
+        window.open_dialog(cx, move |d, _, _| {
+            let closing = dialog.clone();
+            d.title("设置")
+                .w(px(640.))
+                .child(dialog.clone())
+                .on_close(move |_, window, cx| {
+                    closing.update(cx, |v, cx| v.finish_edits(window, cx));
+                })
+        });
         view
+    }
+
+    pub(super) fn check_text(view: &Entity<SettingsView>, scene: &str, closed: bool, cx: &App) {
+        let v = view.read(cx);
+        if closed && scene == "general" {
+            assert_eq!(v.settings.relay_addr, "new.example.com");
+            assert_eq!(v.settings.display_name, "小周");
+            assert_eq!(v.settings.share.bitrate_mbps, Some(4.75));
+        } else {
+            assert_eq!(v.settings.relay_addr, loopcast_core::quic::DEFAULT_RELAY_SERVER);
+            assert_eq!(v.settings.display_name, "小林");
+            assert_eq!(v.settings.share.bitrate_mbps, None);
+        }
+        if !closed && scene == "bitrate" {
+            assert_eq!(v.bitrate.read(cx).value().as_ref(), "75");
+        }
+        if !closed && scene == "invalid" {
+            assert_eq!(v.server.read(cx).value().as_ref(), "https://");
+        }
+        if closed {
+            assert_eq!(v.name.read(cx).value().as_ref(), v.settings.display_name);
+            assert_eq!(v.server.read(cx).value().as_ref(), v.settings.relay_addr);
+            if scene == "bitrate" {
+                assert!(v.bitrate.read(cx).value().is_empty());
+            }
+        }
+    }
+
+    pub(super) fn commit_general_fields(view: &Entity<SettingsView>, cx: &mut App) {
+        let name = view.read(cx).name.clone();
+        let server = view.read(cx).server.clone();
+        name.update(cx, |_, cx| {
+            cx.emit(InputEvent::PressEnter {
+                secondary: false,
+                shift: false,
+            })
+        });
+        server.update(cx, |_, cx| cx.emit(InputEvent::Blur));
+        let edited = view.clone();
+        cx.defer(move |cx| {
+            let settings = &edited.read(cx).settings;
+            assert_eq!(settings.display_name, "小周");
+            assert_eq!(settings.relay_addr, "new.example.com");
+            assert_eq!(settings.share.bitrate_mbps, None);
+        });
     }
 
     pub(super) fn check_enter_and_rearm(view: &Entity<SettingsView>, window: &mut Window, cx: &mut App) {
@@ -305,6 +360,17 @@ fn main() {
                         .unwrap();
                     cx.background_executor().timer(Duration::from_millis(120)).await;
                 }
+                if matches!(scene.as_str(), "general" | "invalid" | "bitrate") {
+                    handle
+                        .update(cx, |_, _, cx| {
+                            let view = settings.as_ref().unwrap();
+                            settings_view::check_text(view, &scene, false, cx);
+                            if scene == "general" {
+                                settings_view::commit_general_fields(view, cx);
+                            }
+                        })
+                        .unwrap();
+                }
                 let advance_focus = std::env::args().any(|arg| arg == "tab");
                 if advance_focus {
                     handle
@@ -320,7 +386,10 @@ fn main() {
                 cx.background_executor().timer(Duration::from_millis(300)).await;
                 handle
                     .update(cx, |_, w, cx| {
-                        assert_eq!(w.has_active_dialog(cx), scene == "capture" && !advance_focus)
+                        assert_eq!(w.has_active_dialog(cx), scene == "capture" && !advance_focus);
+                        if matches!(scene.as_str(), "general" | "invalid" | "bitrate") {
+                            settings_view::check_text(settings.as_ref().unwrap(), &scene, true, cx);
+                        }
                     })
                     .unwrap();
                 eprintln!("dialog actions passed: {scene}");

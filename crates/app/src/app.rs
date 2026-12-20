@@ -34,10 +34,10 @@ use gpui_kit::component::slider::{SliderEvent, SliderState};
 use gpui_kit::component::v_flex;
 use gpui_kit::*;
 use log::{info, warn};
-use loopcast_core::quic::{DEFAULT_RELAY_SERVER, MAX_DISPLAY_NAME_BYTES, MAX_ROOM_BYTES, format_relay_invite};
+use loopcast_core::quic::{DEFAULT_RELAY_SERVER, MAX_ROOM_BYTES, format_relay_invite};
 use loopcast_core::room::{ClientConfig, Command, Connection, Event, ParticipantInfo, RoomClient, RoomState, WatchEnd};
 use loopcast_core::settings::{
-    CloseAction, HotkeySettings, Settings, SettingsWriter, ShareAudio, VolumeSettings, dev_profile,
+    CloseAction, HotkeySettings, RecentRoom, Settings, SettingsWriter, ShareAudio, VolumeSettings, dev_profile,
 };
 use loopcast_core::share::ShareEnd;
 use loopcast_core::sources::CaptureTarget;
@@ -92,13 +92,12 @@ fn chat_in_view(window_foreground: bool, chat_visible: bool, fullscreen_stage: b
 
 fn should_notify_chat(
     enabled: bool,
+    target: Option<CaptureTarget>,
     is_local: bool,
     is_new: bool,
-    window_foreground: bool,
-    chat_visible: bool,
-    fullscreen_stage: bool,
+    in_view: bool,
 ) -> bool {
-    enabled && !is_local && is_new && !chat_in_view(window_foreground, chat_visible, fullscreen_stage)
+    enabled && !matches!(target, Some(CaptureTarget::Monitor(_))) && !is_local && is_new && !in_view
 }
 
 struct Watched {
@@ -159,13 +158,14 @@ pub struct LoopcastApp {
     editing_name: bool,
     relay_before_edit: Option<SharedString>,
     join_error: Option<SharedString>,
-    /// Remains set until Joined or Left, including failures before the first snapshot.
-    pending_join: bool,
+    /// Server requested at join time, retained until Joined or Left even if Settings changes.
+    pending_join: Option<String>,
 
     chat: Entity<ChatPanel>,
     watched: HashMap<String, Watched>,
     preview: Option<Preview>,
     share_source: Option<String>,
+    share_target: Option<CaptureTarget>,
     share_audio_target: Option<loopcast_core::audio::AudioTarget>,
     share_details: bool,
     /// Identity whose stream fills the stage.
@@ -420,11 +420,12 @@ impl LoopcastApp {
             editing_name: false,
             relay_before_edit: None,
             join_error: None,
-            pending_join: false,
+            pending_join: None,
             chat,
             watched: HashMap::new(),
             preview: None,
             share_source: None,
+            share_target: None,
             share_audio_target: None,
             share_details: false,
             focus: None,
@@ -790,14 +791,14 @@ impl LoopcastApp {
                 info!("joined room");
                 self.relay_secret.update(cx, |i, cx| i.set_value("", window, cx));
                 self.join_error = None;
-                if std::mem::take(&mut self.pending_join) {
-                    self.settings.remember_relay_room(&room);
+                if let Some(server) = self.pending_join.take() {
+                    self.settings.remember_relay_room(&server, &room);
                 }
                 self.save_settings(cx);
                 self.dev_after_join(window, cx);
             }
             Event::Left { error } => {
-                let pending = std::mem::take(&mut self.pending_join);
+                let pending = self.pending_join.take().is_some();
                 let error_is_password = pending && error.as_deref() == Some("房间密钥不匹配");
                 let retry = pending && error.as_deref().is_some_and(|e| !join::join_rejected(e));
                 if !retry {
@@ -810,6 +811,7 @@ impl LoopcastApp {
                 self.watched.clear();
                 self.preview = None;
                 self.share_source = None;
+                self.share_target = None;
                 self.share_audio_target = None;
                 self.share_details = false;
                 self.client.set_preview_max_size(None);
@@ -837,16 +839,15 @@ impl LoopcastApp {
                         .map_or_else(|| window.is_window_active(), is_window_foreground);
                 let chat_visible = self.chat.read(cx).visible;
                 let fullscreen_stage = window.is_fullscreen() && self.focus.is_some();
-                let reading =
-                    chat_in_view(window_foreground, chat_visible, fullscreen_stage) && !window.has_active_dialog(cx);
+                let in_view = chat_in_view(window_foreground, chat_visible, fullscreen_stage);
+                let reading = in_view && !window.has_active_dialog(cx);
                 let is_new = self.chat.update(cx, |c, cx| c.push(m, reading, cx));
                 if should_notify_chat(
                     self.settings.ui.chat_notifications,
+                    self.share_target,
                     is_local,
                     is_new,
-                    window_foreground,
-                    chat_visible,
-                    fullscreen_stage,
+                    in_view,
                 ) && let Some(notifications) = &self.notifications
                 {
                     let silent = !self.settings.ui.notification_sounds || self.state.deafened;
@@ -921,6 +922,7 @@ impl LoopcastApp {
             }
             Event::ShareStopped { reason } => {
                 self.share_source = None;
+                self.share_target = None;
                 self.share_audio_target = None;
                 self.share_details = false;
                 // No preview yet: the share never went live.
@@ -987,6 +989,10 @@ impl LoopcastApp {
     /// Toasts for changes the user did not cause: back online. (A watched
     /// stream ending is told by `WatchEnded`, which knows why.)
     fn on_state_transition(&mut self, old: &RoomState, window: &mut Window, cx: &mut Context<Self>) {
+        // A disconnect can reject StartShare before the client emits ShareStopped.
+        if self.state.connection != Connection::Connected && self.state.share.is_off() {
+            self.share_target = None;
+        }
         if matches!(old.connection, Connection::Reconnecting { .. }) && self.state.connection == Connection::Connected {
             window.push_notification(Notification::success("已重新连接"), cx);
         }
@@ -1363,7 +1369,7 @@ impl LoopcastApp {
     }
 
     fn is_joining(&self) -> bool {
-        self.pending_join || self.state.connection == Connection::Connecting
+        self.pending_join.is_some() || self.state.connection == Connection::Connecting
     }
 
     fn join(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1373,7 +1379,7 @@ impl LoopcastApp {
         let name = self.name_input.read(cx).value().trim().to_owned();
         let room = self.room_input.read(cx).value().trim().to_owned();
         let server = relay_server(&self.relay_input.read(cx).value());
-        let error = if let Some(error) = join::name_error(&name) {
+        let error = if let Some(error) = crate::settings_view::name_error(&name) {
             self.editing_name = true;
             Some((error, &self.name_input))
         } else if server.is_none() {
@@ -1394,10 +1400,10 @@ impl LoopcastApp {
             return;
         }
         self.settings.display_name.clone_from(&name);
-        self.pending_join = true;
         self.editing_name = false;
         self.relay_before_edit = None;
         let server = server.expect("validated relay server");
+        self.pending_join = Some(server.clone());
         join::set_server(&mut self.settings, &server);
         let command = Command::Join {
             server,
@@ -1425,11 +1431,16 @@ impl LoopcastApp {
         }
     }
 
-    fn join_recent(&mut self, room: String, double_click: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.room_input.read(cx).value().as_ref() != room {
+    fn join_recent(&mut self, entry: &RecentRoom, double_click: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let same_server = relay_server(&self.relay_input.read(cx).value()).as_deref() == Some(&entry.server);
+        if !same_server || self.room_input.read(cx).value().as_ref() != entry.room {
             self.relay_secret.update(cx, |i, cx| i.set_value("", window, cx));
-            self.room_input.update(cx, |i, cx| i.set_value(room, window, cx));
+            self.room_input
+                .update(cx, |i, cx| i.set_value(entry.room.clone(), window, cx));
         }
+        self.relay_input
+            .update(cx, |i, cx| i.set_value(entry.server.clone(), window, cx));
+        self.relay_before_edit = None;
         self.join_error = None;
         if double_click {
             self.join(window, cx);
@@ -1439,8 +1450,8 @@ impl LoopcastApp {
         cx.notify();
     }
 
-    fn forget_recent(&mut self, room: &str, cx: &mut Context<Self>) {
-        self.settings.recent_relay_rooms.retain(|r| r != room);
+    fn forget_recent(&mut self, entry: &RecentRoom, cx: &mut Context<Self>) {
+        self.settings.forget_relay_room(entry);
         self.save_settings(cx);
         cx.notify();
     }
@@ -1554,12 +1565,21 @@ impl LoopcastApp {
                 audio,
                 source_title,
             } => {
+                if this.client.state().connection != Connection::Connected {
+                    window.close_dialog(cx);
+                    window.push_notification(Notification::warning("连接恢复后请重新选择共享内容"), cx);
+                    return;
+                }
                 this.settings.share.preset = preset.clone();
                 match options.video.target {
                     CaptureTarget::Window(_) => this.settings.share.audio = *audio,
                     CaptureTarget::Monitor(_) => this.settings.share.screen_audio = *audio == ShareAudio::System,
                 }
                 this.save_settings(cx);
+                this.share_target = Some(options.video.target);
+                if matches!(options.video.target, CaptureTarget::Monitor(_)) {
+                    this.clear_chat_notifications();
+                }
                 this.share_source = Some(source_title.clone());
                 this.share_audio_target = options.audio;
                 this.client.send(Command::StartShare(options.clone()));
@@ -1615,12 +1635,11 @@ impl LoopcastApp {
                 .title("设置")
                 .w(px(640.))
                 .child(view.clone())
-                // Enter inside Settings never closes it (edits save as typed).
+                // Enter inside Settings never closes it (text fields handle Enter).
                 .on_ok(|_, _, _| false)
-                .on_close(move |_, _, cx| {
+                .on_close(move |_, window, cx| {
                     client.send(Command::SetMicTest(false));
-                    // Saves a text edit still waiting for its debounce.
-                    closing.update(cx, |v, cx| v.flush(cx));
+                    closing.update(cx, |v, cx| v.finish_edits(window, cx));
                 })
         });
     }
@@ -1901,7 +1920,7 @@ mod tests {
         app.ui.chat_open = true;
         app.ui.join_muted = true;
         app.volumes.insert("小明".into(), Default::default());
-        app.remember_relay_room("游戏");
+        app.remember_relay_room(super::DEFAULT_RELAY_SERVER, "游戏");
         // Edits in the dialog.
         dialog.share.audio = loopcast_core::settings::ShareAudio::None;
         dialog.share.gpu = Some("NVIDIA GeForce RTX 4070 Laptop GPU".into());
@@ -1916,7 +1935,7 @@ mod tests {
         assert_eq!(app.hotkeys.toggle_mute.as_deref(), Some("Ctrl+M"));
         assert_eq!(app.ui.close_action, super::CloseAction::Quit);
         assert!(!app.ui.chat_notifications);
-        assert_eq!(app.recent_relay_rooms, ["游戏"]);
+        assert_eq!(app.recent_relay_rooms[0].room, "游戏");
         assert_eq!(app.last_relay_room, "游戏");
         assert!(app.ui.chat_open && app.ui.join_muted);
         assert!(app.volumes.contains_key("小明"));
@@ -1944,18 +1963,20 @@ mod tests {
 
     #[test]
     fn chat_notification_policy() {
-        use super::should_notify_chat;
-        // Suppressed when disabled, local, or an edit of an existing message.
-        assert!(!should_notify_chat(false, false, true, false, false, false));
-        assert!(!should_notify_chat(true, true, true, false, false, false));
-        assert!(!should_notify_chat(true, false, false, false, false, false));
-        // Background/minimized/tray window always notifies.
-        assert!(should_notify_chat(true, false, true, false, false, false));
-        assert!(should_notify_chat(true, false, true, false, true, false));
-        // Foreground window notifies if chat panel is hidden or covered by fullscreen stage.
-        assert!(should_notify_chat(true, false, true, true, false, false));
-        assert!(should_notify_chat(true, false, true, true, true, true));
-        // Foreground window with chat panel actively visible suppresses redundant OS toast.
-        assert!(!should_notify_chat(true, false, true, true, true, false));
+        use super::{CaptureTarget, chat_in_view, should_notify_chat};
+        let incoming = |target| should_notify_chat(true, Some(target), false, true, false);
+        assert!(!incoming(CaptureTarget::Monitor(1)));
+        assert!(incoming(CaptureTarget::Window(1)));
+        assert!(!should_notify_chat(false, None, false, true, false));
+        assert!(!should_notify_chat(true, None, true, true, false));
+        assert!(!should_notify_chat(true, None, false, false, false));
+        let notify = |foreground, visible, fullscreen| {
+            should_notify_chat(true, None, false, true, chat_in_view(foreground, visible, fullscreen))
+        };
+        assert!(notify(false, false, false));
+        assert!(notify(false, true, false));
+        assert!(notify(true, false, false));
+        assert!(notify(true, true, true));
+        assert!(!notify(true, true, false));
     }
 }

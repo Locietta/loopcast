@@ -540,7 +540,7 @@ impl Render for SharePicker {
                     div()
                         .text_xs()
                         .text_color(t.warning)
-                        .child("整个屏幕上的窗口和弹窗都会被看到。"),
+                        .child("屏幕上的窗口和弹窗都会被看到。共享期间暂停 loopcast 聊天通知。"),
                 )
             })
             .child(

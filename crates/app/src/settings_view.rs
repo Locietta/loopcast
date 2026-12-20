@@ -1,6 +1,5 @@
 // Settings dialog: 语音 / 直播 / 快捷键 / 常规. Every change is emitted as a
-// full `Settings` copy; the app applies it live and persists it (text fields
-// after a short pause, on blur or when the dialog closes).
+// full `Settings` copy. Text stays local until Enter, blur or dialog close.
 
 use std::time::Duration;
 
@@ -31,8 +30,15 @@ pub enum SettingsEvent {
 
 impl EventEmitter<SettingsEvent> for SettingsView {}
 
-/// Typing pause after which a text field edit is saved.
-const TEXT_SAVE_DELAY: Duration = Duration::from_millis(400);
+pub(crate) fn name_error(name: &str) -> Option<&'static str> {
+    if name.trim().is_empty() {
+        Some("请填写昵称")
+    } else if name.trim().len() > loopcast_core::quic::MAX_DISPLAY_NAME_BYTES {
+        Some("昵称过长，请缩短")
+    } else {
+        None
+    }
+}
 
 const MODES: [(VoiceMode, &str); 2] = [
     (VoiceMode::VoiceActivity, "语音激活"),
@@ -233,8 +239,7 @@ pub struct SettingsView {
 
     server: Entity<InputState>,
     name: Entity<InputState>,
-    /// A text edit waiting for [`TEXT_SAVE_DELAY`] before it is saved.
-    save_timer: Option<Task<()>>,
+    edited: Vec<Entity<InputState>>,
 
     _subs: Vec<Subscription>,
     _devices: Task<()>,
@@ -454,53 +459,22 @@ impl SettingsView {
                 this.changed(true, cx);
             }),
         );
-        subs.push(cx.subscribe(&bitrate, |this, input, ev: &InputEvent, cx| match ev {
-            InputEvent::Change => {
-                if let Ok(value) = bitrate_value(&input.read(cx).value())
-                    && value != this.settings.share.bitrate_mbps
-                {
-                    this.settings.share.bitrate_mbps = value;
-                    this.text_changed(cx);
-                }
-                cx.notify();
-            }
-            InputEvent::Blur => this.flush(cx),
-            _ => {}
-        }));
-        subs.push(
-            cx.subscribe_in(&server, window, |this, input, ev: &InputEvent, window, cx| {
-                let raw = input.read(cx).value();
-                if matches!(ev, InputEvent::Change) {
-                    if let Ok(server) = server_value(&raw)
-                        && server != this.settings.relay_addr
-                    {
-                        this.settings.relay_addr = server;
-                        this.text_changed(cx);
+        for field in [&bitrate, &server, &name] {
+            subs.push(
+                cx.subscribe_in(field, window, |this, input, ev: &InputEvent, window, cx| match ev {
+                    InputEvent::Change => {
+                        if !this.edited.contains(input) {
+                            this.edited.push(input.clone());
+                        }
+                        cx.notify();
                     }
-                    cx.notify();
-                } else if matches!(ev, InputEvent::Blur | InputEvent::PressEnter { .. }) {
-                    if let Ok(server) = server_value(&raw)
-                        && server != raw.as_ref()
-                    {
-                        input.update(cx, |i, cx| i.set_value(server, window, cx));
+                    InputEvent::PressEnter { .. } | InputEvent::Blur => {
+                        this.finish_input(input, matches!(ev, InputEvent::Blur), window, cx);
                     }
-                    this.flush(cx);
-                }
-            }),
-        );
-        subs.push(cx.subscribe(&name, |this, input, ev: &InputEvent, cx| match ev {
-            InputEvent::Change => {
-                let raw = input.read(cx).value();
-                let name = raw.trim();
-                if !name.is_empty() && name != this.settings.display_name {
-                    this.settings.display_name = name.to_owned();
-                    this.text_changed(cx);
-                }
-                cx.notify();
-            }
-            InputEvent::Blur | InputEvent::PressEnter { .. } => this.flush(cx),
-            _ => {}
-        }));
+                    _ => {}
+                }),
+            );
+        }
         let capture_focus = cx.focus_handle();
         subs.push(cx.on_blur(&capture_focus, window, |this, _, cx| this.cancel_capture(cx)));
         subs.push(cx.observe_window_activation(window, |this, window, cx| {
@@ -538,7 +512,7 @@ impl SettingsView {
             capture_capslock: false,
             server,
             name,
-            save_timer: None,
+            edited: Vec::new(),
             _subs: subs,
             _devices: Self::load_devices(window, cx),
             _meter: Self::poll_meter(cx),
@@ -655,10 +629,6 @@ impl SettingsView {
     }
 
     fn changed(&mut self, persist: bool, cx: &mut Context<Self>) {
-        if persist {
-            // This save includes any pending text edit.
-            self.save_timer = None;
-        }
         cx.emit(SettingsEvent::Changed {
             settings: self.settings.clone(),
             persist,
@@ -666,23 +636,56 @@ impl SettingsView {
         cx.notify();
     }
 
-    /// A text field changed: applied now, saved once typing pauses.
-    fn text_changed(&mut self, cx: &mut Context<Self>) {
-        self.changed(false, cx);
-        self.save_timer = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(TEXT_SAVE_DELAY).await;
-            let _ = this.update(cx, |this, cx| {
-                if this.save_timer.take().is_some() {
-                    this.changed(true, cx);
-                }
-            });
-        }));
+    // Enter keeps invalid text visible for correction. Leaving the field restores
+    // the last committed value, never an intermediate valid prefix.
+    fn finish_input(&mut self, input: &Entity<InputState>, leaving: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.edited.contains(input) {
+            return;
+        }
+        let raw = input.read(cx).value();
+        let (valid, changed, display) = if input == &self.bitrate {
+            let value = bitrate_value(&raw);
+            let old = self.settings.share.bitrate_mbps;
+            self.settings.share.bitrate_mbps = value.unwrap_or(old);
+            let new = self.settings.share.bitrate_mbps;
+            (
+                value.is_ok(),
+                new != old,
+                new.map(|b| b.to_string()).unwrap_or_default(),
+            )
+        } else if input == &self.server {
+            let value = server_value(&raw);
+            let changed = value.as_ref().is_ok_and(|server| *server != self.settings.relay_addr);
+            let valid = value.is_ok();
+            if let Ok(server) = value {
+                self.settings.relay_addr = server;
+            }
+            (valid, changed, self.settings.relay_addr.clone())
+        } else {
+            let valid = name_error(&raw).is_none();
+            let changed = valid && raw.trim() != self.settings.display_name;
+            if changed {
+                self.settings.display_name = raw.trim().to_owned();
+            }
+            (valid, changed, self.settings.display_name.clone())
+        };
+        if !valid && !leaving {
+            return;
+        }
+        self.edited.retain(|field| field != input);
+        if display != raw.as_ref() {
+            input.update(cx, |i, cx| i.set_value(display, window, cx));
+        }
+        if changed {
+            self.changed(true, cx);
+        } else {
+            cx.notify();
+        }
     }
 
-    /// Saves a text edit that is still waiting for its typing pause.
-    pub fn flush(&mut self, cx: &mut Context<Self>) {
-        if self.save_timer.take().is_some() {
-            self.changed(true, cx);
+    pub fn finish_edits(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        for input in self.edited.clone() {
+            self.finish_input(&input, true, window, cx);
         }
     }
 
@@ -1154,8 +1157,8 @@ impl SettingsView {
                 cx,
             ))
             .child(Self::row("昵称", Input::new(&self.name), cx))
-            .when(self.name.read(cx).value().trim().is_empty(), |view| {
-                view.child(Self::row("", Self::error("请输入昵称", cx), cx))
+            .when_some(name_error(&self.name.read(cx).value()), |view, error| {
+                view.child(Self::row("", Self::error(error, cx), cx))
             })
             .child(Self::row("中继服务器", Input::new(&self.server), cx))
             .children(

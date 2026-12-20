@@ -53,7 +53,12 @@ fn run_simulated_window(join_only: bool) {
                 let mut settings = Settings::default();
                 settings.ui.join_muted = true;
                 settings.display_name = "小林".into();
-                settings.recent_relay_rooms = (0..6).map(|n| format!("最近的长房间名测试 {n}")).collect();
+                settings.recent_relay_rooms = (0..6)
+                    .map(|n| super::RecentRoom {
+                        server: settings.relay_addr.clone(),
+                        room: format!("最近的长房间名测试 {n}"),
+                    })
+                    .collect();
                 cx.new(|cx| LoopcastApp::new(client, events, settings, SettingsWriter::new(), None, w, cx))
             });
             cx.spawn(async move |cx| {
@@ -108,16 +113,26 @@ fn run_simulated_window(join_only: bool) {
                                 assert_eq!(a.relay_input.read(cx).value().as_ref(), addr);
                                 assert!(!a.is_joining() && !a.state.in_room());
                                 a.relay_secret.update(cx, |i, cx| i.set_value("test-only", w, cx));
-                                a.join_recent("另一个房间".into(), false, w, cx);
+                                let recent = |name: &str| super::RecentRoom {
+                                    server: "other.example.org".into(),
+                                    room: name.into(),
+                                };
+                                a.join_recent(&recent(&room), false, w, cx);
+                                assert_eq!(a.relay_input.read(cx).value().as_ref(), "other.example.org");
                                 assert!(a.relay_secret.read(cx).value().is_empty());
-                                a.join_recent("无需密码".into(), false, w, cx);
+                                a.relay_secret.update(cx, |i, cx| i.set_value("test-only", w, cx));
+                                a.join_recent(&recent(&room), false, w, cx);
+                                assert!(!a.relay_secret.read(cx).value().is_empty());
+                                a.join_recent(&recent("另一个房间"), false, w, cx);
+                                assert!(a.relay_secret.read(cx).value().is_empty());
+                                a.join_recent(&recent("无需密码"), false, w, cx);
                                 assert!(!a.is_joining());
-                                a.join_recent("另一个房间".into(), false, w, cx);
+                                a.join_recent(&recent("另一个房间"), false, w, cx);
                                 assert!(!a.is_joining());
                                 assert_eq!(a.room_input.read(cx).value().to_string(), "另一个房间");
                                 assert!(!serde_json::to_string(&a.settings).unwrap().contains("test-only"));
                                 assert!(!a.take_invite("loopcast://relay/example.org:7885/周末", w, cx));
-                                a.pending_join = true;
+                                a.pending_join = Some(addr.into());
                                 a.relay_secret.update(cx, |i, cx| i.set_value("test-only", w, cx));
                                 a.on_event(
                                     Event::Left {
@@ -134,7 +149,7 @@ fn run_simulated_window(join_only: bool) {
                         cx.background_executor().timer(Duration::from_millis(200)).await;
                         handle.update(cx, |_, w, cx| {
                             app.update(cx, |a, cx| {
-                                a.pending_join = true;
+                                a.pending_join = Some(addr.into());
                                 a.on_event(
                                     Event::Left {
                                         error: Some("房间密钥不匹配".into()),
@@ -311,10 +326,13 @@ fn run_simulated_window(join_only: bool) {
                     anyhow::ensure!(full, "fullscreen did not activate");
                     handle.update(cx, |_, w, cx| {
                         app.update(cx, |a, cx| {
+                            a.share_target = Some(super::CaptureTarget::Monitor(1));
                             a.on_event(Event::Chat(message(41)), w, cx);
                             assert_eq!(a.chat.read(cx).unread, 1);
                             a.on_event(Event::ShareStopped { reason: None }, w, cx);
-                            assert!(a.share_source.is_none() && a.share_audio_target.is_none());
+                            assert!(
+                                a.share_source.is_none() && a.share_audio_target.is_none() && a.share_target.is_none()
+                            );
                         })
                     })?;
                     cx.background_executor().timer(Duration::from_millis(500)).await;
