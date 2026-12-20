@@ -270,11 +270,14 @@ impl Room {
         let Some(streamer) = self.peers.get(&streamer_id) else {
             return;
         };
-        let count = self.watchers.get(&streamer_id).map_or(0, HashSet::len) as u32;
+        let mut viewer_ids: Vec<_> = self.watchers.get(&streamer_id).into_iter().flatten().copied().collect();
+        viewer_ids.sort_unstable();
+        let count = viewer_ids.len() as u32;
         let negotiated_codec = self.negotiated_codec(streamer_id);
         streamer.control(ServerMsg::WatchersChanged {
             share_id: streamer.snapshot.share_id,
             count,
+            viewer_ids,
             negotiated_codec,
         });
         if request_keyframe && count > 0 {
@@ -1276,7 +1279,7 @@ mod tests {
         let (_incompatible, mut bad_tx, mut bad_rx, _) = join_client(&server, "No decoder", vec![], vec![]).await;
         assert!(matches!(recv_ctrl(&mut host_rx).await, ServerMsg::PeerJoined(_)));
 
-        let (c_v1, mut v1_tx, mut v1_rx, _) = join_client(&server, "Viewer1", h264.clone(), all).await;
+        let (c_v1, mut v1_tx, mut v1_rx, v1_id) = join_client(&server, "Viewer1", h264.clone(), all).await;
         assert!(matches!(recv_ctrl(&mut host_rx).await, ServerMsg::PeerJoined(_)));
 
         let presence = |share_id| ClientMsg::Presence {
@@ -1330,6 +1333,7 @@ mod tests {
             ServerMsg::WatchersChanged {
                 share_id: 7,
                 count: 1,
+                viewer_ids: vec![v1_id],
                 negotiated_codec: Some(VideoCodec::Av1),
             }
         );
@@ -1342,7 +1346,7 @@ mod tests {
         assert_eq!(kf_req, ServerMsg::RequestKeyframe { share_id: 7 });
 
         // Viewer 2 joins (H.264 only) and does NOT watch yet.
-        let (c_v2, mut v2_tx, mut v2_rx, _) = join_client(&server, "Viewer2", h264.clone(), h264).await;
+        let (c_v2, mut v2_tx, mut v2_rx, v2_id) = join_client(&server, "Viewer2", h264.clone(), h264).await;
         assert!(matches!(recv_ctrl(&mut host_rx).await, ServerMsg::PeerJoined(_)));
 
         // 3. Broadcaster sends a v4 video keyframe with m=2 parity, intentionally
@@ -1449,6 +1453,7 @@ mod tests {
             ServerMsg::WatchersChanged {
                 share_id: 7,
                 count: 2,
+                viewer_ids: vec![v1_id.min(v2_id), v1_id.max(v2_id)],
                 negotiated_codec: Some(VideoCodec::H264),
             }
         );

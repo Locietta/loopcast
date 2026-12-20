@@ -254,6 +254,7 @@ fn fec_enabled_from_env() -> bool {
 
 struct ShareFeedbackState {
     watcher_count: AtomicU32,
+    viewer_ids: Mutex<Vec<u32>>,
     /// `0` = none, otherwise `VideoCodec as u8`.
     negotiated_codec: AtomicU32,
     keyframe_requested: AtomicBool,
@@ -267,6 +268,7 @@ impl Default for ShareFeedbackState {
     fn default() -> Self {
         Self {
             watcher_count: AtomicU32::new(0),
+            viewer_ids: Mutex::default(),
             negotiated_codec: AtomicU32::new(0),
             keyframe_requested: AtomicBool::new(false),
             target_bitrate_bps: AtomicU32::new(0),
@@ -412,6 +414,7 @@ impl Publication {
             if let Some(pub_state) = current.take() {
                 pub_state.queue.close();
                 pub_state.feedback.watcher_count.store(0, Ordering::Release);
+                pub_state.feedback.viewer_ids.lock().clear();
                 pub_state.feedback.negotiated_codec.store(0, Ordering::Release);
                 pub_state.feedback.keyframe_requested.store(false, Ordering::Release);
                 pub_state.feedback.target_bitrate_bps.store(0, Ordering::Release);
@@ -979,9 +982,11 @@ impl QuicSession {
                                 ServerMsg::WatchersChanged {
                                     share_id,
                                     count,
+                                    viewer_ids,
                                     negotiated_codec,
                                 } => {
                                     publication.with_feedback(share_id, |feedback| {
+                                        *feedback.viewer_ids.lock() = viewer_ids;
                                         feedback.watcher_count.store(count, Ordering::Relaxed);
                                         feedback
                                             .negotiated_codec
@@ -1439,9 +1444,10 @@ impl QuicSession {
         self.publication.share_id.load(Ordering::Acquire)
     }
 
-    pub(crate) fn watcher_count(&self) -> Option<u32> {
-        self.publication
-            .with_feedback(self.share_id(), |f| f.watcher_count.load(Ordering::Acquire))
+    pub(crate) fn viewers(&self) -> Option<(u32, Vec<u32>)> {
+        self.publication.with_feedback(self.share_id(), |f| {
+            (f.watcher_count.load(Ordering::Acquire), f.viewer_ids.lock().clone())
+        })
     }
 
     pub(crate) fn clear_share(&self) {
@@ -1492,6 +1498,9 @@ impl QuicSession {
                 share_id,
                 disarmed: false,
             };
+            // Switching may wait for the old encoder. A stop or disconnect
+            // during that wait must not open the new capture devices.
+            ensure!(publication.with_feedback(share_id, |_| ()).is_some(), "共享已取消");
             let (video, audio) = tokio::task::spawn_blocking(move || -> Result<_> {
                 let sink = QuicVideoSink {
                     queue: worker_queue,
@@ -1926,11 +1935,13 @@ mod tests {
             Arc::new(Mutex::new(HopFecState::new(true))),
             nack_tx,
         );
+        first.viewer_ids.lock().extend([2, 3, 4]);
         first.watcher_count.store(3, Ordering::Release);
         first.uplink_target_bps.store(40_000, Ordering::Release);
         first.keyframe_requested.store(true, Ordering::Release);
         publication.end(old);
         assert!(queue.closed.load(Ordering::Acquire));
+        assert!(first.viewer_ids.lock().is_empty());
         assert_eq!(first.watcher_count.load(Ordering::Acquire), 0);
         assert_eq!(first.uplink_target_bps.load(Ordering::Acquire), 0);
         assert!(!first.keyframe_requested.load(Ordering::Acquire));
@@ -1944,6 +1955,8 @@ mod tests {
         publication.end(old);
         assert!(publication.with_feedback(old, |_| ()).is_none());
         assert!(publication.with_feedback(new, |_| ()).is_some());
+        publication.end(new);
+        assert!(publication.with_feedback(new, |_| ()).is_none());
     }
 
     #[test]

@@ -186,6 +186,7 @@ async fn check(server: &str, room: &str, pin: Option<&str>) -> Result<()> {
         share_id: 1,
         count: 1,
         negotiated_codec: Some(codec),
+        ..
     } = host
         .next_matching(
             |m| {
@@ -195,6 +196,7 @@ async fn check(server: &str, room: &str, pin: Option<&str>) -> Result<()> {
                         share_id: 1,
                         count: 1,
                         negotiated_codec: Some(_),
+                        ..
                     }
                 )
             },

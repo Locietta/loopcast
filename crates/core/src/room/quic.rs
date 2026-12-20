@@ -338,15 +338,29 @@ impl Actor {
         }
     }
 
-    pub(super) fn start_share(&mut self, opts: ShareOptions) {
-        if !matches!(self.share, Share::Off) {
-            return;
+    pub(super) fn start_share(&mut self, opts: ShareOptions, replacing: Option<u64>) {
+        match (&self.share, replacing) {
+            (Share::Off, None) => {}
+            (Share::Live(old), Some(id)) if old.share_id() == id => {}
+            _ => return,
         }
         let Some(quic) = self.quic.as_ref().filter(|_| self.connection == Connection::Connected) else {
             self.emit(Event::Error("尚未连接到房间".into()));
             return;
         };
-        self.share = Share::Starting(self.rt.spawn(quic.start_share(opts, self.preview_control.clone())));
+        // Allocate a fresh publication and detach the previous feedback before
+        // releasing the old encoder. Never inherit subscriptions or audio.
+        let start = quic.start_share(opts, self.preview_control.clone());
+        let previous = std::mem::replace(&mut self.share, Share::Off);
+        self.share = Share::Starting(self.rt.spawn(async move {
+            if let Share::Live(old) = previous {
+                old.stop().await?;
+            }
+            start.await
+        }));
+        if replacing.is_some() {
+            self.refresh_quic();
+        }
         self.dirty = true;
     }
 

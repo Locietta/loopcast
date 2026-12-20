@@ -1299,6 +1299,19 @@ impl SettingsView {
                     })),
                 cx,
             ))
+            .when(ui.close_action == CloseAction::Quit, |d| {
+                d.child(Self::row(
+                    "直播时关闭窗口",
+                    Self::switch(
+                        "confirm-live-exit",
+                        "退出前确认结束直播",
+                        ui.confirm_live_exit,
+                        cx,
+                        |s, v| s.ui.confirm_live_exit = v,
+                    ),
+                    cx,
+                ))
+            })
             .child(Self::row(
                 "提示音",
                 Self::switch(

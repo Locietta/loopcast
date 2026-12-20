@@ -187,6 +187,7 @@ pub struct UiSettings {
     pub join_muted: bool,
     /// Main window close behavior while in a room.
     pub close_action: CloseAction,
+    pub confirm_live_exit: bool,
     pub notification_sounds: bool,
     /// Show a Windows toast notification for incoming room chat messages.
     pub chat_notifications: bool,
@@ -199,6 +200,7 @@ impl Default for UiSettings {
             chat_open: false,
             join_muted: false,
             close_action: CloseAction::Ask,
+            confirm_live_exit: true,
             notification_sounds: true,
             chat_notifications: true,
             auto_update: true,

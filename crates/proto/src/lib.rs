@@ -267,6 +267,9 @@ pub enum ServerMsg {
         #[serde(default)]
         share_id: u64,
         count: u32,
+        /// Only sent to the broadcaster. Older relays supply just the count.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        viewer_ids: Vec<u32>,
         #[serde(default)]
         negotiated_codec: Option<VideoCodec>,
     },
@@ -579,6 +582,12 @@ mod tests {
         let legacy = r#"{"peer_id":1,"display_name":"小林","mic":true,"muted":false,"deafened":false,"sharing":false,"stream_audio":false}"#;
         let decoded: PeerSnapshot = serde_json::from_str(legacy).unwrap();
         assert_eq!(decoded.network_stats(), None);
+    }
+
+    #[test]
+    fn old_relays_can_omit_viewer_ids() {
+        let msg: ServerMsg = serde_json::from_str(r#"{"type":"watchers_changed","share_id":7,"count":2}"#).unwrap();
+        assert!(matches!(msg, ServerMsg::WatchersChanged {count: 2, viewer_ids, ..} if viewer_ids.is_empty()));
     }
 
     #[test]

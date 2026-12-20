@@ -191,6 +191,8 @@ fn run_simulated_window(join_only: bool) {
                                     },
                                 ],
                                 watchers: 2,
+                                live_share_id: Some(7),
+                                viewer_names: vec!["小周".into(), "小李".into()],
                                 share: ShareState::Live {
                                     info: VideoInfo {
                                         width: 640,

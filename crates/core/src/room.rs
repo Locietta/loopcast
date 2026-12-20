@@ -70,6 +70,10 @@ pub enum Command {
     SetDeafened(bool),
     ToggleDeafen,
     StartShare(ShareOptions),
+    SwitchShare {
+        share_id: u64,
+        options: ShareOptions,
+    },
     StopShare,
     /// Subscribe to a participant's screen share (video + its audio).
     Watch(String),
@@ -254,6 +258,8 @@ pub struct RoomState {
     pub relay_cert_sha256: Option<String>,
     /// Active viewer count reported by `loopcast-relay` while sharing.
     pub watchers: u32,
+    pub viewer_names: Vec<String>,
+    pub live_share_id: Option<u64>,
     pub connection: Connection,
     pub room: String,
     pub local_identity: String,
@@ -632,13 +638,21 @@ impl Actor {
                 stats: self.share_stats.clone(),
             },
         };
+        let live_share_id = match &self.share {
+            Share::Live(s) => Some(s.share_id()),
+            _ => None,
+        };
+        let (watchers, ids) = self.quic.as_ref().and_then(QuicSession::viewers).unwrap_or_default();
+        let viewer_names = ids
+            .iter()
+            .filter_map(|id| self.participants.get(&id.to_string()))
+            .map(|p| p.name.clone())
+            .collect();
         let state = RoomState {
             relay_server: self.target.as_ref().map(|t| t.server.clone()),
-            watchers: self
-                .quic
-                .as_ref()
-                .and_then(QuicSession::watcher_count)
-                .unwrap_or_default(),
+            live_share_id,
+            watchers,
+            viewer_names,
             degraded: matches!(&share, ShareState::Live {stats, ..} if stats.degraded),
             relay_cert_sha256: self.quic_cert_sha256.clone(),
             connection: self.connection,
@@ -738,7 +752,8 @@ impl Actor {
             Command::ToggleMute => self.set_local(self.local.set_muted(!self.local.mic_muted())),
             Command::SetDeafened(d) => self.set_local(self.local.set_deafened(d)),
             Command::ToggleDeafen => self.set_local(self.local.set_deafened(!self.local.deafened)),
-            Command::StartShare(opts) => self.start_share(opts),
+            Command::StartShare(opts) => self.start_share(opts, None),
+            Command::SwitchShare { share_id, options } => self.start_share(options, Some(share_id)),
             Command::StopShare => self.stop_share(None),
             Command::Watch(identity) => self.watch(&identity),
             Command::Unwatch(identity) => self.unwatch(&identity, true, WatchEnd::Unwatched),

@@ -247,7 +247,8 @@ impl LoopcastApp {
                 };
                 let toggle = app.downgrade();
                 let settings = app.downgrade();
-                v_flex()
+                let switch = app.downgrade();
+                let body = v_flex()
                     .w(px(316.))
                     .gap_2()
                     .text_sm()
@@ -269,7 +270,26 @@ impl LoopcastApp {
                                 .child(title),
                         )
                     })
+                    .when(!state.viewer_names.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .id("viewer-list")
+                                .max_h(px(64.))
+                                .overflow_y_scroll()
+                                .child(row("正在观看", state.viewer_names.join("、"))),
+                        )
+                    })
                     .child(row("设备声音", audio.to_owned()))
+                    .child(
+                        Button::new("switch-share")
+                            .small()
+                            .label("切换共享内容")
+                            .tooltip("确认后结束当前共享，观众需重新点击观看")
+                            .on_click(cx.listener(move |popover, _, window, cx| {
+                                popover.dismiss(window, cx);
+                                let _ = switch.update(cx, |this, cx| this.open_share_picker(window, cx));
+                            })),
+                    )
                     .when(state.degraded, |d| {
                         d.child(
                             div()
@@ -352,7 +372,14 @@ impl LoopcastApp {
                                 let _ = settings
                                     .update(cx, |this, cx| this.open_settings_tab(SettingsTab::Share, window, cx));
                             })),
-                    )
+                    );
+                div().child(
+                    div()
+                        .id("share-status-scroll")
+                        .max_h(px(410.))
+                        .overflow_y_scroll()
+                        .child(body),
+                )
             })
     }
 

@@ -73,6 +73,7 @@ pub struct SharePicker {
     grid_scroll: ScrollHandle,
     focus: FocusHandle,
     focus_on_open: bool,
+    switching: bool,
     scanning: bool,
     loading: bool,
     generation: u64,
@@ -99,14 +100,16 @@ fn grid_destination(key: &str, current: Option<usize>, count: usize, cols: usize
 }
 
 impl SharePicker {
-    pub fn new(settings: ShareSettings, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(settings: ShareSettings, switching: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let gpu = settings.gpu.clone();
-        Self::with_scanner(
+        let mut picker = Self::with_scanner(
             settings,
             Arc::new(move |generation, tx| enumerate(generation, tx, gpu.as_deref())),
             window,
             cx,
-        )
+        );
+        picker.switching = switching;
+        picker
     }
 
     fn with_scanner(
@@ -158,6 +161,7 @@ impl SharePicker {
             grid_scroll: ScrollHandle::new(),
             focus: cx.focus_handle().tab_stop(true),
             focus_on_open: true,
+            switching: false,
             scanning: true,
             loading: false,
             generation: 0,
@@ -469,12 +473,11 @@ impl Render for SharePicker {
                                 cx.notify();
                             })),
                     )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(t.muted_foreground)
-                            .child("方向键选择 · Enter 共享"),
-                    )
+                    .child(div().text_xs().text_color(t.muted_foreground).child(if self.switching {
+                        "方向键选择 · Enter 切换"
+                    } else {
+                        "方向键选择 · Enter 共享"
+                    }))
                     .child(
                         Button::new("refresh")
                             .ghost()
@@ -585,10 +588,11 @@ impl Render for SharePicker {
                         Button::new("go-live")
                             .primary()
                             .icon(Lucide::ScreenShare)
-                            .label(if screens {
-                                "共享整个屏幕"
-                            } else {
-                                "共享此窗口"
+                            .label(match (self.switching, screens) {
+                                (true, true) => "切换到整个屏幕",
+                                (true, false) => "切换到此窗口",
+                                (false, true) => "共享整个屏幕",
+                                (false, false) => "共享此窗口",
                             })
                             .disabled(source.is_none())
                             .on_click(cx.listener(|this, _, _, cx| this.try_start(cx))),

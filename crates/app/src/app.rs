@@ -101,6 +101,13 @@ fn restore_recent(settings: &mut Settings, entry: RecentRoom, index: usize, rest
     rooms.truncate(10);
 }
 
+fn picker_still_current(state: &RoomState, replacing: Option<u64>) -> bool {
+    match replacing {
+        Some(id) => state.live_share_id == Some(id),
+        None => state.share.is_off(),
+    }
+}
+
 fn chat_in_view(window_foreground: bool, chat_visible: bool, fullscreen_stage: bool) -> bool {
     window_foreground && chat_visible && !fullscreen_stage
 }
@@ -181,6 +188,7 @@ pub struct LoopcastApp {
     preview: Option<Preview>,
     share_source: Option<String>,
     share_target: Option<CaptureTarget>,
+    switching_from_screen: bool,
     share_audio_target: Option<loopcast_core::audio::AudioTarget>,
     share_details: bool,
     /// Identity whose stream fills the stage.
@@ -441,6 +449,7 @@ impl LoopcastApp {
             preview: None,
             share_source: None,
             share_target: None,
+            switching_from_screen: false,
             share_audio_target: None,
             share_details: false,
             focus: None,
@@ -827,6 +836,7 @@ impl LoopcastApp {
                 self.preview = None;
                 self.share_source = None;
                 self.share_target = None;
+                self.switching_from_screen = false;
                 self.share_audio_target = None;
                 self.share_details = false;
                 self.client.set_preview_max_size(None);
@@ -858,7 +868,7 @@ impl LoopcastApp {
                 let reading = in_view && !window.has_active_dialog(cx);
                 let is_new = self.chat.update(cx, |c, cx| c.push(m, reading, cx));
                 if should_notify_chat(
-                    self.settings.ui.chat_notifications,
+                    self.settings.ui.chat_notifications && !self.switching_from_screen,
                     self.share_target,
                     is_local,
                     is_new,
@@ -932,37 +942,12 @@ impl LoopcastApp {
                 }
             }
             Event::ShareStarted { preview, .. } => {
+                self.switching_from_screen = false;
                 let view = Self::stage_video(preview, window, cx);
                 self.preview = Some(Preview { view, max_size: None });
             }
             Event::ShareStopped { reason } => {
-                self.share_source = None;
-                self.share_target = None;
-                self.share_audio_target = None;
-                self.share_details = false;
-                // No preview yet: the share never went live.
-                let was_live = self.preview.take().is_some();
-                self.client.set_preview_max_size(None);
-                let local_identity = self.state.local_identity.clone();
-                // Stopped by us: close the preview pop-out; otherwise let it
-                // say "直播已结束" for a moment.
-                if reason.is_some() {
-                    self.end_popout(&local_identity, cx);
-                } else {
-                    self.close_popout(&local_identity, cx);
-                }
-                // Remove after `close_popout` so closing a pop-out that had
-                // stats enabled cannot re-insert `local_identity` for the next share.
-                self.stream_stats.remove(&local_identity);
-                if self.hovered_stream.as_deref() == Some(local_identity.as_str()) {
-                    self.hovered_stream = None;
-                }
-                if self.over_stream_controls.as_deref() == Some(local_identity.as_str()) {
-                    self.over_stream_controls = None;
-                }
-                if self.focus.as_deref() == Some(local_identity.as_str()) {
-                    self.focus = None;
-                }
+                let was_live = self.clear_local_preview(reason.is_some(), cx);
                 let note = match reason {
                     Some(ShareEnd::SourceClosed) => Some(Notification::info("被共享的窗口已关闭，直播已停止")),
                     Some(ShareEnd::Error(e)) if was_live => Some(Notification::error(format!("直播已停止：{e}"))),
@@ -1007,6 +992,7 @@ impl LoopcastApp {
         // A disconnect can reject StartShare before the client emits ShareStopped.
         if self.state.connection != Connection::Connected && self.state.share.is_off() {
             self.share_target = None;
+            self.switching_from_screen = false;
         }
         if matches!(old.connection, Connection::Reconnecting { .. }) && self.state.connection == Connection::Connected {
             window.push_notification(Notification::success("已重新连接"), cx);
@@ -1191,6 +1177,16 @@ impl LoopcastApp {
                 self.hide_to_tray(hwnd, cx);
             } else {
                 self.show_close_prompt(window, cx);
+            }
+            return false;
+        }
+        if !self.quitting && self.settings.ui.confirm_live_exit && !self.client.state().share.is_off() {
+            if !self.close_prompt_open {
+                self.close_prompt_open = true;
+                let app = cx.entity().downgrade();
+                window.defer(cx, move |window, cx| {
+                    let _ = app.update(cx, |this, cx| this.confirm_leave(true, window, cx));
+                });
             }
             return false;
         }
@@ -1566,7 +1562,13 @@ impl LoopcastApp {
         };
         window.open_alert_dialog(cx, move |alert, _, _| {
             let app = app.clone();
+            let closed = app.clone();
             alert
+                .on_close(move |_, _, cx| {
+                    if quit {
+                        let _ = closed.update(cx, |this, _| this.close_prompt_open = false);
+                    }
+                })
                 .title(title)
                 .description(description)
                 .width(px(400.))
@@ -1587,17 +1589,56 @@ impl LoopcastApp {
         });
     }
 
+    fn clear_local_preview(&mut self, ended: bool, cx: &mut Context<Self>) -> bool {
+        self.share_source = None;
+        self.share_target = None;
+        self.switching_from_screen = false;
+        self.share_audio_target = None;
+        self.share_details = false;
+        // No preview yet: the share never went live.
+        let was_live = self.preview.take().is_some();
+        self.client.set_preview_max_size(None);
+        let local_identity = self.state.local_identity.clone();
+        // Stopped by us: close the preview pop-out; otherwise let it
+        // say "直播已结束" for a moment.
+        if ended {
+            self.end_popout(&local_identity, cx);
+        } else {
+            self.close_popout(&local_identity, cx);
+        }
+        // Remove after `close_popout` so closing a pop-out that had
+        // stats enabled cannot re-insert `local_identity` for the next share.
+        self.stream_stats.remove(&local_identity);
+        if self.hovered_stream.as_deref() == Some(local_identity.as_str()) {
+            self.hovered_stream = None;
+        }
+        if self.over_stream_controls.as_deref() == Some(local_identity.as_str()) {
+            self.over_stream_controls = None;
+        }
+        if self.focus.as_deref() == Some(local_identity.as_str()) {
+            self.focus = None;
+        }
+        was_live
+    }
+
     fn open_share_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let replacing = self.state.live_share_id;
         let share = self.settings.share.clone();
-        let picker = cx.new(|cx| SharePicker::new(share, window, cx));
-        cx.subscribe_in(&picker, window, |this, _, ev: &PickerEvent, window, cx| match ev {
+        let picker = cx.new(|cx| SharePicker::new(share, replacing.is_some(), window, cx));
+        cx.subscribe_in(&picker, window, move |this, _, ev: &PickerEvent, window, cx| match ev {
             PickerEvent::Start {
                 options,
                 preset,
                 audio,
                 source_title,
             } => {
-                if this.client.state().connection != Connection::Connected {
+                let current = this.client.state();
+                if !picker_still_current(&current, replacing) {
+                    window.close_dialog(cx);
+                    window.push_notification(Notification::warning("直播状态已变化，请重新选择共享内容"), cx);
+                    return;
+                }
+                if current.connection != Connection::Connected {
                     window.close_dialog(cx);
                     window.push_notification(Notification::warning("连接恢复后请重新选择共享内容"), cx);
                     return;
@@ -1608,13 +1649,24 @@ impl LoopcastApp {
                     CaptureTarget::Monitor(_) => this.settings.share.screen_audio = *audio == ShareAudio::System,
                 }
                 this.save_settings(cx);
+                let command = if let Some(share_id) = replacing {
+                    let screen = matches!(this.share_target, Some(CaptureTarget::Monitor(_)));
+                    this.clear_local_preview(false, cx);
+                    this.switching_from_screen = screen;
+                    Command::SwitchShare {
+                        share_id,
+                        options: options.clone(),
+                    }
+                } else {
+                    Command::StartShare(options.clone())
+                };
                 this.share_target = Some(options.video.target);
                 if matches!(options.video.target, CaptureTarget::Monitor(_)) {
                     this.clear_chat_notifications();
                 }
                 this.share_source = Some(source_title.clone());
                 this.share_audio_target = options.audio;
-                this.client.send(Command::StartShare(options.clone()));
+                this.client.send(command);
                 window.close_dialog(cx);
             }
         })
@@ -1622,7 +1674,11 @@ impl LoopcastApp {
         window.open_dialog(cx, move |dialog, _, _| {
             let images = picker.clone();
             dialog
-                .title("共享屏幕")
+                .title(if replacing.is_some() {
+                    "切换共享内容 · 确认后观众需重新观看"
+                } else {
+                    "共享屏幕"
+                })
                 .w(px(780.))
                 .child(picker.clone())
                 // Enter on a source (the picker handles that itself and
@@ -1918,6 +1974,7 @@ fn take_dialog_fields(to: &mut Settings, from: &Settings) {
     to.share.clone_from(&from.share);
     to.hotkeys.clone_from(&from.hotkeys);
     to.ui.close_action = from.ui.close_action;
+    to.ui.confirm_live_exit = from.ui.confirm_live_exit;
     to.ui.notification_sounds = from.ui.notification_sounds;
     to.ui.chat_notifications = from.ui.chat_notifications;
     to.ui.auto_update = from.ui.auto_update;
@@ -1959,6 +2016,8 @@ mod tests {
         dialog.display_name = "新名字".into();
         dialog.audio.noise_suppression = false;
         dialog.hotkeys.toggle_mute = Some("Ctrl+M".into());
+        assert!(dialog.ui.confirm_live_exit);
+        dialog.ui.confirm_live_exit = false;
         dialog.ui.close_action = super::CloseAction::Quit;
         dialog.ui.chat_notifications = false;
         take_dialog_fields(&mut app, &dialog);
@@ -1966,6 +2025,7 @@ mod tests {
         assert!(!app.audio.noise_suppression);
         assert_eq!(app.hotkeys.toggle_mute.as_deref(), Some("Ctrl+M"));
         assert_eq!(app.ui.close_action, super::CloseAction::Quit);
+        assert!(!app.ui.confirm_live_exit);
         assert!(!app.ui.chat_notifications);
         assert_eq!(app.recent_relay_rooms[0].room, "游戏");
         assert_eq!(app.last_relay_room, "游戏");
@@ -1991,6 +2051,18 @@ mod tests {
             assert_eq!(stage_presentation(id, Some(id), false, false, false), Hidden);
             assert_eq!(stage_presentation(id, None, true, false, false), PoppedOut);
         }
+    }
+
+    #[test]
+    fn stale_picker_cannot_restart_or_replace_a_different_stream() {
+        let mut state = super::RoomState::default();
+        assert!(super::picker_still_current(&state, None));
+        assert!(!super::picker_still_current(&state, Some(7)));
+        state.share = loopcast_core::room::ShareState::Starting;
+        assert!(!super::picker_still_current(&state, None));
+        state.live_share_id = Some(8);
+        assert!(!super::picker_still_current(&state, Some(7)));
+        assert!(super::picker_still_current(&state, Some(8)));
     }
 
     #[test]

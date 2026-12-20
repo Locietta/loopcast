@@ -196,6 +196,7 @@ mod share_picker {
         });
         let view = cx.new(|cx| {
             let mut picker = SharePicker::with_scanner(ShareSettings::default(), scan, window, cx);
+            picker.switching = std::env::args().any(|arg| arg == "switch");
             assert_eq!(picker.tab, 0);
             assert_eq!(picker.selected, [None, None]);
             if matches!(scene, "screens" | "selected-screen") {
@@ -328,6 +329,17 @@ fn main() {
                             );
                         })
                         .unwrap();
+                }
+                if std::env::args().any(|arg| arg == "cancel-switch") {
+                    handle
+                        .update(cx, |_, w, cx| w.dispatch_action(Box::new(Cancel), cx))
+                        .unwrap();
+                    cx.background_executor().timer(Duration::from_millis(300)).await;
+                    handle.update(cx, |_, w, cx| assert!(!w.has_active_dialog(cx))).unwrap();
+                    assert_eq!(starts.unwrap().get(), 0);
+                    eprintln!("switch cancelled without starting a share");
+                    cx.update(|cx| cx.quit());
+                    return;
                 }
                 // Dispatch the same application actions as the dialog bindings, without OS input.
                 handle
