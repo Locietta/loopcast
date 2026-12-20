@@ -105,7 +105,7 @@ impl VoiceSettings {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ShareAudio {
-    /// The shared window's process tree (monitor shares fall back to system).
+    /// The shared window's process tree.
     App,
     /// Everything except loopcast itself.
     System,
@@ -122,6 +122,8 @@ pub struct ShareSettings {
     pub bitrate_mbps: Option<f32>,
     pub cursor: bool,
     pub audio: ShareAudio,
+    /// Only explicit opt-in enables system playback for monitor shares.
+    pub screen_audio: bool,
     /// Preferred DXGI hardware adapter key (see [`crate::gpu::adapter_key`]);
     /// `None` selects automatically.
     pub gpu: Option<String>,
@@ -134,6 +136,7 @@ impl Default for ShareSettings {
             bitrate_mbps: None,
             cursor: true,
             audio: ShareAudio::App,
+            screen_audio: false,
             gpu: None,
         }
     }
@@ -451,6 +454,17 @@ impl WriterInner {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn screen_audio_is_independent_of_window_audio() {
+        for mode in ["app", "system", "none"] {
+            let mut settings = Settings::parse(&format!("[share]\naudio = '{mode}'")).unwrap();
+            assert!(!settings.share.screen_audio);
+            settings.share.screen_audio = true;
+            let saved = toml::to_string(&settings).unwrap();
+            assert_eq!(Settings::parse(&saved).unwrap().share, settings.share);
+        }
+    }
+
     #[test]
     fn close_action_requires_an_explicit_preference() {
         let old = Settings::parse("[ui]\nclose_to_tray = true\ntray_notice_shown = true").unwrap();

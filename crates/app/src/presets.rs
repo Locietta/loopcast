@@ -137,13 +137,13 @@ pub struct PickedSource {
 
 /// Loopback target: "system" always excludes our own process tree so other
 /// people's voices (played by loopcast) are not sent back; "app" captures the
-/// window's process tree and falls back to system for monitors.
+/// window's process tree only.
 pub fn audio_target(choice: ShareAudio, source: &PickedSource, own_pid: u32) -> Option<AudioTarget> {
     match choice {
         ShareAudio::None => None,
         ShareAudio::System => Some(AudioTarget::ExcludeTree(own_pid)),
         ShareAudio::App => match source.target {
-            CaptureTarget::Monitor(_) => Some(AudioTarget::ExcludeTree(own_pid)),
+            CaptureTarget::Monitor(_) => None,
             // Never widen an app-only selection to the whole desktop.
             CaptureTarget::Window(_) => source
                 .pid
@@ -198,8 +198,9 @@ mod tests {
             audio_target(ShareAudio::App, &window, 7),
             Some(AudioTarget::IncludeTree(42))
         );
+        assert_eq!(audio_target(ShareAudio::App, &monitor, 7), None);
         assert_eq!(
-            audio_target(ShareAudio::App, &monitor, 7),
+            audio_target(ShareAudio::System, &monitor, 7),
             Some(AudioTarget::ExcludeTree(7))
         );
         assert_eq!(

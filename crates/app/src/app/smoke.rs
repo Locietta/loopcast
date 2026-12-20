@@ -75,7 +75,11 @@ fn run_simulated_window(join_only: bool) {
                                 assert_eq!(a.room_input.read(cx).value().to_string(), room);
                                 assert!(!a.is_joining() && !a.state.in_room());
                                 a.relay_secret.update(cx, |i, cx| i.set_value("test-only", w, cx));
-                                a.join_recent("另一个房间".into(), w, cx);
+                                a.join_recent("另一个房间".into(), false, w, cx);
+                                assert!(a.relay_secret.read(cx).value().is_empty());
+                                a.join_recent("无需密码".into(), false, w, cx);
+                                assert!(!a.is_joining());
+                                a.join_recent("另一个房间".into(), false, w, cx);
                                 assert!(!a.is_joining());
                                 assert_eq!(a.room_input.read(cx).value().to_string(), "另一个房间");
                                 assert!(!serde_json::to_string(&a.settings).unwrap().contains("test-only"));

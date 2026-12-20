@@ -964,7 +964,18 @@ impl SettingsView {
                 )),
                 GpuControl::Select => Some(Self::row("GPU", Select::new(&self.gpu_select), cx)),
             })
-            .child(Self::row("默认共享声音", Select::new(&self.share_audio), cx))
+            .child(Self::row("共享窗口时的声音", Select::new(&self.share_audio), cx))
+            .child(Self::row(
+                "共享屏幕时的声音",
+                Self::switch(
+                    "screen-audio",
+                    "共享系统声音（含通知音）",
+                    self.settings.share.screen_audio,
+                    cx,
+                    |s, enabled| s.share.screen_audio = enabled,
+                ),
+                cx,
+            ))
             .child(Self::row(
                 "鼠标指针",
                 Self::switch("cursor", "直播画面中显示鼠标", cursor, cx, |s, v| {

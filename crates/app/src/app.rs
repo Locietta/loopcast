@@ -36,8 +36,11 @@ use gpui_kit::*;
 use log::{info, warn};
 use loopcast_core::quic::{DEFAULT_RELAY_SERVER, MAX_DISPLAY_NAME_BYTES, MAX_ROOM_BYTES, format_relay_invite};
 use loopcast_core::room::{ClientConfig, Command, Connection, Event, ParticipantInfo, RoomClient, RoomState, WatchEnd};
-use loopcast_core::settings::{CloseAction, HotkeySettings, Settings, SettingsWriter, VolumeSettings, dev_profile};
+use loopcast_core::settings::{
+    CloseAction, HotkeySettings, Settings, SettingsWriter, ShareAudio, VolumeSettings, dev_profile,
+};
 use loopcast_core::share::ShareEnd;
+use loopcast_core::sources::CaptureTarget;
 use loopcast_core::view::{FrameMailbox, RemoteVideo};
 use tokio::sync::mpsc::UnboundedReceiver;
 
@@ -1013,7 +1016,7 @@ impl LoopcastApp {
         }
         match dev_env("LOOPCAST_DEV_DIALOG").as_deref() {
             Some("tray") => self.show_close_prompt(window, cx),
-            Some("leave") => self.confirm_leave(window, cx),
+            Some("leave") => self.confirm_leave(false, window, cx),
             _ => {}
         }
     }
@@ -1053,6 +1056,11 @@ impl LoopcastApp {
             TrayEvent::ShowWindow => self.show_window(window, cx),
             TrayEvent::ToggleMute => self.client.send(Command::ToggleMute),
             TrayEvent::ToggleDeafen => self.client.send(Command::ToggleDeafen),
+            TrayEvent::StopShare => self.client.send(Command::StopShare),
+            TrayEvent::Leave | TrayEvent::Quit if !self.client.state().share.is_off() => {
+                self.show_window(window, cx);
+                self.confirm_leave(ev == TrayEvent::Quit, window, cx);
+            }
             TrayEvent::Leave => self.client.send(Command::Leave),
             TrayEvent::Quit => self.quit(cx),
         }
@@ -1363,15 +1371,18 @@ impl LoopcastApp {
         }
     }
 
-    fn join_recent(&mut self, room: String, window: &mut Window, cx: &mut Context<Self>) {
-        self.room_input.update(cx, |i, cx| i.set_value(room, window, cx));
-        if !self.relay_secret.read(cx).value().is_empty() {
-            self.join_error = None;
-            self.relay_secret.update(cx, |i, cx| i.focus(window, cx));
-            cx.notify();
-            return;
+    fn join_recent(&mut self, room: String, double_click: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.room_input.read(cx).value().as_ref() != room {
+            self.relay_secret.update(cx, |i, cx| i.set_value("", window, cx));
+            self.room_input.update(cx, |i, cx| i.set_value(room, window, cx));
         }
-        self.join(window, cx);
+        self.join_error = None;
+        if double_click {
+            self.join(window, cx);
+        } else {
+            self.relay_secret.update(cx, |i, cx| i.focus(window, cx));
+        }
+        cx.notify();
     }
 
     fn forget_recent(&mut self, room: &str, cx: &mut Context<Self>) {
@@ -1445,24 +1456,35 @@ impl LoopcastApp {
         if self.state.share.is_off() {
             self.client.send(Command::Leave);
         } else {
-            self.confirm_leave(window, cx);
+            self.confirm_leave(false, window, cx);
         }
     }
 
-    fn confirm_leave(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let client = self.client.clone();
+    fn confirm_leave(&mut self, quit: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let app = cx.entity().downgrade();
+        let (title, description, action) = if quit {
+            ("退出 loopcast？", "退出会结束直播并离开房间。", "退出 loopcast")
+        } else {
+            ("离开房间？", "你正在直播，离开房间会同时结束直播。", "离开")
+        };
         window.open_alert_dialog(cx, move |alert, _, _| {
-            let client = client.clone();
+            let app = app.clone();
             alert
-                .title("离开房间？")
-                .description("你正在直播，离开房间会同时结束直播。")
+                .title(title)
+                .description(description)
                 .width(px(400.))
                 .show_cancel(true)
-                .ok_text("离开")
+                .ok_text(action)
                 .ok_variant(ButtonVariant::Danger)
                 .cancel_text("取消")
-                .on_ok(move |_, _, _| {
-                    client.send(Command::Leave);
+                .on_ok(move |_, _, cx| {
+                    let _ = app.update(cx, |this, cx| {
+                        if quit {
+                            this.quit(cx);
+                        } else {
+                            this.client.send(Command::Leave);
+                        }
+                    });
                     true
                 })
         });
@@ -1474,7 +1496,10 @@ impl LoopcastApp {
         cx.subscribe_in(&picker, window, |this, _, ev: &PickerEvent, window, cx| match ev {
             PickerEvent::Start { options, preset, audio } => {
                 this.settings.share.preset = preset.clone();
-                this.settings.share.audio = *audio;
+                match options.video.target {
+                    CaptureTarget::Window(_) => this.settings.share.audio = *audio,
+                    CaptureTarget::Monitor(_) => this.settings.share.screen_audio = *audio == ShareAudio::System,
+                }
                 this.save_settings(cx);
                 this.share_audio_target = options.audio;
                 this.client.send(Command::StartShare(options.clone()));

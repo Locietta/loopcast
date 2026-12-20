@@ -20,8 +20,7 @@ use loopcast_core::sources::{self, CaptureTarget};
 use loopcast_core::view::VideoFrame;
 
 use crate::presets::{
-    AUDIO_CHOICES, FRAME_RATES, PickedSource, Preset, RESOLUTIONS, audio_index, bitrate_summary, preset_for,
-    preset_index, share_options,
+    AUDIO_CHOICES, FRAME_RATES, PickedSource, Preset, RESOLUTIONS, audio_index, preset_for, preset_index, share_options,
 };
 use crate::video_adapter::frame_to_image;
 
@@ -31,7 +30,6 @@ const THUMB_H: u32 = 180;
 #[derive(Debug, Clone)]
 struct SourceEntry {
     screen: bool,
-    primary: bool,
     title: String,
     subtitle: String,
     picked: PickedSource,
@@ -116,8 +114,8 @@ impl SharePicker {
         let audio = cx.new(|cx| SelectState::new(audio_labels, Some(IndexPath::new(audio_ix)), window, cx));
         let screen_audio = cx.new(|cx| {
             SelectState::new(
-                vec!["系统声音".into(), "不共享声音".into()],
-                Some(IndexPath::new(usize::from(settings.audio == ShareAudio::None))),
+                vec!["不共享声音".into(), "系统声音".into()],
+                Some(IndexPath::new(usize::from(settings.screen_audio))),
                 window,
                 cx,
             )
@@ -198,13 +196,6 @@ impl SharePicker {
                 for selection in &mut self.selected {
                     *selection = selection.filter(|p| list.iter().any(|s| s.picked == *p));
                 }
-                if self.selected[0].is_none() {
-                    self.selected[0] = list
-                        .iter()
-                        .find(|s| s.primary)
-                        .or_else(|| list.iter().find(|s| s.screen))
-                        .map(|s| s.picked);
-                }
                 self.sources = list;
                 self.scanning = false;
             }
@@ -227,22 +218,20 @@ impl SharePicker {
         let selection = self.selected[self.tab]?;
         self.sources
             .iter()
-            .find(|s| !self.scanning && s.picked == selection && s.screen == (self.tab == 0))
+            .find(|s| !self.scanning && s.picked == selection && s.screen == (self.tab == 1))
     }
 
     fn audio_choice(&self, cx: &App) -> ShareAudio {
-        if self.tab == 0 {
+        if self.tab == 1 {
             if self
                 .screen_audio
                 .read(cx)
                 .selected_index(cx)
                 .is_some_and(|i| i.row == 1)
             {
-                ShareAudio::None
-            } else if self.settings.audio == ShareAudio::System {
                 ShareAudio::System
             } else {
-                ShareAudio::App // Monitors use system audio; keep the default window preference.
+                ShareAudio::None
             }
         } else {
             let ix = self.audio.read(cx).selected_index(cx).map(|i| i.row).unwrap_or(0);
@@ -307,12 +296,9 @@ impl SharePicker {
             .border_color(if selected { t.primary } else { t.border })
             .hover(|d| d.bg(t.secondary))
             .cursor_pointer()
-            .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
+            .on_click(cx.listener(move |this, _, window, cx| {
                 window.focus(&this.focus, cx);
                 this.selected[this.tab] = Some(picked);
-                if ev.click_count() >= 2 {
-                    this.try_start(cx);
-                }
                 cx.notify();
             }))
             .child(
@@ -350,7 +336,7 @@ impl Render for SharePicker {
             window.focus(&self.focus, cx);
         }
         let t = cx.theme().clone();
-        let screens = self.tab == 0;
+        let screens = self.tab == 1;
         let entries: Vec<_> = self
             .sources
             .iter()
@@ -373,20 +359,18 @@ impl Render for SharePicker {
             .gap_2()
             .children(entries.iter().map(|(i, s)| self.source_card(*i, s, cx)));
         let source = self.current();
-        let audio_hint = match (screens, self.audio_choice(cx)) {
-            (_, ShareAudio::None) => "仅共享画面",
-            (false, ShareAudio::App) if source.is_some_and(|entry| entry.picked.pid.unwrap_or(0) == 0) => {
+        let audio = self.audio_choice(cx);
+        let audio_hint = match audio {
+            ShareAudio::None => "不共享设备声音，麦克风不受影响",
+            ShareAudio::App
+                if source
+                    .is_some_and(|s| crate::presets::audio_target(audio, &s.picked, std::process::id()).is_none()) =>
+            {
                 "应用声音不可用，仅共享画面"
             }
-            (false, ShareAudio::App) => "只共享此应用的声音",
-            _ => "自动排除 loopcast 的语音和直播声音",
+            ShareAudio::App => "仅共享所选应用的声音",
+            ShareAudio::System => "将共享系统声音（含音乐和通知音），不含 loopcast",
         };
-        let mut summary = bitrate_summary(self.preset(cx), self.settings.bitrate_mbps);
-        if let Some(source) = source
-            && crate::presets::audio_target(self.audio_choice(cx), &source.picked, std::process::id()).is_some()
-        {
-            summary.push_str(" · 设备声音 Opus 96 kbps");
-        }
         let preview = source.map(|s| format!("{} · {}", s.title, s.subtitle));
         v_flex()
             .w_full()
@@ -409,7 +393,7 @@ impl Render for SharePicker {
                             .segmented()
                             .selected_index(self.tab)
                             .children(
-                                [(Lucide::Monitor, "屏幕"), (Lucide::AppWindow, "窗口")]
+                                [(Lucide::AppWindow, "窗口"), (Lucide::Monitor, "屏幕")]
                                     .into_iter()
                                     .map(|(icon, label)| {
                                         Tab::new()
@@ -490,7 +474,14 @@ impl Render for SharePicker {
                             .child(Select::new(if screens { &self.screen_audio } else { &self.audio })),
                     ),
             )
-            .child(div().text_xs().text_color(t.muted_foreground).child(summary))
+            .when(screens, |d| {
+                d.child(
+                    div()
+                        .text_xs()
+                        .text_color(t.warning)
+                        .child("整个屏幕上的窗口和弹窗都会被看到。"),
+                )
+            })
             .child(
                 h_flex()
                     .justify_between()
@@ -518,13 +509,26 @@ impl Render for SharePicker {
                                         }
                                     })),
                             )
-                            .child(div().text_xs().text_color(t.muted_foreground).child(audio_hint)),
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(if audio == ShareAudio::System {
+                                        t.warning
+                                    } else {
+                                        t.muted_foreground
+                                    })
+                                    .child(audio_hint),
+                            ),
                     )
                     .child(
                         Button::new("go-live")
                             .primary()
                             .icon(Lucide::ScreenShare)
-                            .label("开始共享")
+                            .label(if screens {
+                                "共享整个屏幕"
+                            } else {
+                                "共享此窗口"
+                            })
                             .disabled(source.is_none())
                             .on_click(cx.listener(|this, _, _, cx| this.try_start(cx))),
                     ),
@@ -550,7 +554,6 @@ fn enumerate(generation: u64, tx: futures::channel::mpsc::UnboundedSender<Msg>, 
     for (i, m) in sources::monitors().into_iter().enumerate() {
         list.push(SourceEntry {
             screen: true,
-            primary: m.primary,
             title: format!("屏幕 {}{}", i + 1, if m.primary { "（主屏）" } else { "" }),
             subtitle: format!("{}×{}", m.width, m.height),
             picked: PickedSource {
@@ -567,7 +570,6 @@ fn enumerate(generation: u64, tx: futures::channel::mpsc::UnboundedSender<Msg>, 
         }
         list.push(SourceEntry {
             screen: false,
-            primary: false,
             title: w.title.clone(),
             subtitle: w.exe.clone(),
             picked: PickedSource {

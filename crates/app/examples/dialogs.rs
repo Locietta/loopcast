@@ -113,7 +113,6 @@ mod share_picker {
             let Some(frame) = &frame else { return };
             let screen = SourceEntry {
                 screen: true,
-                primary: true,
                 title: "屏幕 1（主屏）".into(),
                 subtitle: "1920×1080".into(),
                 picked: PickedSource {
@@ -123,7 +122,6 @@ mod share_picker {
             };
             let window = SourceEntry {
                 screen: false,
-                primary: false,
                 title: "会议演示".into(),
                 subtitle: "dialogs.exe".into(),
                 picked: slide,
@@ -143,9 +141,20 @@ mod share_picker {
         });
         let view = cx.new(|cx| {
             let mut picker = SharePicker::with_scanner(ShareSettings::default(), scan, window, cx);
-            picker.tab = usize::from(matches!(scene, "windows" | "selected"));
+            assert_eq!(picker.tab, 0);
+            assert_eq!(picker.selected, [None, None]);
+            if matches!(scene, "screens" | "selected-screen") {
+                picker.tab = 1;
+                assert_eq!(picker.audio_choice(cx), ShareAudio::None);
+            }
+            if scene == "selected-screen" {
+                picker.selected[1] = Some(PickedSource {
+                    target: CaptureTarget::Monitor(1),
+                    pid: None,
+                });
+            }
             if scene == "selected" {
-                picker.selected[1] = Some(slide);
+                picker.selected[0] = Some(slide);
             }
             picker
         });
@@ -195,7 +204,10 @@ fn main() {
     assert_eq!(std::env::var("LOOPCAST_DEV_PROFILE").as_deref(), Ok("dialogs"));
     let scene = std::env::args().nth(1).unwrap_or_else(|| "voice".into());
     let compact = std::env::args().nth(2).as_deref() == Some("compact");
-    let picker = matches!(scene.as_str(), "loading" | "screens" | "windows" | "selected");
+    let picker = matches!(
+        scene.as_str(),
+        "loading" | "screens" | "windows" | "selected" | "selected-screen"
+    );
     loopcast_core::sources::enable_dpi_awareness();
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let (client, _events) = RoomClient::spawn(runtime.handle(), Default::default());
@@ -261,7 +273,10 @@ fn main() {
                     })
                     .unwrap();
                 if let Some(starts) = starts {
-                    assert_eq!(starts.get(), u8::from(matches!(scene.as_str(), "screens" | "selected")));
+                    assert_eq!(
+                        starts.get(),
+                        u8::from(matches!(scene.as_str(), "selected-screen" | "selected"))
+                    );
                 }
                 if scene == "capture" {
                     // Enter commits the first binding. Esc must cancel a fresh

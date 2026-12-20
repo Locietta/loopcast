@@ -105,6 +105,7 @@ fn main() -> Result<()> {
                 TrayEvent::ShowWindow => println!("显示主窗口"),
                 TrayEvent::ToggleMute => state.muted = !state.muted,
                 TrayEvent::ToggleDeafen => state.deafened = !state.deafened,
+                TrayEvent::StopShare => state.sharing = false,
                 TrayEvent::Leave => state = TrayState::default(),
             }
             tray.set_state(&state);

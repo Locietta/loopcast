@@ -55,6 +55,7 @@ pub struct Tray {
     icon: TrayIcon,
     mute: CheckMenuItem,
     deafen: CheckMenuItem,
+    stop_share: MenuItem,
     leave: MenuItem,
     state: TrayState,
 }
@@ -66,9 +67,10 @@ impl Tray {
         let show = MenuItem::with_id("loopcast.show", "显示主窗口", true, None);
         let mute = CheckMenuItem::with_id("loopcast.mute", "麦克风静音", false, false, None);
         let deafen = CheckMenuItem::with_id("loopcast.deafen", "耳机静音（同时关闭麦克风）", false, false, None);
+        let stop_share = MenuItem::with_id("loopcast.stop-share", "停止共享", false, None);
         let leave = MenuItem::with_id("loopcast.leave", "离开房间", false, None);
-        let quit = MenuItem::with_id("loopcast.quit", "退出", true, None);
-        menu.append_items(&[&show, &mute, &deafen, &leave, &quit])?;
+        let quit = MenuItem::with_id("loopcast.quit", "退出 loopcast", true, None);
+        menu.append_items(&[&show, &mute, &deafen, &stop_share, &leave, &quit])?;
         let state = TrayState::default();
         let (tx, rx) = mpsc::unbounded();
         TrayIconEvent::set_event_handler(Some(|event| {
@@ -96,6 +98,7 @@ impl Tray {
                 "loopcast.show" => TrayEvent::ShowWindow,
                 "loopcast.mute" => TrayEvent::ToggleMute,
                 "loopcast.deafen" => TrayEvent::ToggleDeafen,
+                "loopcast.stop-share" => TrayEvent::StopShare,
                 "loopcast.leave" => TrayEvent::Leave,
                 "loopcast.quit" => TrayEvent::Quit,
                 _ => return,
@@ -108,6 +111,7 @@ impl Tray {
                 icon,
                 mute,
                 deafen,
+                stop_share,
                 leave,
                 state,
             },
@@ -123,6 +127,7 @@ impl Tray {
         }
         self.mute.set_enabled(state.in_room);
         self.deafen.set_enabled(state.in_room);
+        self.stop_share.set_enabled(state.sharing);
         self.leave.set_enabled(state.in_room);
         let status = if state.deafened {
             "耳机已静音"

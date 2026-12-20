@@ -50,6 +50,7 @@ pub enum TrayEvent {
     ShowWindow,
     ToggleMute,
     ToggleDeafen,
+    StopShare,
     Leave,
     Quit,
 }
