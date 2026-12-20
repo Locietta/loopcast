@@ -184,6 +184,7 @@ pub enum CloseAction {
 #[serde(default)]
 pub struct UiSettings {
     pub chat_open: bool,
+    pub focus_audio: bool,
     pub join_muted: bool,
     /// Main window close behavior while in a room.
     pub close_action: CloseAction,
@@ -198,6 +199,7 @@ impl Default for UiSettings {
     fn default() -> Self {
         Self {
             chat_open: false,
+            focus_audio: false,
             join_muted: false,
             close_action: CloseAction::Ask,
             confirm_live_exit: true,

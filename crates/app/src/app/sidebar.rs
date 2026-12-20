@@ -113,7 +113,7 @@ impl LoopcastApp {
                     .icon(Lucide::Maximize2)
                     .label("切换到此直播")
                     .on_click(move |_, _, cx| {
-                        let _ = app.update(cx, |this, cx| this.set_focus(Some(id.clone()), cx));
+                        let _ = app.update(cx, |this, cx| this.select_stream(&id, cx));
                     })
             });
             let watch = (p.streaming && placement == "sidebar").then(|| {
@@ -200,6 +200,9 @@ impl LoopcastApp {
         let mut list = v_flex().gap_0p5().p_2().when(rail, |d| d.items_center().gap_2());
         for p in &participants {
             let key = |prefix: &str| SharedString::from(format!("{prefix}-{}", p.identity));
+            let listening = p.watched && p.stream_audio;
+            let audible = !self.state.deafened && p.stream_gain(self.audio_focus()) > 0.;
+            let sound = if audible { Lucide::Volume2 } else { Lucide::VolumeX };
             let item = if rail {
                 let mut tip = if p.is_local {
                     format!("{}（我）", p.name)
@@ -216,8 +219,12 @@ impl LoopcastApp {
                 if p.volume.voice == 0. {
                     tip.push_str(" · 语音已为你静音");
                 }
-                if p.stream_audio && p.volume.stream == 0. {
-                    tip.push_str(" · 直播已为你静音");
+                if listening {
+                    tip.push_str(if audible {
+                        " · 正在收听直播"
+                    } else {
+                        " · 直播已静音"
+                    });
                 }
                 let tip = SharedString::from(tip);
                 let face = div()
@@ -239,6 +246,17 @@ impl LoopcastApp {
                                 .border_2()
                                 .border_color(t.sidebar)
                                 .bg(t.danger),
+                        )
+                    })
+                    .when(listening, |d| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .bottom_0()
+                                .left_0()
+                                .rounded_full()
+                                .bg(t.sidebar)
+                                .child(small_icon(sound, t.foreground).xsmall()),
                         )
                     })
                     .when(p.mic_muted || p.deafened, |d| {
@@ -306,6 +324,7 @@ impl LoopcastApp {
                     .when(p.volume.voice == 0., |d| {
                         d.child(div().text_xs().text_color(t.warning).child("已为你静音"))
                     })
+                    .when(listening, |d| d.child(small_icon(sound, t.foreground).xsmall()))
                     .child(status_icons(p, true, cx))
                     .when_some(p.network, |d, net| {
                         d.child(signal_indicator(key("sidebar-sig"), net, false, cx))

@@ -78,6 +78,7 @@ pub enum Command {
     /// Subscribe to a participant's screen share (video + its audio).
     Watch(String),
     Unwatch(String),
+    FocusAudio(Option<String>),
     SetVolume {
         identity: String,
         volume: VolumeSettings,
@@ -247,6 +248,14 @@ pub enum ShareState {
 }
 
 impl ParticipantInfo {
+    pub fn stream_gain(&self, focus: Option<&str>) -> f32 {
+        if focus.is_some_and(|id| id != self.identity) {
+            0.
+        } else {
+            self.volume.stream
+        }
+    }
+
     fn label(&self) -> String {
         if self.duplicate_name {
             format!("{} · #{}", self.name, self.identity)
@@ -519,6 +528,7 @@ struct Actor {
 
     participants: BTreeMap<String, ParticipantInfo>,
 
+    focused_audio: Option<String>,
     watching: HashMap<String, RemoteVideo>,
 
     share: Share,
@@ -567,6 +577,7 @@ impl Actor {
             output_ok: true,
             participants: BTreeMap::new(),
 
+            focused_audio: None,
             watching: HashMap::new(),
             share: Share::Off,
             share_stats: ShareStats::default(),
@@ -753,13 +764,29 @@ impl Actor {
         self.participants.insert(p.identity.clone(), p);
     }
 
+    fn focus_audio(&mut self, id: Option<String>) {
+        let id = id.filter(|id| self.watching.contains_key(id));
+        if self.focused_audio == id {
+            return;
+        }
+        self.focused_audio = id;
+        if let Some(v) = &self.voice {
+            for p in self.participants.values() {
+                self.apply_volumes_to(v, p);
+            }
+        }
+    }
+
     fn apply_volumes_to(&self, v: &VoiceEngine, p: &ParticipantInfo) {
         if p.is_local {
             return;
         }
         let vol = p.volume;
         v.set_volume(&key(&p.identity, StreamKind::Voice), vol.voice);
-        v.set_volume(&key(&p.identity, StreamKind::ScreenAudio), vol.stream);
+        v.set_volume(
+            &key(&p.identity, StreamKind::ScreenAudio),
+            p.stream_gain(self.focused_audio.as_deref()),
+        );
     }
 
     fn apply_local_voice(&mut self) {
@@ -792,6 +819,7 @@ impl Actor {
             Command::StartShare(opts) => self.start_share(opts, None),
             Command::SwitchShare { share_id, options } => self.start_share(options, Some(share_id)),
             Command::StopShare => self.stop_share(None),
+            Command::FocusAudio(id) => self.focus_audio(id),
             Command::Watch(identity) => self.watch(&identity),
             Command::Unwatch(identity) => self.unwatch(&identity, true, WatchEnd::Unwatched),
             Command::SetVolume { identity, volume } => {
@@ -863,6 +891,7 @@ impl Actor {
     }
 
     fn reset_transport(&mut self) {
+        self.focused_audio = None;
         self.connecting = None;
         self.welcome_deadline = None;
         self.rejoin_at = None;
@@ -1002,6 +1031,9 @@ impl Actor {
         let Some(video) = self.watching.remove(identity) else {
             return;
         };
+        if self.focused_audio.as_deref() == Some(identity) {
+            self.focus_audio(None);
+        }
         self.unwatch_quic(identity, notify_server);
         self.emit_watch_end(identity.to_owned(), reason);
         self.track_cleanup(self.rt.spawn_blocking(move || drop(video)));
@@ -1127,6 +1159,10 @@ mod tests {
         assert_eq!(a.participants["1"].volume, VolumeSettings::default());
         assert_eq!(a.participants["2"].volume.voice, 0.);
         assert_ne!(a.participants["1"].label(), a.participants["2"].label());
+        let second = &a.participants["2"];
+        assert_eq!(second.stream_gain(Some("1")), 0.);
+        assert_eq!(second.stream_gain(Some("2")), 0.5);
+        assert_eq!(second.stream_gain(None), 0.5);
         assert!(a.config.volumes.is_empty());
     }
 

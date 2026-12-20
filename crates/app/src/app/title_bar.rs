@@ -187,6 +187,13 @@ impl LoopcastApp {
             .when(matches!(s.share, ShareState::Live { .. }), |bar| {
                 bar.child(self.share_status(window.viewport_size().width, cx))
             })
+            .when_some(
+                {
+                    let count = s.participants.iter().filter(|p| p.streaming && !p.is_local).count();
+                    (count > 1).then_some(count)
+                },
+                |bar, count| bar.child(self.stream_switcher(count, cx)),
+            )
             .when_some(ready, |bar, version| {
                 bar.child(
                     Button::new("restart-update")

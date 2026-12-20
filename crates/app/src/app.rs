@@ -785,6 +785,7 @@ impl LoopcastApp {
     // -- events ----------------------------------------------------------------
 
     fn on_event(&mut self, ev: Event, window: &mut Window, cx: &mut Context<Self>) {
+        let previous_focus = self.focus.clone();
         let sync_video = matches!(
             ev,
             Event::WatchStarted { .. }
@@ -961,6 +962,9 @@ impl LoopcastApp {
             Event::ShareStats(_) => return,
             Event::Error(e) => window.push_notification(Notification::error(e), cx),
             Event::Notice(e) => window.push_notification(Notification::warning(e), cx),
+        }
+        if previous_focus != self.focus || sync_video {
+            self.sync_audio_focus();
         }
         if sync_video {
             self.update_video_sizes(cx);
@@ -1537,9 +1541,30 @@ impl LoopcastApp {
         cx.notify();
     }
 
+    fn audio_focus(&self) -> Option<&str> {
+        self.focus
+            .as_deref()
+            .filter(|id| self.settings.ui.focus_audio && self.watched.contains_key(*id))
+    }
+
+    fn sync_audio_focus(&self) {
+        self.client
+            .send(Command::FocusAudio(self.audio_focus().map(str::to_owned)));
+    }
+
+    fn select_stream(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.watched.contains_key(id) {
+            self.close_popout(id, cx);
+            self.set_focus(Some(id.to_owned()), cx);
+        } else {
+            self.watch(id, cx);
+        }
+    }
+
     fn set_focus(&mut self, focus: Option<String>, cx: &mut Context<Self>) {
         if self.focus != focus {
             self.focus = focus;
+            self.sync_audio_focus();
             self.over_stream_controls = None;
             self.volume_open = None;
             self.update_video_sizes(cx);

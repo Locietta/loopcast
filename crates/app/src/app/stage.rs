@@ -269,8 +269,18 @@ impl LoopcastApp {
             .when(stream && p.is_local && self.state.degraded, |d| {
                 d.child(div().flex_none().text_xs().opacity(0.85).child("已降画质"))
             })
-            .when(stream && p.stream_audio && !p.is_local, |d| {
-                d.child(small_icon(Lucide::Volume2, white()).xsmall())
+            .when(stream && p.stream_audio && p.watched, |d| {
+                d.child(
+                    small_icon(
+                        if self.state.deafened || p.stream_gain(self.audio_focus()) == 0. {
+                            Lucide::VolumeX
+                        } else {
+                            Lucide::Volume2
+                        },
+                        white(),
+                    )
+                    .xsmall(),
+                )
             })
             .child(status_icons(p, false, cx))
             .when_some(p.network, |d, net| {
@@ -340,6 +350,29 @@ impl LoopcastApp {
                 }
             }));
         if !p.is_local {
+            if p.watched
+                && p.stream_audio
+                && let Some(s) = self.sliders.get(&identity)
+            {
+                let control = s.stream.clone();
+                let muted = p.volume.stream == 0.;
+                actions = actions.child(
+                    action(
+                        "mute-stream",
+                        Icon::new(if muted { Lucide::VolumeX } else { Lucide::Volume2 }),
+                        if muted {
+                            "取消此直播静音"
+                        } else {
+                            "静音此直播"
+                        }
+                        .into(),
+                    )
+                    .on_click(move |_, window, cx| {
+                        cx.stop_propagation();
+                        control.toggle_mute(window, cx);
+                    }),
+                );
+            }
             let trigger = action(
                 "volume",
                 Icon::new(Lucide::SlidersHorizontal),

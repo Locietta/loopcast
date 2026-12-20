@@ -182,6 +182,98 @@ impl LoopcastApp {
         }
     }
 
+    pub(super) fn stream_switcher(&self, count: usize, cx: &mut Context<Self>) -> Popover {
+        let app = cx.entity().downgrade();
+        Popover::new("stream-switcher")
+            .trigger(
+                Button::new("streams")
+                    .small()
+                    .ghost()
+                    .label(format!("直播 {count}"))
+                    .icon(Lucide::ChevronDown)
+                    .tooltip("切换直播与收听方式"),
+            )
+            .content(move |_, _, cx| {
+                let Some(entity) = app.upgrade() else { return div() };
+                let this = entity.read(cx);
+                let focused = this.settings.ui.focus_audio;
+                let mut rows = v_flex().gap_1();
+                for p in this.state.participants.iter().filter(|p| p.streaming && !p.is_local) {
+                    let id = p.identity.clone();
+                    let target = app.clone();
+                    let status = if this.popouts.contains_key(&id) {
+                        "移回主窗口"
+                    } else if this.focus.as_ref() == Some(&id) {
+                        "当前"
+                    } else if p.watched {
+                        "切换"
+                    } else {
+                        "观看"
+                    };
+                    let audio = if !p.stream_audio {
+                        "仅画面"
+                    } else if !p.watched {
+                        "有声音"
+                    } else if this.state.deafened || p.stream_gain(this.audio_focus()) == 0. {
+                        "已静音"
+                    } else {
+                        "收听中"
+                    };
+                    rows = rows.child(
+                        Button::new(SharedString::from(format!("select-stream-{id}")))
+                            .ghost()
+                            .small()
+                            .w_full()
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_ellipsis()
+                                            .child(p.name.clone()),
+                                    )
+                                    .child(div().flex_none().text_xs().child(format!("{audio} · {status}"))),
+                            )
+                            .on_click(cx.listener(move |popover, _, window, cx| {
+                                popover.dismiss(window, cx);
+                                let _ = target.update(cx, |this, cx| this.select_stream(&id, cx));
+                            })),
+                    );
+                }
+                let target = app.clone();
+                div().child(
+                    v_flex()
+                        .w(px(264.))
+                        .gap_2()
+                        .child(div().id("streams-list").max_h(px(246.)).overflow_y_scroll().child(rows))
+                        .child(
+                            Button::new("focus-audio")
+                                .small()
+                                .selected(focused)
+                                .label(if focused {
+                                    "只听当前直播 · 已开启"
+                                } else {
+                                    "只听当前直播 · 已关闭"
+                                })
+                                .tooltip("聚焦时静音其他直播，返回网格后恢复。语音聊天不受影响")
+                                .on_click(move |_, _, cx| {
+                                    let _ = target.update(cx, |this, cx| {
+                                        this.settings.ui.focus_audio = !this.settings.ui.focus_audio;
+                                        this.sync_audio_focus();
+                                        this.save_settings(cx);
+                                        cx.notify();
+                                    });
+                                }),
+                        ),
+                )
+            })
+    }
+
     pub(super) fn share_status(&self, width: Pixels, cx: &mut Context<Self>) -> Popover {
         let app = cx.entity().downgrade();
         let source = self.share_source.as_deref().unwrap_or("共享画面");
