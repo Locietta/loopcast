@@ -161,7 +161,38 @@ fn gain(value: f32) -> f32 {
     if value.is_nan() { 1. } else { value.clamp(0., 2.) }
 }
 
+/// Blocking local output check. Never opens a microphone or attaches to a room.
+pub fn test_speaker(output_device: Option<String>) -> Result<()> {
+    use std::time::{Duration, Instant};
+    let mut engine = Engine::new(VoiceConfig {
+        output_device,
+        ..Default::default()
+    });
+    engine.state.mixer.lock().cues.extend(dsp::cue(Cue::SelfJoin));
+    let _reference = engine.start_render()?;
+    let start = Instant::now();
+    while engine.state.rendered.load(Relaxed) < 30 {
+        ensure!(
+            start.elapsed() < Duration::from_secs(3) && engine.state.render_failed.load(Relaxed) == 0,
+            "无法播放测试音，请检查输出设备"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    Ok(())
+}
+
 impl Engine {
+    fn start_render(&mut self) -> Result<rtrb::Consumer<render::Reference>> {
+        let (mut tx, rx) = rtrb::RingBuffer::new(12);
+        let output = self.state.clone();
+        self.threads.push(
+            thread::Builder::new().name("loopcast-render".into()).spawn(move || {
+                devices::supervise(&output, Direction::Render, |d| render::render(&output, d, &mut tx))
+            })?,
+        );
+        Ok(rx)
+    }
+
     fn new(config: VoiceConfig) -> Self {
         let state = Arc::new(Shared {
             config: RwLock::new(Arc::new(config)),
@@ -195,13 +226,7 @@ impl VoiceEngine {
         validate(&config)?;
         let mut engine = Engine::new(config);
         let state = engine.state.clone();
-        let (mut tx, mut rx) = rtrb::RingBuffer::new(12);
-        let output = state.clone();
-        engine.threads.push(
-            thread::Builder::new().name("loopcast-render".into()).spawn(move || {
-                devices::supervise(&output, Direction::Render, |d| render::render(&output, d, &mut tx))
-            })?,
-        );
+        let mut rx = engine.start_render()?;
         engine.threads.push(
             thread::Builder::new().name("loopcast-mic".into()).spawn(move || {
                 devices::supervise(&state, Direction::Capture, |d| capture::capture(&state, d, &mut rx))

@@ -357,7 +357,9 @@ impl LoopcastApp {
                             .small()
                             .icon(IconName::Settings)
                             .tooltip("设置")
-                            .on_click(cx.listener(|this, _, window, cx| this.open_settings(window, cx))),
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_settings_tab(super::SettingsTab::General, window, cx)
+                            })),
                     ),
             )
             .child(identity)

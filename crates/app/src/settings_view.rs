@@ -10,7 +10,7 @@ use gpui_kit::component::select::{Select, SelectEvent, SelectState};
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tab::{Tab, TabBar};
-use gpui_kit::component::{ActiveTheme, IndexPath, Sizable, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme, Disableable, IndexPath, Sizable, h_flex, v_flex};
 use gpui_kit::component::{WindowExt, notification::Notification};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -225,6 +225,8 @@ pub struct SettingsView {
     mic_test: bool,
 
     advanced_video: bool,
+    advanced_audio: bool,
+    testing_output: bool,
     gpus: Vec<GpuAdapter>,
     gpu_select: Choice,
     preset_select: Choice,
@@ -501,6 +503,8 @@ impl SettingsView {
             level: 0.0,
             mic_test: false,
             advanced_video: false,
+            advanced_audio: false,
+            testing_output: false,
             gpus: Vec::new(),
             gpu_select,
             preset_select,
@@ -832,43 +836,22 @@ impl SettingsView {
         let mic_test = self.client.state().mic_test;
         v_flex()
             .gap_2()
-            .child(Self::section("麦克风", "", cx))
-            .child(Self::row("发言方式", Select::new(&self.mode_select), cx))
-            .when(v.mode == VoiceMode::VoiceActivity, |d| {
-                d.child(Self::row(
-                    "开麦阈值",
-                    h_flex()
-                        .gap_2()
-                        .child(div().flex_1().child(Slider::new(&self.threshold)))
-                        .child(
-                            div()
-                                .w(px(64.))
-                                .text_sm()
-                                .child(format!("{:.0} dB", v.vad_threshold_db)),
-                        ),
-                    cx,
-                ))
-            })
             .child(
-                h_flex()
-                    .justify_between()
-                    .child(Self::section("音频设备", "", cx))
-                    .child(
-                        Button::new("refresh-devices")
-                            .small()
-                            .ghost()
-                            .icon(gpui_kit::component::IconName::RefreshCw)
-                            .label("刷新设备")
-                            .loading(self.refreshing)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.refreshing = true;
-                                this._devices = Self::load_devices(window, cx);
-                                cx.notify();
-                            })),
-                    ),
+                h_flex().justify_between().child(Self::section("麦克风", "", cx)).child(
+                    Button::new("refresh-devices")
+                        .small()
+                        .ghost()
+                        .icon(gpui_kit::component::IconName::RefreshCw)
+                        .label("刷新设备")
+                        .loading(self.refreshing)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.refreshing = true;
+                            this._devices = Self::load_devices(window, cx);
+                            cx.notify();
+                        })),
+                ),
             )
             .child(Self::row("输入设备", Select::new(&self.input_select), cx))
-            .child(Self::row("输出设备", Select::new(&self.output_select), cx))
             .child(Self::row(
                 "输入音量",
                 h_flex()
@@ -882,7 +865,18 @@ impl SettingsView {
                     ),
                 cx,
             ))
-            .child(Self::row("输入电平", meter, cx))
+            .child(Self::row(
+                "输入电平",
+                if mic_test || self.client.state().in_room() {
+                    meter
+                } else {
+                    div()
+                        .text_xs()
+                        .text_color(t.muted_foreground)
+                        .child("开始麦克风测试后显示输入电平")
+                },
+                cx,
+            ))
             .child(Self::row(
                 "麦克风测试",
                 h_flex()
@@ -905,22 +899,119 @@ impl SettingsView {
                     ),
                 cx,
             ))
+            .child(Self::section("扬声器", "", cx))
             .child(Self::row(
-                "音频处理",
+                "输出设备",
                 h_flex()
-                    .flex_wrap()
-                    .gap_4()
-                    .child(Self::switch("aec", "回声消除", v.echo_cancellation, cx, |s, v| {
-                        s.audio.echo_cancellation = v
-                    }))
-                    .child(Self::switch("ns", "降噪", v.noise_suppression, cx, |s, v| {
-                        s.audio.noise_suppression = v
-                    }))
-                    .child(Self::switch("agc", "自动增益", v.auto_gain_control, cx, |s, v| {
-                        s.audio.auto_gain_control = v
-                    })),
+                    .gap_2()
+                    .child(div().flex_1().min_w_0().child(Select::new(&self.output_select)))
+                    .child(
+                        Button::new("speaker-test")
+                            .small()
+                            .label("播放测试音")
+                            .loading(self.testing_output)
+                            .disabled(self.testing_output)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.testing_output = true;
+                                cx.notify();
+                                let device = this.settings.audio.output_device.clone();
+                                let task = cx.background_spawn(async move { voice::test_speaker(device) });
+                                cx.spawn_in(window, async move |this, cx| {
+                                    let result = task.await;
+                                    let _ = this.update_in(cx, |this, window, cx| {
+                                        this.testing_output = false;
+                                        if result.is_err() {
+                                            window.push_notification(
+                                                Notification::error("无法播放测试音，请检查输出设备"),
+                                                cx,
+                                            );
+                                        }
+                                        cx.notify();
+                                    });
+                                })
+                                .detach();
+                            })),
+                    ),
                 cx,
             ))
+            .child(Self::section(
+                "发言",
+                if v.mode == VoiceMode::VoiceActivity {
+                    "环境噪声较大时可提高开麦阈值"
+                } else {
+                    ""
+                },
+                cx,
+            ))
+            .child(Self::row("发言方式", Select::new(&self.mode_select), cx))
+            .when(v.mode == VoiceMode::VoiceActivity, |d| {
+                d.child(Self::row(
+                    "开麦阈值",
+                    h_flex()
+                        .gap_2()
+                        .child(div().flex_1().child(Slider::new(&self.threshold)))
+                        .child(
+                            div()
+                                .w(px(64.))
+                                .text_sm()
+                                .child(format!("{:.0} dB", v.vad_threshold_db)),
+                        ),
+                    cx,
+                ))
+            })
+            .child(
+                h_flex()
+                    .justify_between()
+                    .child(
+                        Button::new("audio-more")
+                            .small()
+                            .ghost()
+                            .label("高级音频处理")
+                            .icon(if self.advanced_audio {
+                                gpui_kit::assets::IconName::ChevronDown
+                            } else {
+                                gpui_kit::assets::IconName::ChevronRight
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.advanced_audio = !this.advanced_audio;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("reset-audio")
+                            .small()
+                            .label("恢复推荐设置")
+                            .tooltip("重置音量、发言方式和音频处理，保留设备选择")
+                            .on_click(cx.listener(|this, _, w, cx| {
+                                reset_audio(&mut this.settings.audio);
+                                let v = &this.settings.audio;
+                                this.mode_select
+                                    .update(cx, |s, cx| s.set_selected_index(Some(IndexPath::new(0)), w, cx));
+                                this.gain.update(cx, |s, cx| s.set_value(v.input_gain * 100., w, cx));
+                                this.threshold
+                                    .update(cx, |s, cx| s.set_value(v.vad_threshold_db, w, cx));
+                                this.changed(true, cx);
+                            })),
+                    ),
+            )
+            .when(self.advanced_audio, |d| {
+                d.child(Self::row(
+                    "音频处理",
+                    h_flex()
+                        .flex_wrap()
+                        .gap_4()
+                        .child(Self::switch("aec", "回声消除", v.echo_cancellation, cx, |s, v| {
+                            s.audio.echo_cancellation = v
+                        }))
+                        .child(Self::switch("ns", "降噪", v.noise_suppression, cx, |s, v| {
+                            s.audio.noise_suppression = v
+                        }))
+                        .child(Self::switch("agc", "自动增益", v.auto_gain_control, cx, |s, v| {
+                            s.audio.auto_gain_control = v
+                        })),
+                    cx,
+                ))
+            })
     }
 
     fn render_share(&mut self, cx: &mut Context<Self>) -> Div {
@@ -1186,7 +1277,7 @@ impl SettingsView {
                 ),
                 cx,
             ))
-            .child(Self::section("桌面偏好", "", cx))
+            .child(Self::section("桌面与通知", "", cx))
             .child(Self::row(
                 "在房间中关闭窗口",
                 TabBar::new("close-action")
@@ -1226,6 +1317,7 @@ impl SettingsView {
                 ),
                 cx,
             ))
+            .child(Self::section("关于与更新", "", cx))
             .child(Self::row(
                 concat!("版本 ", env!("CARGO_PKG_VERSION")),
                 update_controls,
@@ -1242,6 +1334,14 @@ impl SettingsView {
                 cx,
             ))
     }
+}
+
+fn reset_audio(audio: &mut loopcast_core::settings::VoiceSettings) {
+    *audio = loopcast_core::settings::VoiceSettings {
+        input_device: audio.input_device.take(),
+        output_device: audio.output_device.take(),
+        ..Default::default()
+    };
 }
 
 fn slider_value(ev: &SliderEvent) -> (f32, bool) {
@@ -1289,6 +1389,12 @@ impl Render for SettingsView {
                     .children(TABS.iter().map(|(_, label)| Tab::new().label(*label)))
                     .on_click(cx.listener(|this, ix: &usize, _, cx| this.select_tab(TABS[*ix].0, cx))),
             )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("更改自动保存，文本按 Enter 或移开焦点确认"),
+            )
             .child(body.pb_1())
     }
 }
@@ -1297,6 +1403,22 @@ impl Render for SettingsView {
 mod tests {
     use super::accelerator;
     use gpui_kit::Keystroke;
+
+    #[test]
+    fn reset_preserves_devices() {
+        let mut v = loopcast_core::settings::VoiceSettings {
+            input_device: Some("mic".into()),
+            output_device: Some("speaker".into()),
+            input_gain: 0.,
+            mode: super::VoiceMode::AlwaysOn,
+            ..Default::default()
+        };
+        super::reset_audio(&mut v);
+        assert_eq!(v.input_device.as_deref(), Some("mic"));
+        assert_eq!(v.output_device.as_deref(), Some("speaker"));
+        assert_eq!(v.input_gain, 1.);
+        assert_eq!(v.mode, super::VoiceMode::VoiceActivity);
+    }
 
     #[test]
     fn audio_selection_preserves_ids_and_disconnected_devices() {
