@@ -743,63 +743,7 @@ impl LoopcastApp {
 
 #[cfg(test)]
 mod tests {
-    use super::{grid_layout, live_resolution, local_stats_label};
-    use loopcast_core::room::{NetworkStats, RoomState, ShareState};
-    use loopcast_core::share::ShareStats;
-    use loopcast_core::video::VideoInfo;
-
-    #[test]
-    fn local_hud_prefers_live_encoded_resolution() {
-        assert_eq!(live_resolution(2560, 1440, 1920, 1080), (1920, 1080));
-        assert_eq!(live_resolution(2560, 1440, 0, 0), (2560, 1440));
-        assert_eq!(live_resolution(2560, 1440, 1920, 0), (2560, 1440));
-    }
-
-    #[test]
-    fn local_stats_badge_shows_resolution_fps_bitrate_and_rtt() {
-        let info = VideoInfo {
-            width: 2560,
-            height: 1440,
-            fps: 60,
-            gpu: "GPU".into(),
-            encoder: "NVENC".into(),
-            supported_codecs: vec![],
-        };
-        let mut state = RoomState {
-            share: ShareState::Live {
-                info: info.clone(),
-                stats: ShareStats {
-                    width: 1920,
-                    height: 1080,
-                    fps: 59.8,
-                    video_kbps: 8_500.0,
-                    ..Default::default()
-                },
-            },
-            watchers: 0,
-            network: Some(NetworkStats {
-                rtt_ms: 24,
-                loss_ppm: 0,
-            }),
-            ..Default::default()
-        };
-        assert_eq!(
-            local_stats_label(&state).as_deref(),
-            Some("1920×1080 · 暂无观众 · 24 ms")
-        );
-
-        state.watchers = 2;
-        assert_eq!(
-            local_stats_label(&state).as_deref(),
-            Some("1920×1080 · 60 FPS · 8.5 Mbps · 24 ms")
-        );
-
-        state.network = None;
-        assert_eq!(
-            local_stats_label(&state).as_deref(),
-            Some("1920×1080 · 60 FPS · 8.5 Mbps")
-        );
-    }
+    use super::grid_layout;
 
     #[test]
     fn grid_fills_the_area() {

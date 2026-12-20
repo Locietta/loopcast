@@ -1888,12 +1888,14 @@ mod tests {
 
     #[test]
     fn cold_start_overflow_preserves_initialized_decoder() {
+        use std::sync::mpsc;
+
         struct StubDecoder {
             codec: VideoCodec,
             w: u32,
             h: u32,
             completed: u64,
-            flushes: Arc<AtomicU64>,
+            flushed: mpsc::Sender<()>,
         }
         impl PlayerDecoder for StubDecoder {
             fn codec(&self) -> VideoCodec {
@@ -1913,7 +1915,7 @@ mod tests {
             }
             fn set_hidden(&mut self, _: bool) {}
             fn flush(&mut self) -> Result<()> {
-                self.flushes.fetch_add(1, Ordering::Relaxed);
+                self.flushed.send(()).unwrap();
                 Ok(())
             }
             fn wait_for_input(
@@ -1955,7 +1957,11 @@ mod tests {
         let mailbox = FrameMailbox::new();
         let plis = Arc::new(AtomicU64::new(0));
         let builds = Arc::new(AtomicU64::new(0));
-        let flushes = Arc::new(AtomicU64::new(0));
+        let (started, building) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        let (flushed, invalidated) = mpsc::channel();
+        let (published, shown) = mpsc::channel();
+        mailbox.add_waker(move || published.send(()).unwrap());
         let on_pli = plis.clone();
         let shared = Arc::new(PlayerShared {
             queue: Mutex::new(PacketQueue::default()),
@@ -1975,7 +1981,6 @@ mod tests {
         let mb = mailbox.clone();
         let sh = shared.clone();
         let b = builds.clone();
-        let fl = flushes.clone();
         let worker = std::thread::spawn(move || {
             let mut state = ();
             run_player_loop(
@@ -1983,15 +1988,16 @@ mod tests {
                 &sh,
                 &mut state,
                 move |_, codec, w, h, _fps| {
-                    b.fetch_add(1, Ordering::Relaxed);
-                    // Simulate a 200 ms cold MFT initialization while 60 fps deltas overflow the queue.
-                    std::thread::sleep(Duration::from_millis(200));
+                    if b.fetch_add(1, Ordering::Relaxed) == 0 {
+                        started.send(()).unwrap();
+                        resume.recv().unwrap();
+                    }
                     Ok(StubDecoder {
                         codec,
                         w,
                         h,
                         completed: 0,
-                        flushes: fl.clone(),
+                        flushed: flushed.clone(),
                     })
                 },
                 |_, _| false,
@@ -2022,36 +2028,28 @@ mod tests {
             }
         };
 
-        // Initial IDR triggers slow 200 ms cold build; continuous 60 fps deltas overflow the 80 ms/6-frame queue.
+        let timeout = Duration::from_secs(3);
         push(1, true, 0);
-        for i in 1..=12i64 {
-            std::thread::sleep(Duration::from_millis(16));
-            push(1, false, i * 16_667);
+        building.recv_timeout(timeout).unwrap();
+        // The worker has popped the IDR and cannot drain deltas until initialization resumes.
+        for i in 1..=MAX_QUEUE + 1 {
+            push(1, false, i as i64 * 16_667);
         }
         assert!(plis.load(Ordering::Relaxed) >= 1, "overflow should request a fresh IDR");
+        release.send(()).unwrap();
+        invalidated.recv_timeout(timeout).unwrap();
 
-        // Wait until the slow build finishes and the loop enters waiting_since.
-        std::thread::sleep(Duration::from_millis(100));
-        assert_eq!(builds.load(Ordering::Relaxed), 1);
-
-        // Fresh IDR arrives: must reuse the already-initialized decoder with no second build.
         push(2, true, 300_000);
-        let deadline = Instant::now() + Duration::from_secs(1);
-        while shared.shown.load(Ordering::Relaxed) == 0 && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        assert!(
-            shared.shown.load(Ordering::Relaxed) >= 1,
-            "fresh IDR must decode and show"
-        );
+        let result = shown.recv_timeout(timeout);
+        shared.stopping.store(true, Ordering::Release);
+        shared.ready.notify_all();
+        worker.join().unwrap();
+        result.expect("fresh IDR must decode and show");
+        assert_eq!(mailbox.latest().unwrap().1.timestamp_us, 300_000);
         assert_eq!(
             builds.load(Ordering::Relaxed),
             1,
             "decoder must NOT be rebuilt after cold-start overflow"
         );
-
-        shared.stopping.store(true, Ordering::Release);
-        shared.ready.notify_all();
-        worker.join().unwrap();
     }
 }

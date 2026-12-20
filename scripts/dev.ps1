@@ -8,7 +8,7 @@ pwsh -NoProfile -File scripts/dev.ps1 cli relay-check
 pwsh -NoProfile -File scripts/dev.ps1 net-test core hardware_codec_roundtrip
 #>
 param(
-    [ValidateSet('format', 'format-check', 'lint', 'build', 'test', 'verify', 'run', 'cli', 'example', 'net-test', 'staged')]
+    [ValidateSet('format', 'format-check', 'lint', 'build', 'test', 'proofs', 'verify', 'run', 'cli', 'example', 'net-test', 'staged')]
     [string] $Task = 'verify'
 )
 
@@ -82,6 +82,10 @@ foreach ($step in $tasks) {
         'lint'         { forge clippy --locked --workspace --all-targets -- -D warnings }
         'build'        { forge build --locked --workspace --all-targets }
         'test'         { forge test --locked --workspace }
+        'proofs'       {
+            Push-Location (Join-Path $repoRoot 'proofs')
+            try { lake build } finally { Pop-Location }
+        }
         'staged'       { Test-StagedFormat }
         { $_ -in 'run','cli','example','net-test' } {
             & "$PSScriptRoot/dev-build.ps1" -Task $step -Options $args

@@ -489,19 +489,15 @@ mod tests {
 
     #[test]
     fn tolerates_unknown_and_missing_fields() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("config.toml");
-        fs::write(&path, "future = 7\n[voice]\nnew_option = true\ninput_gain = 1.5\n").unwrap();
+        let text = "future = 7\n[voice]\nnew_option = true\ninput_gain = 1.5\n";
         let mut expected = Settings::default();
         expected.audio.input_gain = 1.5;
-        assert_eq!(Settings::load_from(&path), expected);
+        assert_eq!(Settings::parse(text).unwrap(), expected);
 
         // Unknown enum values from a newer build only reset that field.
         let newer =
             "display_name = '小林'\n[audio]\nmode = 'hold-key'\n[share]\naudio = 'game-and-mic'\ncursor = false\n";
-        fs::write(&path, newer).unwrap();
-        let loaded = Settings::load_from(&path);
-        assert!(path.exists());
+        let loaded = Settings::parse(newer).unwrap();
         assert_eq!(loaded.display_name, "小林");
         assert_eq!(loaded.audio.mode, VoiceMode::VoiceActivity);
         assert!(loaded.ui.join_muted);
@@ -550,23 +546,31 @@ mod tests {
     fn writer_is_latest_wins() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
-        let writer = SettingsWriter::with_path(path.clone());
-        let mut settings = Settings::default();
-        for i in 0..200 {
-            settings.last_relay_room = format!("room-{i}");
-            writer.save(settings.clone());
-        }
-        assert!(writer.flush(Duration::from_secs(10)));
-        assert_eq!(Settings::load_from(&path).last_relay_room, "room-199");
-        let written = writer.inner.state.lock().unwrap().written;
-        assert!(
-            (1..200).contains(&written),
-            "saves queued while writing coalesce ({written} writes)"
-        );
-        // Still works after going idle.
-        settings.last_relay_room = "again".into();
-        writer.save(settings);
-        assert!(writer.flush(Duration::from_secs(10)));
+        // Queue both saves before starting the worker so they always overlap.
+        let writer = SettingsWriter {
+            inner: Arc::new(WriterInner {
+                state: Mutex::default(),
+                changed: Condvar::new(),
+            }),
+        };
+        let save = |room: &str| {
+            writer.save(Settings {
+                last_relay_room: room.into(),
+                ..Settings::default()
+            })
+        };
+        save("old");
+        save("latest");
+        let worker = writer.inner.clone();
+        let output = path.clone();
+        std::thread::spawn(move || worker.run(&output));
+        let timeout = Duration::from_secs(3);
+        assert!(writer.flush(timeout));
+        assert_eq!(writer.inner.state.lock().unwrap().written, 1);
+        assert_eq!(Settings::load_from(&path).last_relay_room, "latest");
+
+        save("again");
+        assert!(writer.flush(timeout));
         assert_eq!(Settings::load_from(&path).last_relay_room, "again");
         // Only the config file is left (no temp files).
         assert_eq!(dir.path().read_dir().unwrap().count(), 1);

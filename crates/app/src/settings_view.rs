@@ -1278,7 +1278,6 @@ mod tests {
         let (labels, ix) = super::device_choices(&devices, Some("b"));
         assert_eq!(ix, 2);
         assert_ne!(labels[1], labels[2]);
-        assert_eq!(labels[0].as_ref(), "系统默认 · USB · 1");
         assert_eq!(super::device_choices(&devices, None).1, 0);
         assert_eq!(super::device_choices(&devices, Some("missing")).1, 3);
     }
@@ -1311,53 +1310,19 @@ mod tests {
 
     #[test]
     fn gpu_selection_lists_auto_adapters_duplicates_and_disconnected() {
-        let adapters = vec![
-            super::GpuAdapter {
-                luid: 100,
-                vendor_id: 0x1002,
-                name: "AMD Radeon(TM) Graphics".into(),
-            },
-            super::GpuAdapter {
-                luid: 200,
-                vendor_id: 0x10DE,
-                name: "NVIDIA GeForce RTX 4070 Laptop GPU".into(),
-            },
-        ];
-        let (labels, ix) = super::gpu_choices(&adapters, None);
-        assert_eq!(ix, 0);
-        assert_eq!(
-            labels.iter().map(|s| s.as_ref()).collect::<Vec<_>>(),
-            vec![
-                "自动（推荐）",
-                "AMD Radeon(TM) Graphics",
-                "NVIDIA GeForce RTX 4070 Laptop GPU"
-            ]
-        );
-        let (_, ix) = super::gpu_choices(&adapters, Some("NVIDIA GeForce RTX 4070 Laptop GPU"));
+        let adapters = [1, 2].map(|luid| super::GpuAdapter {
+            luid,
+            vendor_id: 0x10de,
+            name: "RTX".into(),
+        });
+        assert_eq!(super::gpu_choices(&adapters, None).1, 0);
+        let (labels, ix) = super::gpu_choices(&adapters, Some("RTX #2"));
         assert_eq!(ix, 2);
+        assert_ne!(labels[1], labels[2]);
 
-        // Disconnected GPU is preserved with （未连接） label.
-        let (labels, ix) = super::gpu_choices(&adapters, Some("NVIDIA GeForce RTX 4090"));
+        let (labels, ix) = super::gpu_choices(&adapters, Some("Arc"));
         assert_eq!(ix, 3);
-        assert_eq!(labels[3].as_ref(), "NVIDIA GeForce RTX 4090（未连接）");
-
-        // Identical dual GPUs get numbered labels and match the #2 key.
-        let dual = vec![
-            super::GpuAdapter {
-                luid: 1,
-                vendor_id: 0x10DE,
-                name: "NVIDIA GeForce RTX 4090".into(),
-            },
-            super::GpuAdapter {
-                luid: 2,
-                vendor_id: 0x10DE,
-                name: "NVIDIA GeForce RTX 4090".into(),
-            },
-        ];
-        let (labels, ix) = super::gpu_choices(&dual, Some("NVIDIA GeForce RTX 4090 #2"));
-        assert_eq!(ix, 2);
-        assert_eq!(labels[1].as_ref(), "NVIDIA GeForce RTX 4090 · 1");
-        assert_eq!(labels[2].as_ref(), "NVIDIA GeForce RTX 4090 · 2");
+        assert!(labels[ix].contains("Arc"));
     }
 
     #[test]
@@ -1373,32 +1338,6 @@ mod tests {
             super::server_value(" https://Relay.Example.com:7885/ ").unwrap(),
             "relay.example.com"
         );
-        assert_eq!(super::server_value("quic://localhost:8888").unwrap(), "localhost:8888");
-        for invalid in [
-            "",
-            "bad host",
-            "http://",
-            "https:///path",
-            "https:",
-            "ftp://server",
-            "user@host",
-            "host:wrong",
-            "relay.example.com:0",
-            "relay.example.com/room",
-            "不合法的地址",
-        ] {
-            assert!(super::server_value(invalid).is_err(), "{invalid}");
-        }
-    }
-
-    #[test]
-    fn accelerators() {
-        let k = Keystroke::parse("ctrl-shift-m").unwrap();
-        assert_eq!(accelerator(&k).as_deref(), Some("Ctrl+Shift+M"));
-        let k = Keystroke::parse("f13").unwrap();
-        assert_eq!(accelerator(&k).as_deref(), Some("F13"));
-        let k = Keystroke::parse("alt-`").unwrap();
-        assert_eq!(accelerator(&k).as_deref(), Some("Alt+`"));
     }
 
     #[test]

@@ -325,6 +325,9 @@ impl Drop for Capture {
 
 /// Computes the WGC `MinUpdateInterval` in 100 ns units with mild (~1.18x)
 /// headroom to avoid phase-locking without doubling full-res capture traffic.
+/// Minimum WGC capture interval in 100 ns units.
+/// Strictly within `(0.5, 1.0)` frame periods for every clamped FPS in `1..=240`
+/// (formally proved in `proofs/LoopcastProofs/RateControl.lean`).
 pub(crate) fn wgc_min_interval_100ns(target_fps: u32) -> i64 {
     let fps = i64::from(target_fps.clamp(1, 240));
     8_500_000 / fps
@@ -346,22 +349,5 @@ mod tests {
                 .code(),
             E_FAIL
         );
-    }
-
-    #[test]
-    fn pool_dimensions_have_independent_minimums() {
-        for (w, h, expected) in [(0, 0, (2, 2)), (1, 300, (2, 300)), (640, 480, (640, 480))] {
-            let size = pool_size(SizeInt32 { Width: w, Height: h });
-            assert_eq!((size.Width, size.Height), expected);
-        }
-    }
-
-    #[test]
-    fn wgc_min_interval_avoids_2x_oversampling() {
-        for fps in [1u32, 5, 30, 60] {
-            let interval = wgc_min_interval_100ns(fps);
-            assert!(interval > 5_000_000 / i64::from(fps), "fps={fps} interval={interval}");
-            assert!(interval < 10_000_000 / i64::from(fps), "fps={fps} interval={interval}");
-        }
     }
 }

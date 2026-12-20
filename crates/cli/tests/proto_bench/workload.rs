@@ -197,6 +197,7 @@ pub struct ViewerReport {
 pub struct WorkloadConfig {
     pub warmup: Duration,
     pub measure: Duration,
+    pub drain: Duration,
     pub initial_bitrate_bps: u32,
     pub max_bitrate_bps: u32,
     pub min_bitrate_bps: u32,
@@ -209,6 +210,7 @@ impl Default for WorkloadConfig {
         Self {
             warmup: Duration::from_secs(2),
             measure: Duration::from_secs(10),
+            drain: Duration::from_millis(400),
             initial_bitrate_bps: 12_000_000,
             max_bitrate_bps: 100_000_000,
             min_bitrate_bps: 300_000,
@@ -954,7 +956,7 @@ impl BenchStreamer {
             frame_seq += 1;
         }
 
-        tokio::time::sleep(Duration::from_millis(400)).await;
+        tokio::time::sleep(cfg.drain).await;
         let end_stats = self.conn.stats();
         stop.store(true, Ordering::Release);
         queue.close();

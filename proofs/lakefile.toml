@@ -1,0 +1,6 @@
+name = "loopcast-proofs"
+version = "0.1.0"
+defaultTargets = ["LoopcastProofs"]
+
+[[lean_lib]]
+name = "LoopcastProofs"

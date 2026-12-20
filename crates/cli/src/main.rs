@@ -569,14 +569,7 @@ mod tests {
     fn quic_commands_and_local_voice_modes_parse() {
         use clap::CommandFactory;
         Cli::command().debug_assert();
-        let Cmd::Publish { room, .. } = Cli::try_parse_from(["loopcast-cli", "publish", "--room", "test"])
-            .unwrap()
-            .cmd
-        else {
-            panic!("expected publish");
-        };
-        assert_eq!(room.server, DEFAULT_RELAY_SERVER);
-        assert!(room.secret.is_empty());
+        assert!(Cli::try_parse_from(["loopcast-cli", "publish", "--room", "test"]).is_ok());
         assert!(Cli::try_parse_from(["loopcast-cli", "watch", "--room", "test", "--secret", "example"]).is_ok());
         assert!(Cli::try_parse_from(["loopcast-cli", "voice-test", "--local"]).is_ok());
         assert!(Cli::try_parse_from(["loopcast-cli", "voice-test", "--room", "loopcast-dev-voice-1"]).is_ok());

@@ -294,19 +294,19 @@ mod tests {
         assert!(is_render_gpu(0x1)); // Render only
     }
 
+    fn adapter(luid: u64, vendor_id: u32, name: &str) -> GpuAdapter {
+        GpuAdapter {
+            luid,
+            vendor_id,
+            name: name.into(),
+        }
+    }
+
     #[test]
     fn vendor_matching_prioritizes_dgpu_on_hybrid_laptops_when_luid_is_none() {
-        let adapters = vec![
-            AdapterSummary {
-                luid: 100,
-                vendor_id: 0x8086,
-                name: "Intel(R) Iris(R) Xe Graphics".into(),
-            },
-            AdapterSummary {
-                luid: 200,
-                vendor_id: 0x10DE,
-                name: "NVIDIA GeForce RTX 4060 Laptop GPU".into(),
-            },
+        let adapters = [
+            adapter(100, 0x8086, "Intel(R) Iris(R) Xe Graphics"),
+            adapter(200, 0x10DE, "NVIDIA GeForce RTX 4060 Laptop GPU"),
         ];
         // NVIDIA MFT reporting luid=None must pick adapter 200 (0x10DE) before iGPU 100.
         assert_eq!(
@@ -332,58 +332,32 @@ mod tests {
 
     #[test]
     fn adapter_keys_survive_reboot_luid_changes_and_fallback_when_absent() {
-        let boot1 = vec![
-            GpuAdapter {
-                luid: 0x1001,
-                vendor_id: 0x1002,
-                name: "AMD Radeon(TM) Graphics".into(),
-            },
-            GpuAdapter {
-                luid: 0x1002,
-                vendor_id: 0x10DE,
-                name: "NVIDIA GeForce RTX 4070 Laptop GPU".into(),
-            },
+        let boot1 = [
+            adapter(0x1001, 0x1002, "AMD Radeon(TM) Graphics"),
+            adapter(0x1002, 0x10DE, "NVIDIA GeForce RTX 4070 Laptop GPU"),
         ];
         let saved = adapter_key(&boot1, 1);
         assert_eq!(saved, "NVIDIA GeForce RTX 4070 Laptop GPU");
 
         // Windows assigns brand-new LUIDs after reboot; name match resolves the new LUID.
-        let boot2 = vec![
-            GpuAdapter {
-                luid: 0x9001,
-                vendor_id: 0x1002,
-                name: "AMD Radeon(TM) Graphics".into(),
-            },
-            GpuAdapter {
-                luid: 0x9002,
-                vendor_id: 0x10DE,
-                name: "NVIDIA GeForce RTX 4070 Laptop GPU".into(),
-            },
-        ];
+        let mut boot2 = boot1;
+        boot2[0].luid = 0x9001;
+        boot2[1].luid = 0x9002;
         let resolved = resolve_adapter(&boot2, &saved).expect("matches across reboot");
         assert_eq!(resolved.luid, 0x9002);
         assert_eq!(resolved.vendor_id, 0x10DE);
 
         // Unplugged eGPU or missing adapter resolves to None (graceful fallback to automatic).
-        let igpu_only = vec![boot2[0].clone()];
-        assert_eq!(resolve_adapter(&igpu_only, &saved), None);
+        assert_eq!(resolve_adapter(&boot2[..1], &saved), None);
         assert_eq!(resolve_adapter(&boot2, ""), None);
         assert_eq!(resolve_adapter(&boot2, "   "), None);
     }
 
     #[test]
     fn duplicate_identical_gpu_names_are_disambiguated() {
-        let dual = vec![
-            GpuAdapter {
-                luid: 10,
-                vendor_id: 0x10DE,
-                name: "NVIDIA GeForce RTX 4090".into(),
-            },
-            GpuAdapter {
-                luid: 20,
-                vendor_id: 0x10DE,
-                name: "NVIDIA GeForce RTX 4090".into(),
-            },
+        let dual = [
+            adapter(10, 0x10DE, "NVIDIA GeForce RTX 4090"),
+            adapter(20, 0x10DE, "NVIDIA GeForce RTX 4090"),
         ];
         assert_eq!(adapter_key(&dual, 0), "NVIDIA GeForce RTX 4090");
         assert_eq!(adapter_key(&dual, 1), "NVIDIA GeForce RTX 4090 #2");

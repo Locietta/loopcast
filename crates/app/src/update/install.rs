@@ -229,3 +229,44 @@ pub(super) fn apply(dir: &Path, bytes: &[u8]) -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn rejects_unsafe_and_reserved_file_names() {
+    // Path traversal, subdirectories, Windows device aliases and alternate streams.
+    for name in [
+        "../outside",
+        "..",
+        "/root.txt",
+        "C:/root.txt",
+        "C:root.txt",
+        "docs/readme.txt",
+        r"docs\readme.txt",
+        r"..\outside",
+        "notes.txt:stream",
+        "nul",
+        "CON.txt",
+        "com1.log",
+        "COM¹.txt",
+        "LPT².log",
+        "trailing.",
+        "trailing ",
+        "bad\u{1}name",
+        "bad\0name",
+        "wild*card",
+    ] {
+        assert!(file_name(name).is_none(), "{name:?}");
+    }
+    // Portable data, updater state and package-manager markers.
+    for name in [
+        "config",
+        "Logs",
+        "profiles",
+        ".loopcast-previous.exe",
+        ".LOOPCAST-update-x",
+        "install.json",
+        "manifest.json",
+        "scoop-manifest.json",
+    ] {
+        assert!(reserved(name), "{name:?}");
+    }
+}

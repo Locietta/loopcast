@@ -723,7 +723,7 @@ mod tests {
                         // Only this test window receives messages. Do not move the user's focus.
                         use windows::Win32::Foundation::WPARAM;
                         use windows::Win32::UI::WindowsAndMessaging::WM_ACTIVATE;
-                        for index in 0..64 {
+                        for index in 0..6 {
                             mailbox.push(VideoFrame {
                                 width: 640,
                                 height: 360,

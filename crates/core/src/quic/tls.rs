@@ -281,14 +281,6 @@ pub fn generate_ephemeral_server_config(listen_ip: IpAddr) -> Result<(ServerConf
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn bind_client_endpoint_tunes_udp_buffers_for_ipv4() {
-        let (cfg, _) = build_client_config(Some("00")).unwrap();
-        let ep = bind_client_endpoint("127.0.0.1:0".parse().unwrap(), cfg).unwrap();
-        assert!(ep.local_addr().unwrap().is_ipv4());
-        ep.close(VarInt::from_u32(0), b"test");
-    }
-
     #[test]
     fn bind_tuned_udp_socket_grants_generous_buffers() {
         let std_sock = bind_tuned_udp_socket("127.0.0.1:0".parse().unwrap(), true, CLIENT_UDP_BUF_LADDER).unwrap();

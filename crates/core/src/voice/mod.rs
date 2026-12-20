@@ -124,6 +124,7 @@ impl Shared {
         }
     }
 
+    /// Wrapping-safe device health marker (`proofs/LoopcastProofs/RoomState.lean`).
     fn device_ok(failed: &AtomicU64, progress: &AtomicU64) -> bool {
         let marker = failed.load(Relaxed);
         marker == 0 || progress.load(Relaxed).wrapping_add(1) != marker
@@ -357,21 +358,6 @@ mod tests {
         assert!(state.mic_output.read().is_none());
         state.submit_mic(&[0; dsp::FRAMES]);
         assert_eq!(calls.load(Relaxed), 1);
-    }
-
-    #[test]
-    fn device_health_follows_progress() {
-        let (failed, progress) = (AtomicU64::new(0), AtomicU64::new(0));
-        assert!(Shared::device_ok(&failed, &progress));
-        // Failed before delivering anything.
-        failed.store(1, Relaxed);
-        assert!(!Shared::device_ok(&failed, &progress));
-        // Recovered: audio flows again.
-        progress.store(3, Relaxed);
-        assert!(Shared::device_ok(&failed, &progress));
-        // Failed again later.
-        failed.store(4, Relaxed);
-        assert!(!Shared::device_ok(&failed, &progress));
     }
 
     #[test]

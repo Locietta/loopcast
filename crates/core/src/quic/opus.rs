@@ -330,10 +330,13 @@ mod tests {
     fn playout_timestamp_tracks_decoded_tail_after_reordering_and_timer_drain() {
         let pkt = packet();
         let mut dec = OpusAudioDecoder::new(1).unwrap();
-        dec.decode_timestamped(1, 10, &pkt).unwrap();
-        dec.decode_timestamped(3, 30, &pkt).unwrap();
+        assert_eq!(dec.decode_timestamped(1, 10, &pkt).unwrap().len(), 960);
+        assert!(!dec.has_pending());
+        assert!(dec.decode_timestamped(3, 30, &pkt).unwrap().is_empty());
+        assert!(dec.has_pending());
         assert_eq!(dec.last_timestamp_ms, 10);
-        dec.decode_timestamped(2, 20, &pkt).unwrap();
+        assert_eq!(dec.decode_timestamped(2, 20, &pkt).unwrap().len(), 1920);
+        assert!(!dec.has_pending());
         assert_eq!(dec.last_timestamp_ms, 30);
         dec.decode_timestamped(5, 50, &pkt).unwrap();
         dec.drain_ready(Instant::now() + MAX_HOLD).unwrap();
@@ -377,21 +380,5 @@ mod tests {
         let mut dec = OpusAudioDecoder::new(2).unwrap();
         assert_eq!(dec.decode_to_stereo(0, &pkt).unwrap().len(), 1920);
         assert!(OpusAudioEncoder::screen_audio_with_frame_ms(15).is_err());
-    }
-
-    #[test]
-    fn in_order_fast_path_leaves_pending_empty() {
-        let pkt = packet();
-        let mut dec = OpusAudioDecoder::new(1).unwrap();
-        assert!(!dec.has_pending());
-        assert_eq!(dec.decode_timestamped(0, 10, &pkt).unwrap().len(), 960);
-        assert!(!dec.has_pending());
-        assert_eq!(dec.last_timestamp_ms, 10);
-        // Out-of-order packet enters pending until the missing seq arrives.
-        assert!(dec.decode_timestamped(2, 30, &pkt).unwrap().is_empty());
-        assert!(dec.has_pending());
-        assert_eq!(dec.decode_timestamped(1, 20, &pkt).unwrap().len(), 1920);
-        assert!(!dec.has_pending());
-        assert_eq!(dec.last_timestamp_ms, 30);
     }
 }

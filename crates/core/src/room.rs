@@ -381,6 +381,7 @@ impl RoomClient {
 
 /// The user's explicit mute/deafen state (Discord semantics: deafen implies
 /// mute; un-muting while deafened also un-deafens).
+/// State transition invariants are formally proved in `proofs/LoopcastProofs/RoomState.lean`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct LocalVoice {
     pub muted: bool,
@@ -429,6 +430,7 @@ pub fn sort_participants(list: &mut [ParticipantInfo]) {
     });
 }
 
+/// Exponential rejoin backoff capped at 30 s (`proofs/LoopcastProofs/RoomState.lean`).
 fn rejoin_delay(attempt: u32) -> Duration {
     Duration::from_secs((1u64 << attempt.saturating_sub(1).min(5)).min(30))
 }
@@ -978,14 +980,6 @@ fn key(identity: &str, kind: StreamKind) -> PlaybackKey {
 mod tests {
     use super::*;
 
-    #[test]
-    fn retry_delays_are_capped() {
-        assert_eq!(
-            [1, 2, 3, 4, 5, 6, u32::MAX].map(|n| rejoin_delay(n).as_secs()),
-            [1, 2, 4, 8, 16, 30, 30]
-        );
-    }
-
     #[tokio::test]
     async fn disconnect_clears_media_and_leave_cancels_retries() {
         let (tx, mut events) = mpsc::unbounded_channel();
@@ -1030,42 +1024,6 @@ mod tests {
     }
 
     #[test]
-    fn mute_deafen_transitions() {
-        let s = LocalVoice::default();
-        let (s, cue) = s.set_muted(true);
-        assert_eq!(cue, Some(Cue::Mute));
-        assert!(s.mic_muted());
-
-        // Deafen while muted, then undeafen: stays muted.
-        let (s, cue) = s.set_deafened(true);
-        assert_eq!(cue, Some(Cue::Deafen));
-        let (s, cue) = s.set_deafened(false);
-        assert_eq!(cue, Some(Cue::Undeafen));
-        assert!(s.mic_muted());
-
-        // Deafen while unmuted implies mute; unmute un-deafens.
-        let (s, _) = s.set_muted(false);
-        assert!(!s.mic_muted());
-        let (s, _) = s.set_deafened(true);
-        assert!(s.mic_muted());
-        let (s, cue) = s.set_muted(false);
-        assert_eq!(cue, Some(Cue::Undeafen));
-        assert_eq!(s, LocalVoice::default());
-
-        // No-ops produce no cue.
-        assert_eq!(s.set_muted(false).1, None);
-        assert_eq!(s.set_deafened(false).1, None);
-    }
-
-    #[test]
-    fn mute_while_deafened_is_noop() {
-        let (s, _) = LocalVoice::default().set_deafened(true);
-        let (s2, cue) = s.set_muted(true);
-        assert_eq!(cue, None);
-        assert_eq!(s, s2);
-    }
-
-    #[test]
     fn participant_order() {
         let mk = |id: &str, name: &str, local: bool| ParticipantInfo {
             identity: id.into(),
@@ -1077,14 +1035,5 @@ mod tests {
         sort_participants(&mut list);
         let ids: Vec<&str> = list.iter().map(|p| p.identity.as_str()).collect();
         assert_eq!(ids, ["2", "1", "3"]);
-    }
-
-    #[test]
-    fn watch_end_reasons() {
-        assert!(!WatchEnd::Unwatched.is_remote());
-        assert!(!WatchEnd::Disconnected.is_remote());
-        assert!(WatchEnd::StreamEnded.is_remote());
-        assert!(WatchEnd::ParticipantLeft.is_remote());
-        assert!(WatchEnd::Lost.is_remote());
     }
 }

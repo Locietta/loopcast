@@ -1082,18 +1082,20 @@ mod tests {
         );
     }
 
-    #[test]
-    fn s4_five_percent_gilbert_elliott_burst_loss_does_not_trap_cwnd() {
+    fn simulate_burst_loss(
+        mut rng: u64,
+        mut app_rate_bps: u64,
+        limited_rounds: u64,
+        rtt_ms: impl Fn(u64) -> u64,
+    ) -> DeliveryBbr {
         let start = Instant::now();
         let mut t = start;
         let mut bbr = DeliveryBbr::new(Arc::new(DeliveryBbrConfig::default()), start, 1320);
         let mut pn = 0;
-        let rtt = Duration::from_millis(40);
         let mtu = 1320_u64;
 
         // Deterministic Gilbert-Elliott 5% average burst loss (mean burst ~2.5 pkts):
         // p_bad = 0.0211, p_good = 0.40 -> stationary loss ~ 5.0%.
-        let mut rng: u64 = 0x5EED_5404_u64;
         let mut next_f64 = || {
             rng = rng.wrapping_add(0x9E37_79B9_7F4A_7C15);
             let mut z = rng;
@@ -1103,10 +1105,8 @@ mod tests {
         };
         let mut in_burst = false;
 
-        // Start from a low app-limited rate (~3 Mbps, ~11 pkts/round) where a single
-        // 3-4 pkt GE burst exceeds 25% of the round, then ramp up toward an 80 Mbps pipe.
-        let mut app_rate_bps = 3_000_000_u64;
         for round in 0..80 {
+            let rtt = Duration::from_millis(rtt_ms(round));
             let max_pipe_bps = ((bbr.window() as f64 * 8.0) / rtt.as_secs_f64()) as u64;
             let offered_bps = app_rate_bps.min(max_pipe_bps).clamp(1_000_000, 80_000_000);
             let total_pkts = (((offered_bps as f64 / 8.0) * rtt.as_secs_f64()) / mtu as f64).round() as u64;
@@ -1134,7 +1134,7 @@ mod tests {
             }
             let mut acked_pn = ack_start;
             let mut remaining_acked = acked_pkts;
-            let app_limited = round < 10;
+            let app_limited = round < limited_rounds;
             for batch in 0..batches {
                 t += step;
                 let sent_t = t.checked_sub(rtt).unwrap_or(t);
@@ -1149,11 +1149,17 @@ mod tests {
                 }
                 bbr.finish_acks(t, bbr.window().min(total_pkts * mtu), app_limited, Some(acked_pn));
             }
-            if round >= 10 {
+            if !app_limited {
                 app_rate_bps = (app_rate_bps.saturating_mul(115) / 100).min(80_000_000);
             }
         }
 
+        bbr
+    }
+
+    #[test]
+    fn s4_five_percent_gilbert_elliott_burst_loss_does_not_trap_cwnd() {
+        let bbr = simulate_burst_loss(0x5EED_5404, 3_000_000, 10, |_| 40);
         let pacing = bbr.pacing_rate_bps().unwrap();
         assert!(
             pacing >= 45_000_000,
@@ -1164,78 +1170,15 @@ mod tests {
 
     #[test]
     fn s4_jittered_five_percent_gilbert_elliott_burst_does_not_trap_cwnd() {
-        let start = Instant::now();
-        let mut t = start;
-        let mut bbr = DeliveryBbr::new(Arc::new(DeliveryBbrConfig::default()), start, 1320);
-        let mut pn = 0;
-        let mtu = 1320_u64;
-
-        // Model real S4 WAN jitter + 5 ms ACK delay: initial trough dips to 32 ms
-        // while steady zero-queueing smoothed RTT sits at 44-46 ms (+12..14 ms above min_rtt).
-        let mut rng: u64 = 0x5EED_5405_u64;
-        let mut next_f64 = || {
-            rng = rng.wrapping_add(0x9E37_79B9_7F4A_7C15);
-            let mut z = rng;
-            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-            ((z ^ (z >> 31)) >> 11) as f64 * (1.0 / ((1u64 << 53) as f64))
-        };
-        let mut in_burst = false;
-        let mut app_rate_bps = 4_000_000_u64;
-
-        for round in 0..80 {
-            let rtt = if round == 0 {
-                Duration::from_millis(32)
-            } else {
-                Duration::from_millis(44 + (round % 3) as u64)
-            };
-            let max_pipe_bps = ((bbr.window() as f64 * 8.0) / rtt.as_secs_f64()) as u64;
-            let offered_bps = app_rate_bps.min(max_pipe_bps).clamp(1_000_000, 80_000_000);
-            let total_pkts = (((offered_bps as f64 / 8.0) * rtt.as_secs_f64()) / mtu as f64).round() as u64;
-            let total_pkts = total_pkts.max(8);
-
-            let mut lost_pkts = 0u64;
-            for _ in 0..total_pkts {
-                if in_burst {
-                    lost_pkts += 1;
-                    if next_f64() < 0.40 {
-                        in_burst = false;
-                    }
-                } else if next_f64() < 0.0211 {
-                    in_burst = true;
-                    lost_pkts += 1;
-                }
-            }
-            let acked_pkts = total_pkts.saturating_sub(lost_pkts).max(1);
-            let batches = acked_pkts.div_ceil(4).max(1);
-            let step = rtt / batches as u32;
-            let ack_start = pn;
-            for _ in 0..total_pkts {
-                pn += 1;
-                bbr.on_sent(t, mtu, pn);
-            }
-            let mut acked_pn = ack_start;
-            let mut remaining_acked = acked_pkts;
-            let app_limited = round < 8;
-            for batch in 0..batches {
-                t += step;
-                let sent_t = t.checked_sub(rtt).unwrap_or(t);
-                let count = remaining_acked.min(4);
-                remaining_acked -= count;
-                for _ in 0..count {
-                    acked_pn += 1;
-                    bbr.record_ack(t, sent_t, mtu, app_limited, rtt);
-                }
-                if batch == batches / 2 && lost_pkts > 0 {
-                    bbr.record_congestion(false, lost_pkts * mtu);
-                }
-                bbr.finish_acks(t, bbr.window().min(total_pkts * mtu), app_limited, Some(acked_pn));
-            }
-            if round >= 8 {
-                app_rate_bps = (app_rate_bps.saturating_mul(115) / 100).min(80_000_000);
-            }
-        }
-
+        // Initial 32 ms trough followed by 44–46 ms steady-state RTT.
+        let bbr = simulate_burst_loss(
+            0x5EED_5405,
+            4_000_000,
+            8,
+            |round| {
+                if round == 0 { 32 } else { 44 + round % 3 }
+            },
+        );
         let pacing = bbr.pacing_rate_bps().unwrap();
         assert!(
             pacing >= 45_000_000,

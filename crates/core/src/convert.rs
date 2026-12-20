@@ -928,6 +928,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn fit_size_rounds_to_even_without_upscaling() {
+        assert_eq!(fit_size((3440, 1440), (2560, 1440)), (2560, 1072));
+        assert_eq!(fit_size((2560, 1600), (1920, 1080)), (1728, 1080));
+        assert_eq!(fit_size((1080, 1920), (1280, 720)), (404, 720));
+        assert_eq!(fit_size((1280, 720), (1920, 1080)), (1280, 720));
+    }
+
+    #[test]
     #[ignore = "requires GPU video processor"]
     fn synthetic_scrgb_conversion() {
         let gpu = Gpu::new(None).unwrap();

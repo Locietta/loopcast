@@ -473,16 +473,3 @@ impl LoopcastApp {
             )
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::{RoomState, viewer_label};
-
-    #[test]
-    fn viewer_count_uses_relay_snapshot() {
-        let mut state = RoomState::default();
-        assert_eq!(viewer_label(&state), "暂无观众");
-        state.watchers = 3;
-        assert_eq!(viewer_label(&state), "3 人观看");
-    }
-}

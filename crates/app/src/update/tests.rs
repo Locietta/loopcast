@@ -61,74 +61,43 @@ fn accepts_only_newer_stable_releases_with_verified_assets() -> Result<()> {
 
 #[tokio::test]
 async fn mirror_fallback_prefers_cachy_and_tolerates_blocked_github() {
-    let v = Version::new(0, 5, 0);
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Outcome {
+        Ready,
+        Current,
+        Blocked,
+    }
+    use Outcome::*;
+
+    let version = Version::new(0, 5, 0);
     let (state, _rx) = watch::channel(Status::Checking);
-
-    // 1. Mirror ready skips GitHub entirely.
-    let mut called_github = false;
-    let res = check_with(&state, |source| {
-        let v = v.clone();
-        if source.api == GITHUB_API {
-            called_github = true;
-        }
-        async move {
-            if source.api == MIRROR_API {
-                Ok(Status::Ready(v, Arc::new(vec![1])))
-            } else {
-                Err(anyhow::anyhow!("should not be called"))
-            }
-        }
-    })
-    .await;
-    assert!(!called_github);
-    assert!(matches!(res, Ok(Status::Ready(ver, _)) if ver == v));
-
-    // 2. Mirror current + blocked GitHub stays Current (never Failed).
-    let res = check_with(&state, |source| async move {
-        if source.api == MIRROR_API {
-            Ok(Status::Current)
-        } else {
-            Err(anyhow::anyhow!("github blocked"))
-        }
-    })
-    .await;
-    assert!(matches!(res, Ok(Status::Current)));
-
-    // 3. Mirror current + newer release on GitHub adopts GitHub.
-    let res = check_with(&state, |source| {
-        let v = v.clone();
-        async move {
-            if source.api == MIRROR_API {
-                Ok(Status::Current)
-            } else {
-                Ok(Status::Ready(v, Arc::new(vec![2])))
-            }
-        }
-    })
-    .await;
-    assert!(matches!(res, Ok(Status::Ready(ver, _)) if ver == v));
-
-    // 4. Off-mesh mirror failure falls back to GitHub.
-    let res = check_with(&state, |source| async move {
-        if source.api == MIRROR_API {
-            Err(anyhow::anyhow!("off-mesh"))
-        } else {
-            Ok(Status::Current)
-        }
-    })
-    .await;
-    assert!(matches!(res, Ok(Status::Current)));
-
-    // 5. Both failing propagates error.
-    let res = check_with(&state, |source| async move {
-        if source.api == MIRROR_API {
-            Err(anyhow::anyhow!("off-mesh"))
-        } else {
-            Err(anyhow::anyhow!("github down"))
-        }
-    })
-    .await;
-    assert!(res.is_err());
+    for (mirror, github, expected) in [
+        (Ready, None, Ready),
+        (Current, Some(Blocked), Current),
+        (Current, Some(Ready), Ready),
+        (Blocked, Some(Current), Current),
+        (Blocked, Some(Blocked), Blocked),
+    ] {
+        let mut probes = [(MIRROR_API, Some(mirror)), (GITHUB_API, github)].into_iter();
+        let result = check_with(&state, |source| {
+            let (api, outcome) = probes.next().unwrap();
+            assert_eq!(source.api, api);
+            std::future::ready(match outcome.expect("unexpected GitHub probe") {
+                Ready => Ok(Status::Ready(version.clone(), Arc::new(vec![1]))),
+                Current => Ok(Status::Current),
+                Blocked => Err(anyhow::anyhow!("blocked")),
+            })
+        })
+        .await;
+        assert!(probes.all(|(_, outcome)| outcome.is_none()));
+        let actual = match result {
+            Ok(Status::Ready(v, _)) if v == version => Ready,
+            Ok(Status::Current) => Current,
+            Err(_) => Blocked,
+            _ => panic!("unexpected update status"),
+        };
+        assert_eq!(actual, expected, "mirror={mirror:?}, github={github:?}");
+    }
 }
 
 #[tokio::test]
@@ -295,57 +264,23 @@ fn assert_untouched(dir: &std::path::Path) -> Result<()> {
 fn rejects_unsafe_or_incomplete_archives_without_touching_install() -> Result<()> {
     let root = installed()?;
     let dir = root.path();
-    let app: (&str, &[u8]) = ("loopcast.exe", b"MZnew");
-    let mut cases = vec![
+    type Entry = (&'static str, &'static [u8]);
+    let app: Entry = ("loopcast.exe", b"MZnew");
+    let cases: &[&[Entry]] = &[
         // Missing app, or executables that are not PE images.
-        vec![("README.md", &b"new"[..])],
-        vec![("loopcast.exe", b"not a binary")],
-        vec![app, ("helper.DLL", b"text")],
-        vec![app, ("loopcast-cli.exe", b"")],
+        &[("README.md", b"new")],
+        &[("loopcast.exe", b"not a binary")],
+        &[app, ("helper.DLL", b"text")],
+        &[app, ("loopcast-cli.exe", b"")],
         // Exact and case-insensitive duplicates (NTFS is case-insensitive).
-        vec![app, ("README.md", b"a"), ("README.md", b"b")],
-        vec![app, ("README.md", b"a"), ("readme.MD", b"b")],
-        vec![app, ("LOOPCAST.EXE", b"MZnew")],
+        &[app, ("README.md", b"a"), ("README.md", b"b")],
+        &[app, ("README.md", b"a"), ("readme.MD", b"b")],
+        &[app, ("LOOPCAST.EXE", b"MZnew")],
+        &[app, ("../outside", b"x")],
+        &[app, ("Logs", b"x")],
     ];
-    // Path traversal, subdirectories, Windows device aliases and alternate streams.
-    for name in [
-        "../outside",
-        "..",
-        "/root.txt",
-        "C:/root.txt",
-        "C:root.txt",
-        "docs/readme.txt",
-        r"docs\readme.txt",
-        r"..\outside",
-        "notes.txt:stream",
-        "nul",
-        "CON.txt",
-        "com1.log",
-        "COM¹.txt",
-        "LPT².log",
-        "trailing.",
-        "trailing ",
-        "bad\u{1}name",
-        "bad\0name",
-        "wild*card",
-    ] {
-        cases.push(vec![app, (name, b"x")]);
-    }
-    // Portable data, updater state and package-manager markers.
-    for name in [
-        "config",
-        "Logs",
-        "profiles",
-        ".loopcast-previous.exe",
-        ".LOOPCAST-update-x",
-        "install.json",
-        "manifest.json",
-        "scoop-manifest.json",
-    ] {
-        cases.push(vec![app, (name, b"x")]);
-    }
-    for entries in &cases {
-        let Ok(bytes) = archive(entries) else { continue };
+    for &entries in cases {
+        let bytes = archive(entries)?;
         assert!(install::apply(dir, &bytes).is_err(), "accepted {entries:?}");
         assert_untouched(dir)?;
     }

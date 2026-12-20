@@ -835,44 +835,63 @@ mod tests {
     use super::*;
     use crate::video_dgram::{FramePacketizeMeta, interleave_frame_packets, packetize_frame};
 
+    fn frame_packets(frame_id: u32, data: &[u8], parity: usize) -> Vec<Bytes> {
+        let blocks = packetize_frame(
+            FramePacketizeMeta {
+                streamer_id: 5,
+                share_id: 10,
+                gop_id: 1,
+                frame_id,
+                timestamp_us: 1_000 + i64::from(frame_id - 1) * 1_000_000 / 60,
+                codec: VideoCodec::Av1,
+                color_flags: crate::COLOR_BT709,
+                width: 1920,
+                height: 1080,
+                fps: 60,
+                keyframe: frame_id == 1,
+            },
+            data,
+            |_, _, _| parity,
+        )
+        .unwrap();
+        interleave_frame_packets(&blocks, 5)
+            .into_iter()
+            .map(|(_, raw)| raw)
+            .collect()
+    }
+
+    fn inject(rx: &mut VideoReassembler, now: Instant, seq: u32, raw: Bytes) -> Vec<ReassembledFrame> {
+        let pkt = VideoSymbolDatagram::decode(VideoSymbolDatagram::stamp_tx_seq(raw, seq)).unwrap();
+        rx.on_datagram(pkt, now)
+    }
+
+    fn send_frame(
+        rx: &mut VideoReassembler,
+        now: Instant,
+        seq: &mut u32,
+        packets: Vec<Bytes>,
+        lost: &[usize],
+    ) -> Vec<ReassembledFrame> {
+        let mut delivered = Vec::new();
+        for (i, raw) in packets.into_iter().enumerate() {
+            *seq += 1;
+            if !lost.contains(&i) {
+                delivered.extend(inject(rx, now, *seq, raw));
+            }
+        }
+        delivered
+    }
+
     #[test]
     fn reassembler_recovers_burst_losses_via_rs_and_enforces_reference_chain() {
         let mut now = Instant::now();
         let mut rx = VideoReassembler::new(5, 10, now);
         let mut seq = 0u32;
 
-        // Frame 1: 70 KB Keyframe (3 blocks) with m=4 parity per block.
+        // Drop six consecutive packets from the interleaved keyframe.
         let kf_data: Vec<u8> = (0..70_000usize).map(|i| ((i * 17 + 3) & 0xff) as u8).collect();
-        let kf_blocks = packetize_frame(
-            FramePacketizeMeta {
-                streamer_id: 5,
-                share_id: 10,
-                gop_id: 1,
-                frame_id: 1,
-                timestamp_us: 1000,
-                codec: VideoCodec::Av1,
-                color_flags: crate::COLOR_BT709,
-                width: 1920,
-                height: 1080,
-                fps: 60,
-                keyframe: true,
-            },
-            &kf_data,
-            |_, _, _| 4,
-        )
-        .unwrap();
-        let kf_pkts = interleave_frame_packets(&kf_blocks, 5);
-
-        // Drop a 6-packet consecutive burst right in the middle of the interleaved keyframe!
-        let mut delivered = Vec::new();
-        for (i, (_, raw)) in kf_pkts.into_iter().enumerate() {
-            seq += 1;
-            if (10..16).contains(&i) {
-                continue;
-            }
-            let pkt = VideoSymbolDatagram::decode(VideoSymbolDatagram::stamp_tx_seq(raw, seq)).unwrap();
-            delivered.extend(rx.on_datagram(pkt, now));
-        }
+        let packets = frame_packets(1, &kf_data, 4);
+        let delivered = send_frame(&mut rx, now, &mut seq, packets, &[10, 11, 12, 13, 14, 15]);
         assert_eq!(delivered.len(), 1);
         assert!(delivered[0].keyframe);
         assert!(delivered[0].recovered_by_fec);
@@ -880,60 +899,12 @@ mod tests {
         assert!(rx.is_chain_valid());
 
         // Frame 2: P-frame missing 2 source symbols with m=0 -> triggers NACK, then expires & breaks chain.
-        let p2_data = vec![0x22u8; 5_000];
-        let p2_blocks = packetize_frame(
-            FramePacketizeMeta {
-                streamer_id: 5,
-                share_id: 10,
-                gop_id: 1,
-                frame_id: 2,
-                timestamp_us: 17_666,
-                codec: VideoCodec::Av1,
-                color_flags: crate::COLOR_BT709,
-                width: 1920,
-                height: 1080,
-                fps: 60,
-                keyframe: false,
-            },
-            &p2_data,
-            |_, _, _| 0,
-        )
-        .unwrap();
-        let p2_pkts = interleave_frame_packets(&p2_blocks, 5);
-        for (i, (_, raw)) in p2_pkts.into_iter().enumerate() {
-            seq += 1;
-            if i == 1 || i == 3 {
-                continue;
-            }
-            let pkt = VideoSymbolDatagram::decode(VideoSymbolDatagram::stamp_tx_seq(raw, seq)).unwrap();
-            assert!(rx.on_datagram(pkt, now).is_empty());
-        }
+        let p2 = frame_packets(2, &[0x22; 5_000], 0);
+        assert!(send_frame(&mut rx, now, &mut seq, p2, &[1, 3]).is_empty());
 
-        // Frame 3 arrives completely while Frame 2 is still missing -> must NOT be delivered out of order!
-        let p3_data = vec![0x33u8; 2_000];
-        let p3_blocks = packetize_frame(
-            FramePacketizeMeta {
-                streamer_id: 5,
-                share_id: 10,
-                gop_id: 1,
-                frame_id: 3,
-                timestamp_us: 34_333,
-                codec: VideoCodec::Av1,
-                color_flags: crate::COLOR_BT709,
-                width: 1920,
-                height: 1080,
-                fps: 60,
-                keyframe: false,
-            },
-            &p3_data,
-            |_, _, _| 0,
-        )
-        .unwrap();
-        for (_, raw) in interleave_frame_packets(&p3_blocks, 5) {
-            seq += 1;
-            let pkt = VideoSymbolDatagram::decode(VideoSymbolDatagram::stamp_tx_seq(raw, seq)).unwrap();
-            assert!(rx.on_datagram(pkt, now).is_empty());
-        }
+        // A complete frame 3 cannot bypass the missing reference.
+        let p3 = frame_packets(3, &[0x33; 2_000], 0);
+        assert!(send_frame(&mut rx, now, &mut seq, p3, &[]).is_empty());
 
         // After 10 ms reorder grace -> emits NACK for Frame 2 bits 1 & 3!
         now += Duration::from_millis(10);
@@ -958,62 +929,19 @@ mod tests {
         let mut rx = VideoReassembler::new(5, 10, now);
         let mut seq = 0u32;
 
-        // Establish valid chain with a small keyframe (frame 1).
-        let kf = vec![0x11u8; 2_000];
-        let kf_blocks = packetize_frame(
-            FramePacketizeMeta {
-                streamer_id: 5,
-                share_id: 10,
-                gop_id: 1,
-                frame_id: 1,
-                timestamp_us: 1_000,
-                codec: VideoCodec::Av1,
-                color_flags: crate::COLOR_BT709,
-                width: 1920,
-                height: 1080,
-                fps: 60,
-                keyframe: true,
-            },
-            &kf,
-            |_, _, _| 0,
-        )
-        .unwrap();
-        for (_, raw) in interleave_frame_packets(&kf_blocks, 5) {
-            seq += 1;
-            let pkt = VideoSymbolDatagram::decode(VideoSymbolDatagram::stamp_tx_seq(raw, seq)).unwrap();
-            rx.on_datagram(pkt, now);
-        }
+        let kf = frame_packets(1, &[0x11; 2_000], 0);
+        assert_eq!(send_frame(&mut rx, now, &mut seq, kf, &[]).len(), 1);
         assert!(rx.is_chain_valid());
 
         // Frame 2: m=0 P-frame (6 symbols). Drop symbol 1 -> when symbol 3 arrives,
         // poll_nacks fires IMMEDIATELY at 0 ms for bit 1 only!
-        let p2 = vec![0x22u8; 6_000];
-        let p2_blocks = packetize_frame(
-            FramePacketizeMeta {
-                streamer_id: 5,
-                share_id: 10,
-                gop_id: 1,
-                frame_id: 2,
-                timestamp_us: 17_666,
-                codec: VideoCodec::Av1,
-                color_flags: crate::COLOR_BT709,
-                width: 1920,
-                height: 1080,
-                fps: 60,
-                keyframe: false,
-            },
-            &p2,
-            |_, _, _| 0,
-        )
-        .unwrap();
-        let p2_pkts = interleave_frame_packets(&p2_blocks, 5);
-        for (i, (_, raw)) in p2_pkts.iter().enumerate() {
+        let p2_pkts = frame_packets(2, &[0x22; 6_000], 0);
+        for (i, raw) in p2_pkts.iter().enumerate() {
             seq += 1;
             if i == 1 || i == 5 {
                 continue;
             }
-            let pkt = VideoSymbolDatagram::decode(VideoSymbolDatagram::stamp_tx_seq(raw.clone(), seq)).unwrap();
-            rx.on_datagram(pkt, now);
+            inject(&mut rx, now, seq, raw.clone());
             if i == 3 {
                 let nacks = rx.poll_nacks(now, Duration::from_millis(25), true);
                 assert_eq!(nacks.len(), 1);
@@ -1023,30 +951,8 @@ mod tests {
 
         // Frame 3 starts (advances tx_seq by >= 2) -> tail symbol 5 of Frame 2 is NACKed
         // IMMEDIATELY without waiting for retry cooldown!
-        let p3 = vec![0x33u8; 3_000];
-        let p3_blocks = packetize_frame(
-            FramePacketizeMeta {
-                streamer_id: 5,
-                share_id: 10,
-                gop_id: 1,
-                frame_id: 3,
-                timestamp_us: 34_333,
-                codec: VideoCodec::Av1,
-                color_flags: crate::COLOR_BT709,
-                width: 1920,
-                height: 1080,
-                fps: 60,
-                keyframe: false,
-            },
-            &p3,
-            |_, _, _| 0,
-        )
-        .unwrap();
-        for (_, raw) in interleave_frame_packets(&p3_blocks, 5) {
-            seq += 1;
-            let pkt = VideoSymbolDatagram::decode(VideoSymbolDatagram::stamp_tx_seq(raw, seq)).unwrap();
-            rx.on_datagram(pkt, now);
-        }
+        let p3 = frame_packets(3, &[0x33; 3_000], 0);
+        assert!(send_frame(&mut rx, now, &mut seq, p3, &[]).is_empty());
         let tail_nacks = rx.poll_nacks(now, Duration::from_millis(25), true);
         assert_eq!(tail_nacks.len(), 1);
         assert_eq!(tail_nacks[0].missing_bitmap, 1 << 5);
@@ -1060,9 +966,7 @@ mod tests {
         // Deliver the 2 repairs -> both Frame 2 and Frame 3 deliver immediately!
         for &idx in &[1usize, 5usize] {
             seq += 1;
-            let pkt =
-                VideoSymbolDatagram::decode(VideoSymbolDatagram::stamp_tx_seq(p2_pkts[idx].1.clone(), seq)).unwrap();
-            let delivered = rx.on_datagram(pkt, now);
+            let delivered = inject(&mut rx, now, seq, p2_pkts[idx].clone());
             if idx == 5 {
                 assert_eq!(delivered.len(), 2);
                 assert_eq!(delivered[0].frame_id, 2);
@@ -1071,44 +975,17 @@ mod tests {
         }
 
         // Frame 4: m=2 RS parity, drop 3 consecutive source symbols (0, 1, 2).
-        // As soon as symbol 3 arrives, FEC is mathematically exhausted -> 0 ms NACK for 0..2;
-        // when symbol 4 arrives -> 0 ms NACK for symbol 2!
-        let p4 = vec![0x44u8; 8_000];
-        let p4_blocks = packetize_frame(
-            FramePacketizeMeta {
-                streamer_id: 5,
-                share_id: 10,
-                gop_id: 1,
-                frame_id: 4,
-                timestamp_us: 51_000,
-                codec: VideoCodec::Av1,
-                color_flags: crate::COLOR_BT709,
-                width: 1920,
-                height: 1080,
-                fps: 60,
-                keyframe: false,
-            },
-            &p4,
-            |_, _, _| 2,
-        )
-        .unwrap();
-        let p4_pkts = interleave_frame_packets(&p4_blocks, 5);
-        for (i, (_, raw)) in p4_pkts.iter().take(4).enumerate() {
-            seq += 1;
-            if i < 3 {
-                continue;
-            }
-            let pkt = VideoSymbolDatagram::decode(VideoSymbolDatagram::stamp_tx_seq(raw.clone(), seq)).unwrap();
-            rx.on_datagram(pkt, now);
-        }
+        // Symbols 3 and 4 trigger immediate NACKs for bits 0–1 and 2 respectively.
+        let p4_pkts = frame_packets(4, &[0x44; 8_000], 2);
+        seq += 4;
+        inject(&mut rx, now, seq, p4_pkts[3].clone());
         let early1 = rx.poll_nacks(now, Duration::from_millis(40), true);
         assert_eq!(early1.len(), 1);
         assert_eq!(early1[0].frame_id, 4);
         assert_eq!(early1[0].missing_bitmap, 0b011);
 
         seq += 1;
-        let pkt4 = VideoSymbolDatagram::decode(VideoSymbolDatagram::stamp_tx_seq(p4_pkts[4].1.clone(), seq)).unwrap();
-        rx.on_datagram(pkt4, now);
+        inject(&mut rx, now, seq, p4_pkts[4].clone());
         let early2 = rx.poll_nacks(now, Duration::from_millis(40), true);
         assert_eq!(early2.len(), 1);
         assert_eq!(early2[0].frame_id, 4);
@@ -1168,62 +1045,20 @@ mod tests {
         let mut rx = VideoReassembler::new(5, 10, now);
         let mut seq = 0u32;
 
-        // Establish valid chain with keyframe (frame 1).
-        let kf = vec![0x11u8; 2_000];
-        let kf_blocks = packetize_frame(
-            FramePacketizeMeta {
-                streamer_id: 5,
-                share_id: 10,
-                gop_id: 1,
-                frame_id: 1,
-                timestamp_us: 1_000,
-                codec: VideoCodec::Av1,
-                color_flags: crate::COLOR_BT709,
-                width: 1920,
-                height: 1080,
-                fps: 60,
-                keyframe: true,
-            },
-            &kf,
-            |_, _, _| 0,
-        )
-        .unwrap();
-        for (_, raw) in interleave_frame_packets(&kf_blocks, 5) {
-            seq += 1;
-            let pkt = VideoSymbolDatagram::decode(VideoSymbolDatagram::stamp_tx_seq(raw, seq)).unwrap();
-            rx.on_datagram(pkt, now);
-        }
+        let kf = frame_packets(1, &[0x11; 2_000], 0);
+        assert_eq!(send_frame(&mut rx, now, &mut seq, kf, &[]).len(), 1);
+        assert!(rx.is_chain_valid());
 
         // Frame 2: simulate an UPLINK drop of symbol 1 (relay never sent symbol 1 yet,
         // so viewer sees strictly consecutive downlink tx_seq!). Must NOT fire 0 ms NACK!
-        let p2 = vec![0x22u8; 6_000];
-        let p2_blocks = packetize_frame(
-            FramePacketizeMeta {
-                streamer_id: 5,
-                share_id: 10,
-                gop_id: 1,
-                frame_id: 2,
-                timestamp_us: 17_666,
-                codec: VideoCodec::Av1,
-                color_flags: crate::COLOR_BT709,
-                width: 1920,
-                height: 1080,
-                fps: 60,
-                keyframe: false,
-            },
-            &p2,
-            |_, _, _| 0,
-        )
-        .unwrap();
-        let p2_pkts = interleave_frame_packets(&p2_blocks, 5);
-        for (i, (_, raw)) in p2_pkts.iter().enumerate() {
+        let p2_pkts = frame_packets(2, &[0x22; 6_000], 0);
+        for (i, raw) in p2_pkts.iter().enumerate() {
             if i == 1 {
                 // Uplink drop: relay did NOT increment viewer's tx_seq!
                 continue;
             }
             seq += 1;
-            let pkt = VideoSymbolDatagram::decode(VideoSymbolDatagram::stamp_tx_seq(raw.clone(), seq)).unwrap();
-            rx.on_datagram(pkt, now);
+            inject(&mut rx, now, seq, raw.clone());
             assert!(
                 rx.poll_nacks(now, Duration::from_millis(25), true).is_empty(),
                 "must not fire premature 0 ms viewer NACK when downlink tx_seq has zero gaps"
@@ -1232,30 +1067,8 @@ mod tests {
 
         // Next frame starts with consecutive tx_seq; still zero NACK at 2 ms,
         // then fallback NACK fires at 12 ms if relay uplink RS never recovered symbol 1.
-        let p3 = vec![0x33u8; 2_000];
-        let p3_blocks = packetize_frame(
-            FramePacketizeMeta {
-                streamer_id: 5,
-                share_id: 10,
-                gop_id: 1,
-                frame_id: 3,
-                timestamp_us: 34_333,
-                codec: VideoCodec::Av1,
-                color_flags: crate::COLOR_BT709,
-                width: 1920,
-                height: 1080,
-                fps: 60,
-                keyframe: false,
-            },
-            &p3,
-            |_, _, _| 0,
-        )
-        .unwrap();
-        for (_, raw) in interleave_frame_packets(&p3_blocks, 5) {
-            seq += 1;
-            let pkt = VideoSymbolDatagram::decode(VideoSymbolDatagram::stamp_tx_seq(raw, seq)).unwrap();
-            rx.on_datagram(pkt, now);
-        }
+        let p3 = frame_packets(3, &[0x33; 2_000], 0);
+        assert!(send_frame(&mut rx, now, &mut seq, p3, &[]).is_empty());
         now += Duration::from_millis(2);
         assert!(rx.poll_nacks(now, Duration::from_millis(25), true).is_empty());
         now += Duration::from_millis(12);

@@ -147,20 +147,27 @@ pub struct RateControlTargets {
 /// AV1 (~0.65x) and HEVC (~0.78x) deliver equal or better perceptual clarity
 /// at significantly lower bitrates, saving bandwidth and delaying quality
 /// ladder downgrades on constrained links.
-pub fn codec_bitrate_scale(codec: VideoCodec) -> f64 {
+/// Exact integer bitrate scaling percentage (`100` = 1.0x) matching
+/// `proofs/LoopcastProofs/RateControl.lean`.
+pub fn codec_bitrate_scale_pct(codec: VideoCodec) -> u32 {
     match codec {
-        VideoCodec::H264 => 1.0,
-        VideoCodec::Hevc => 0.78,
-        VideoCodec::Av1 => 0.65,
+        VideoCodec::H264 => 100,
+        VideoCodec::Hevc => 78,
+        VideoCodec::Av1 => 65,
     }
 }
 
+pub fn codec_bitrate_scale(codec: VideoCodec) -> f64 {
+    f64::from(codec_bitrate_scale_pct(codec)) / 100.0
+}
+
 /// Scales an H.264-calibrated bitrate budget (`bps`) for `codec`.
+/// Invariants are formally proved in `proofs/LoopcastProofs/RateControl.lean`.
 pub fn scale_bitrate_for_codec(bps: u32, codec: VideoCodec) -> u32 {
     if bps == 0 {
         return 0;
     }
-    let scaled = (f64::from(bps) * codec_bitrate_scale(codec)).round() as u32;
+    let scaled = ((u64::from(bps) * u64::from(codec_bitrate_scale_pct(codec)) + 50) / 100) as u32;
     scaled.max(250_000.min(bps))
 }
 
@@ -168,6 +175,7 @@ pub fn scale_bitrate_for_codec(bps: u32, codec: VideoCodec) -> u32 {
 /// 1.25x peak ceiling and a 300 ms HRD buffer (`mean_bps * 3 / 80` bytes) so
 /// static scenes save bandwidth while complex motion and IDRs stay sharp with
 /// tighter frame-level latency for BBR/QUIC pacing.
+/// Invariants are formally proved in `proofs/LoopcastProofs/RateControl.lean`.
 pub fn rate_control_targets(mean_bps: u32) -> RateControlTargets {
     let mean = mean_bps.max(1);
     RateControlTargets {
@@ -806,32 +814,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn peak_constrained_vbr_targets_scale_and_saturate() {
-        let t = rate_control_targets(8_000_000);
-        assert_eq!(t.mean_bps, 8_000_000);
-        assert_eq!(t.peak_bps, 10_000_000); // 1.25x peak ceiling
-        assert_eq!(t.hrd_buffer_bytes, 300_000); // 300 ms at 8 Mbps
-
-        let zero = rate_control_targets(0);
-        assert_eq!(zero.mean_bps, 1);
-        assert_eq!(zero.peak_bps, 1);
-        assert_eq!(zero.hrd_buffer_bytes, 1);
-
-        let max = rate_control_targets(u32::MAX);
-        assert_eq!(max.mean_bps, u32::MAX);
-        assert_eq!(max.peak_bps, u32::MAX);
-        assert_eq!(max.hrd_buffer_bytes, ((u64::from(u32::MAX) * 3) / 80) as u32);
-    }
-
-    #[test]
-    fn codec_bitrate_scaling_reflects_av1_and_hevc_efficiency() {
-        assert_eq!(scale_bitrate_for_codec(8_000_000, VideoCodec::H264), 8_000_000);
-        assert_eq!(scale_bitrate_for_codec(8_000_000, VideoCodec::Hevc), 6_240_000);
-        assert_eq!(scale_bitrate_for_codec(8_000_000, VideoCodec::Av1), 5_200_000);
-        assert_eq!(scale_bitrate_for_codec(0, VideoCodec::Av1), 0);
-    }
-
-    #[test]
     fn encoder_priority_strictly_matches_selected_adapter_and_vendor() {
         // Exact LUID match wins (0), different LUID is rejected (None).
         assert_eq!(
@@ -856,20 +838,6 @@ mod tests {
             encoder_priority_for_adapter(None, "Hardware H.264 MFT", 200, 0x10DE),
             Some(2)
         );
-    }
-
-    #[test]
-    fn video_codec_metadata_and_preference_order() {
-        assert_eq!(
-            VideoCodec::PREFERRED_ORDER,
-            [VideoCodec::Av1, VideoCodec::Hevc, VideoCodec::H264]
-        );
-        assert_eq!(mf_subtype(VideoCodec::H264), MFVideoFormat_H264);
-        assert_eq!(mf_subtype(VideoCodec::Hevc), MFVideoFormat_HEVC);
-        assert_eq!(mf_subtype(VideoCodec::Av1), MFVideoFormat_AV1);
-        assert_eq!(VideoCodec::H264.name(), "H.264");
-        assert_eq!(VideoCodec::Hevc.name(), "HEVC");
-        assert_eq!(VideoCodec::Av1.name(), "AV1");
     }
 
     /// `cargo test -p loopcast-core -- --ignored --nocapture hardware_encoder_probe`

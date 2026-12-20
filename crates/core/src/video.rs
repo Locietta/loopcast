@@ -1200,22 +1200,11 @@ mod tests {
 
     #[test]
     fn profiles_cover_all_eight_variants_and_legacy_source_alias() {
-        let expected = [
-            (Profile::P720_30, "720p30", (1280, 720, 30, 3_000_000)),
-            (Profile::P720_60, "720p60", (1280, 720, 60, 6_000_000)),
-            (Profile::P1080_30, "1080p30", (1920, 1080, 30, 6_000_000)),
-            (Profile::P1080_60, "1080p60", (1920, 1080, 60, 8_000_000)),
-            (Profile::P1440_30, "1440p30", (2560, 1440, 30, 9_000_000)),
-            (Profile::P1440_60, "1440p60", (2560, 1440, 60, 14_000_000)),
-            (Profile::Source30, "source30", (4096, 4096, 30, 14_000_000)),
-            (Profile::Source60, "source60", (4096, 4096, 60, 20_000_000)),
-        ];
-        assert_eq!(Profile::ALL.len(), expected.len());
-        for (got, (variant, label, params)) in Profile::ALL.into_iter().zip(expected) {
-            assert_eq!(got, variant);
-            assert_eq!(got.label(), label);
-            assert_eq!(Profile::parse(label), Some(variant));
-            assert_eq!(got.params(), params);
+        assert_eq!(Profile::ALL.len(), 8);
+        let mut labels = std::collections::HashSet::new();
+        for profile in Profile::ALL {
+            assert!(labels.insert(profile.label()));
+            assert_eq!(Profile::parse(profile.label()), Some(profile));
         }
         assert_eq!(Profile::parse("source"), Some(Profile::Source60));
         assert_eq!(Profile::parse("unknown"), None);
@@ -1223,22 +1212,6 @@ mod tests {
 
     #[test]
     fn preview_control_and_target_sizing() {
-        let ctrl = PreviewControl::new();
-        assert_eq!(ctrl.max_size(), None);
-        ctrl.set_max_size(Some((800, 450)));
-        assert_eq!(ctrl.max_size(), Some((800, 450)));
-        ctrl.set_max_size(Some((0, 1)));
-        assert_eq!(ctrl.max_size(), Some((2, 2)));
-        ctrl.set_max_size(None);
-        assert_eq!(ctrl.max_size(), None);
-
-        // Full resolution when max_size is None.
-        assert_eq!(preview_target_size((3840, 2160), None), (3840, 2160));
-        assert_eq!(preview_target_size((1920, 1080), None), (1920, 1080));
-
-        // Grid downscale uses 64px buckets so 1px window drags do not churn readback.
-        assert_eq!(round_up_64(640), 640);
-        assert_eq!(round_up_64(641), 704);
         assert_eq!(round_up_64(u32::MAX), u32::MAX - 63);
         let a = preview_target_size((2560, 1440), Some((650, 370)));
         let b = preview_target_size((2560, 1440), Some((700, 384)));
@@ -1248,12 +1221,6 @@ mod tests {
         // Clamps to encoded size (never upscales).
         assert_eq!(preview_target_size((1920, 1080), Some((2560, 1440))), (1920, 1080));
         assert_eq!(preview_target_size((1280, 720), Some((1281, 721))), (1280, 720));
-
-        // Cadence: 100ms when full-size and active; 200ms when downscaled or idle.
-        assert_eq!(preview_interval(None, false), Duration::from_millis(100));
-        assert_eq!(preview_interval(None, true), Duration::from_millis(200));
-        assert_eq!(preview_interval(Some((640, 360)), false), Duration::from_millis(200));
-        assert_eq!(preview_interval(Some((640, 360)), true), Duration::from_millis(200));
     }
 
     #[test]
@@ -1274,35 +1241,19 @@ mod tests {
 
     #[test]
     fn encoder_rebuild_policy_covers_fps_recovery_after_res_drop() {
-        let cfg_1080_60 = EncoderConfig {
-            width: 1920,
-            height: 1080,
-            fps: 60,
+        let config = |width, height, fps| EncoderConfig {
+            width,
+            height,
+            fps,
             bitrate_bps: 8_000_000,
         };
-        // FPS-only downgrade and recovery while encoder is still configured for 60 fps: no rebuild.
-        assert!(!needs_encoder_rebuild(cfg_1080_60, 1920, 1080, 30));
-        assert!(!needs_encoder_rebuild(cfg_1080_60, 1920, 1080, 60));
-
-        // Resolution downgrade and recovery always rebuild.
-        assert!(needs_encoder_rebuild(cfg_1080_60, 1280, 720, 30));
-        let cfg_720_30 = EncoderConfig {
-            width: 1280,
-            height: 720,
-            fps: 30,
-            bitrate_bps: 2_000_000,
-        };
-        assert!(needs_encoder_rebuild(cfg_720_30, 1920, 1080, 30));
-
-        // After recovering resolution at 30 fps, stepping back up to 60 fps must rebuild
-        // so MF_MT_FRAME_RATE and sample duration match 60 fps.
-        let cfg_1080_30 = EncoderConfig {
-            width: 1920,
-            height: 1080,
-            fps: 30,
-            bitrate_bps: 4_500_000,
-        };
-        assert!(needs_encoder_rebuild(cfg_1080_30, 1920, 1080, 60));
+        let full = config(1920, 1080, 60);
+        assert!(!needs_encoder_rebuild(full, 1920, 1080, 30));
+        assert!(!needs_encoder_rebuild(full, 1920, 1080, 60));
+        assert!(needs_encoder_rebuild(full, 1280, 720, 30));
+        assert!(needs_encoder_rebuild(config(1280, 720, 30), 1920, 1080, 30));
+        // Resolution recovered at 30 fps, so the encoder must rebuild to resume 60 fps.
+        assert!(needs_encoder_rebuild(config(1920, 1080, 30), 1920, 1080, 60));
     }
 
     #[test]

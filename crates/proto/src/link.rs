@@ -376,34 +376,39 @@ impl LinkSample {
 mod tests {
     use super::*;
 
-    #[test]
-    fn idle_is_unsampled_and_stalled_queues_can_pause_video() {
-        let mut link = LinkSample::default();
-        let mut c = Counters {
+    fn initial_counters() -> Counters {
+        Counters {
             at: Instant::now(),
             sent: 0,
             lost: 0,
             bytes: 0,
+        }
+    }
+
+    #[test]
+    fn idle_is_unsampled_and_stalled_queues_can_pause_video() {
+        let mut link = LinkSample::default();
+        let mut c = initial_counters();
+        let mut tick = |sent: u64, lost: u64, age| {
+            c.sent += sent;
+            c.lost += lost;
+            c.bytes += sent * 1000;
+            let result = link.update(
+                c,
+                60_000,
+                Some(10_000_000),
+                Duration::from_millis(20),
+                Duration::from_millis(age),
+            );
+            c.at += Duration::from_millis(250);
+            result
         };
-        let mut tick = |c, age| link.update(c, 60_000, Some(10_000_000), Duration::from_millis(20), age);
-        assert_eq!(tick(c, Duration::ZERO), None);
-        c.at += Duration::from_millis(250);
-        assert_eq!(tick(c, Duration::ZERO), None);
-        c.at += Duration::from_millis(250);
-        assert_eq!(tick(c, Duration::from_millis(100)).unwrap().bps, 1);
-        c.at += Duration::from_millis(250);
-        c.sent = 10;
-        c.bytes = 10_000;
-        assert_eq!(tick(c, Duration::ZERO).unwrap().bps, 9_400_000);
-        c.at += Duration::from_millis(250);
-        c.sent += 10;
-        c.bytes += 10_000;
-        assert_eq!(tick(c, Duration::from_millis(90)).unwrap().bps, 240_000);
-        c.at += Duration::from_millis(250);
-        c.sent += 100;
-        c.lost += 8;
-        c.bytes += 100_000;
-        let congested = tick(c, Duration::ZERO).unwrap();
+        assert_eq!(tick(0, 0, 0), None);
+        assert_eq!(tick(0, 0, 0), None);
+        assert_eq!(tick(0, 0, 100).unwrap().bps, 1);
+        assert_eq!(tick(10, 0, 0).unwrap().bps, 9_400_000);
+        assert_eq!(tick(10, 0, 90).unwrap().bps, 240_000);
+        let congested = tick(100, 8, 0).unwrap();
         assert_eq!(congested.loss_ppm, 80_000);
         assert!(congested.bps < 3_200_000);
     }
@@ -554,170 +559,73 @@ mod tests {
     #[test]
     fn five_point_eight_percent_ge_loss_does_not_double_discount_spiral() {
         let mut link = LinkSample::default();
-        let mut c = Counters {
-            at: Instant::now(),
-            sent: 0,
-            lost: 0,
-            bytes: 0,
-        };
+        let mut c = initial_counters();
         link.update(c, 500_000, Some(6_000_000), Duration::from_millis(40), Duration::ZERO);
 
-        // Closed-loop 40 ticks (10 s) at 5.8% flat-RTT loss starting from 6 Mbps
-        // with low app-limited pacing (6 Mbps) while cwnd supports 100 Mbps:
-        // must never double-discount into a downward spiral, and must climb cleanly.
-        let mut send_bps = 6_000_000.0_f64;
-        for _ in 0..40 {
-            c.at += Duration::from_millis(250);
-            let delta_bytes = (send_bps * 0.25 / 8.0) as u64;
-            let sent_pkts = (delta_bytes / 1200).max(50);
-            let lost_pkts = (sent_pkts as f64 * 0.058).round() as u64;
-            c.sent += sent_pkts;
-            c.lost += lost_pkts;
-            c.bytes += delta_bytes;
-            let b = link
-                .update(c, 500_000, Some(6_000_000), Duration::from_millis(40), Duration::ZERO)
-                .unwrap();
-            send_bps = (b.bps as f64).min(60_000_000.0);
+        let mut send_bps = 6_000_000_u64;
+        for (ticks, pacing, minimum) in [(40, 6_000_000, 12_000_000), (20, 50_000_000, 42_000_000)] {
+            for _ in 0..ticks {
+                c.at += Duration::from_millis(250);
+                let bytes = send_bps / 8 / 4;
+                let packets = (bytes / 1200).max(50);
+                c.sent += packets;
+                c.lost += (packets as f64 * 0.058).round() as u64;
+                c.bytes += bytes;
+                let budget = link
+                    .update(c, 500_000, Some(pacing), Duration::from_millis(40), Duration::ZERO)
+                    .unwrap();
+                send_bps = u64::from(budget.bps).min(60_000_000);
+            }
+            assert!(send_bps >= minimum, "pacing={pacing}, got {send_bps} bps");
         }
-        assert!(
-            send_bps >= 12_000_000.0,
-            "5.8% flat-RTT loss must not double-discount spiral even with stuck pacing; expected >=12 Mbps, got {send_bps}"
-        );
-
-        // And with healthy DeliveryBbr pacing (50 Mbps), must converge near net pacing (~47 Mbps).
-        for _ in 0..20 {
-            c.at += Duration::from_millis(250);
-            let delta_bytes = (send_bps * 0.25 / 8.0) as u64;
-            let sent_pkts = (delta_bytes / 1200).max(50);
-            let lost_pkts = (sent_pkts as f64 * 0.058).round() as u64;
-            c.sent += sent_pkts;
-            c.lost += lost_pkts;
-            c.bytes += delta_bytes;
-            let b = link
-                .update(c, 500_000, Some(50_000_000), Duration::from_millis(40), Duration::ZERO)
-                .unwrap();
-            send_bps = (b.bps as f64).min(60_000_000.0);
-        }
-        assert!(
-            send_bps >= 42_000_000.0,
-            "5.8% flat-RTT loss with 50 Mbps pacing should reach >=42 Mbps, got {send_bps}"
-        );
     }
 
     #[test]
     fn isolated_rtt_blip_and_flat_loss_burst_keep_fec_enabled_while_queueing_disables_it() {
         let mut link = LinkSample::default();
-        let mut c = Counters {
-            at: Instant::now(),
-            sent: 0,
-            lost: 0,
-            bytes: 0,
+        let mut c = initial_counters();
+        link.update(c, 400_000, Some(40_000_000), Duration::from_millis(25), Duration::ZERO);
+
+        let mut tick = |rtt, lost: u64| {
+            c.at += Duration::from_millis(250);
+            c.sent += 200;
+            c.lost += lost;
+            c.bytes += 240_000;
+            link.update(c, 400_000, Some(40_000_000), Duration::from_millis(rtt), Duration::ZERO);
+            link.is_queueing_congested()
         };
-        link.update(c, 400_000, Some(40_000_000), Duration::from_millis(25), Duration::ZERO);
-
-        // Baseline clean ticks establish 25 ms min-RTT.
         for _ in 0..3 {
-            c.at += Duration::from_millis(250);
-            c.sent += 200;
-            c.bytes += 240_000;
-            link.update(c, 400_000, Some(40_000_000), Duration::from_millis(25), Duration::ZERO);
+            assert!(!tick(25, 0));
         }
-        assert!(!link.is_queueing_congested());
-
-        // Single route-flip RTT spike (+25 ms) must not disable FEC.
-        c.at += Duration::from_millis(250);
-        c.sent += 200;
-        c.bytes += 240_000;
-        link.update(c, 400_000, Some(40_000_000), Duration::from_millis(50), Duration::ZERO);
-        assert!(!link.is_queueing_congested());
-
-        // Flat-RTT 12% random loss bursts must also keep FEC enabled.
+        assert!(!tick(50, 0));
         for _ in 0..6 {
-            c.at += Duration::from_millis(250);
-            c.sent += 200;
-            c.lost += 24;
-            c.bytes += 240_000;
-            link.update(c, 400_000, Some(40_000_000), Duration::from_millis(25), Duration::ZERO);
-            assert!(!link.is_queueing_congested());
+            assert!(!tick(25, 24));
         }
-
-        // Sustained queueing delay (2+ consecutive ticks) must trigger queueing_congested.
-        for _ in 0..2 {
-            c.at += Duration::from_millis(250);
-            c.sent += 200;
-            c.bytes += 240_000;
-            link.update(c, 400_000, Some(40_000_000), Duration::from_millis(55), Duration::ZERO);
-        }
-        assert!(link.is_queueing_congested());
-
-        // Clean ticks recover rapidly.
-        c.at += Duration::from_millis(250);
-        c.sent += 200;
-        c.bytes += 240_000;
-        link.update(c, 400_000, Some(40_000_000), Duration::from_millis(25), Duration::ZERO);
-        assert!(!link.is_queueing_congested());
+        tick(55, 0);
+        assert!(tick(55, 0));
+        assert!(!tick(25, 0));
     }
 
     #[test]
     fn signal_levels_and_change_thresholds() {
-        let excellent = NetworkStats {
-            rtt_ms: 28,
-            loss_ppm: 5_000,
-        };
-        assert_eq!(excellent.signal_level(), SignalLevel::Excellent);
-        assert_eq!(excellent.bars(), 4);
+        let stats = |rtt_ms, loss_ppm| NetworkStats { rtt_ms, loss_ppm };
+        for (sample, level, bars) in [
+            (stats(28, 5_000), SignalLevel::Excellent, 4),
+            (stats(95, 0), SignalLevel::Good, 3),
+            (stats(20, 25_000), SignalLevel::Good, 3),
+            (stats(180, 50_000), SignalLevel::Fair, 2),
+            (stats(260, 0), SignalLevel::Poor, 1),
+            (stats(30, 100_000), SignalLevel::Poor, 1),
+        ] {
+            assert_eq!((sample.signal_level(), sample.bars()), (level, bars), "{sample:?}");
+        }
 
-        let good_by_rtt = NetworkStats {
-            rtt_ms: 95,
-            loss_ppm: 0,
-        };
-        assert_eq!(good_by_rtt.signal_level(), SignalLevel::Good);
-        assert_eq!(good_by_rtt.bars(), 3);
-
-        let good_by_loss = NetworkStats {
-            rtt_ms: 20,
-            loss_ppm: 25_000,
-        };
-        assert_eq!(good_by_loss.signal_level(), SignalLevel::Good);
-
-        let fair = NetworkStats {
-            rtt_ms: 180,
-            loss_ppm: 50_000,
-        };
-        assert_eq!(fair.signal_level(), SignalLevel::Fair);
-        assert_eq!(fair.bars(), 2);
-
-        let poor_by_rtt = NetworkStats {
-            rtt_ms: 260,
-            loss_ppm: 0,
-        };
-        assert_eq!(poor_by_rtt.signal_level(), SignalLevel::Poor);
-        assert_eq!(poor_by_rtt.bars(), 1);
-
-        let poor_by_loss = NetworkStats {
-            rtt_ms: 30,
-            loss_ppm: 100_000,
-        };
-        assert_eq!(poor_by_loss.signal_level(), SignalLevel::Poor);
-
-        // First reading always triggers; tiny jitter within the same level does not.
-        assert!(NetworkStats::changed_significantly(None, excellent));
-        assert!(!NetworkStats::changed_significantly(
-            Some(excellent),
-            NetworkStats {
-                rtt_ms: 35,
-                loss_ppm: 8_000,
-            }
-        ));
-        // Crossing signal tier or >=15 ms RTT shift triggers.
-        assert!(NetworkStats::changed_significantly(
-            Some(excellent),
-            NetworkStats {
-                rtt_ms: 45,
-                loss_ppm: 5_000,
-            }
-        ));
-        assert!(NetworkStats::changed_significantly(Some(excellent), good_by_loss));
+        let baseline = stats(28, 5_000);
+        assert!(NetworkStats::changed_significantly(None, baseline));
+        let changed = |next| NetworkStats::changed_significantly(Some(baseline), next);
+        assert!(!changed(stats(35, 8_000)));
+        assert!(changed(stats(45, 5_000)));
+        assert!(changed(stats(20, 25_000)));
     }
 
     #[test]

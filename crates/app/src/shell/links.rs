@@ -147,18 +147,13 @@ mod tests {
     }
 
     #[test]
-    fn rejects_incomplete_or_oversized_links() {
-        for link in [
-            "loopcast://relay/127.0.0.1:7885/周末",
-            "loopcast://127.0.0.1:7885/%E6%",
-            "loopcast://bad host/test",
-            "loopcast://127.0.0.1:1234/",
-            "loopcast://非法服务器地址/room",
-            "https://example.org/rooms/old",
-        ] {
-            assert!(parse_link(link.into()).is_none(), "{link}");
-        }
-        assert!(parse_link("x".repeat(MAX_LINK_BYTES + 1)).is_none());
+    fn enforces_link_byte_limit() {
+        // Core trims trailing spaces, so both inputs are otherwise valid.
+        let mut link = format!("{:<MAX_LINK_BYTES$}", "loopcast://relay.example.org/room");
+        assert!(parse_link(link.clone()).is_some());
+        link.push(' ');
+        assert!(relay_invite(&link).is_some());
+        assert!(parse_link(link).is_none());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -3,3 +3,4 @@ target/
 .worktrees/
 /AGENTS.local.md
 /notes/runs/
+proofs/.lake/

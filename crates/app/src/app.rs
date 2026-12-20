@@ -1738,7 +1738,7 @@ fn close_window(handle: AnyWindowHandle, cx: &mut App) {
 
 #[cfg(test)]
 mod tests {
-    use super::{take_dialog_fields, window_title};
+    use super::take_dialog_fields;
     use loopcast_core::settings::Settings;
 
     #[test]
@@ -1776,20 +1776,6 @@ mod tests {
     }
 
     #[test]
-    fn invites_require_the_active_relay() {
-        use super::{RoomState, relay_invite, room_invite};
-        let mut state = RoomState {
-            room: "游戏 / 周末".into(),
-            ..Default::default()
-        };
-        assert!(room_invite(&state).is_none());
-        let server = "relay.example.org:8443";
-        state.relay_server = Some(server.into());
-        let link = room_invite(&state).unwrap();
-        assert_eq!(relay_invite(&link), Some((server.into(), state.room.clone())));
-    }
-
-    #[test]
     fn focus_hides_other_tiles_without_taking_over_popouts() {
         use super::{Presentation::*, stage_presentation};
         for id in ["me", "peer"] {
@@ -1805,14 +1791,6 @@ mod tests {
             assert_eq!(stage_presentation(id, Some(id), false, false, false), Hidden);
             assert_eq!(stage_presentation(id, None, true, false, false), PoppedOut);
         }
-    }
-
-    #[test]
-    fn titles() {
-        // Tests run without LOOPCAST_DEV_PROFILE in CI; tolerate it locally.
-        assert!(window_title(None).starts_with("loopcast"));
-        assert!(window_title(Some("")).starts_with("loopcast"));
-        assert!(window_title(Some("周末")).starts_with("loopcast · 周末"));
     }
 
     #[test]

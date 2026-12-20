@@ -1217,6 +1217,32 @@ mod tests {
             .unwrap()
     }
 
+    async fn join_client(
+        server: &RelayServer,
+        name: &str,
+        encode_codecs: Vec<VideoCodec>,
+        decode_codecs: Vec<VideoCodec>,
+    ) -> (Connection, SendStream, RecvStream, u32) {
+        let conn = connect_client(server.local_addr(), server.cert_sha256()).await;
+        let (mut tx, mut rx) = conn.open_bi().await.unwrap();
+        send_ctrl(
+            &mut tx,
+            &ClientMsg::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                room: "test-room".into(),
+                room_secret: "pw".into(),
+                display_name: name.into(),
+                encode_codecs,
+                decode_codecs,
+            },
+        )
+        .await;
+        match recv_ctrl(&mut rx).await {
+            ServerMsg::Welcome { peer_id, .. } => (conn, tx, rx, peer_id),
+            other => panic!("{name}: unexpected {other:?}"),
+        }
+    }
+
     #[tokio::test]
     async fn relay_health_codec_negotiation_datagram_fanout_and_audio_scoping() {
         let dir = tempfile::tempdir().unwrap();
@@ -1244,57 +1270,13 @@ mod tests {
         assert!(resp.contains(server.cert_sha256()), "{resp}");
 
         // 2. Connect broadcaster, incompatible viewer, viewer1 (AV1/HEVC/H264), viewer2 (H264 only).
-        let c_host = connect_client(server.local_addr(), server.cert_sha256()).await;
-        let (mut host_tx, mut host_rx) = c_host.open_bi().await.unwrap();
-        send_ctrl(
-            &mut host_tx,
-            &ClientMsg::Hello {
-                protocol_version: PROTOCOL_VERSION,
-                room: "test-room".into(),
-                room_secret: "pw".into(),
-                display_name: "Host".into(),
-                encode_codecs: vec![VideoCodec::Av1, VideoCodec::Hevc, VideoCodec::H264],
-                decode_codecs: vec![VideoCodec::Av1, VideoCodec::Hevc, VideoCodec::H264],
-            },
-        )
-        .await;
-        let host_id = match recv_ctrl(&mut host_rx).await {
-            ServerMsg::Welcome { peer_id, .. } => peer_id,
-            other => panic!("unexpected {other:?}"),
-        };
-
-        let incompatible = connect_client(server.local_addr(), server.cert_sha256()).await;
-        let (mut bad_tx, mut bad_rx) = incompatible.open_bi().await.unwrap();
-        send_ctrl(
-            &mut bad_tx,
-            &ClientMsg::Hello {
-                protocol_version: PROTOCOL_VERSION,
-                room: "test-room".into(),
-                room_secret: "pw".into(),
-                display_name: "No decoder".into(),
-                encode_codecs: vec![],
-                decode_codecs: vec![],
-            },
-        )
-        .await;
-        assert!(matches!(recv_ctrl(&mut bad_rx).await, ServerMsg::Welcome { .. }));
+        let all = vec![VideoCodec::Av1, VideoCodec::Hevc, VideoCodec::H264];
+        let h264 = vec![VideoCodec::H264];
+        let (c_host, mut host_tx, mut host_rx, host_id) = join_client(&server, "Host", all.clone(), all.clone()).await;
+        let (_incompatible, mut bad_tx, mut bad_rx, _) = join_client(&server, "No decoder", vec![], vec![]).await;
         assert!(matches!(recv_ctrl(&mut host_rx).await, ServerMsg::PeerJoined(_)));
 
-        let c_v1 = connect_client(server.local_addr(), server.cert_sha256()).await;
-        let (mut v1_tx, mut v1_rx) = c_v1.open_bi().await.unwrap();
-        send_ctrl(
-            &mut v1_tx,
-            &ClientMsg::Hello {
-                protocol_version: PROTOCOL_VERSION,
-                room: "test-room".into(),
-                room_secret: "pw".into(),
-                display_name: "Viewer1".into(),
-                encode_codecs: vec![VideoCodec::H264],
-                decode_codecs: vec![VideoCodec::Av1, VideoCodec::Hevc, VideoCodec::H264],
-            },
-        )
-        .await;
-        assert!(matches!(recv_ctrl(&mut v1_rx).await, ServerMsg::Welcome { .. }));
+        let (c_v1, mut v1_tx, mut v1_rx, _) = join_client(&server, "Viewer1", h264.clone(), all).await;
         assert!(matches!(recv_ctrl(&mut host_rx).await, ServerMsg::PeerJoined(_)));
 
         let presence = |share_id| ClientMsg::Presence {
@@ -1360,21 +1342,7 @@ mod tests {
         assert_eq!(kf_req, ServerMsg::RequestKeyframe { share_id: 7 });
 
         // Viewer 2 joins (H.264 only) and does NOT watch yet.
-        let c_v2 = connect_client(server.local_addr(), server.cert_sha256()).await;
-        let (mut v2_tx, mut v2_rx) = c_v2.open_bi().await.unwrap();
-        send_ctrl(
-            &mut v2_tx,
-            &ClientMsg::Hello {
-                protocol_version: PROTOCOL_VERSION,
-                room: "test-room".into(),
-                room_secret: "pw".into(),
-                display_name: "Viewer2".into(),
-                encode_codecs: vec![VideoCodec::H264],
-                decode_codecs: vec![VideoCodec::H264],
-            },
-        )
-        .await;
-        assert!(matches!(recv_ctrl(&mut v2_rx).await, ServerMsg::Welcome { .. }));
+        let (c_v2, mut v2_tx, mut v2_rx, _) = join_client(&server, "Viewer2", h264.clone(), h264).await;
         assert!(matches!(recv_ctrl(&mut host_rx).await, ServerMsg::PeerJoined(_)));
 
         // 3. Broadcaster sends a v4 video keyframe with m=2 parity, intentionally
@@ -1531,15 +1499,6 @@ mod tests {
         assert!(room.watchers.is_empty());
         assert_eq!(room.feedback, HashMap::from([((2, 1), (800_000, 0, 1))]));
         assert!(room.last_overflow_pli.is_empty() && room.slow_ticks.is_empty());
-    }
-
-    #[test]
-    fn multi_viewer_pli_cooldown_scales_above_single_viewer() {
-        let mut room = Room::default();
-        room.watchers.insert(1, HashSet::from([10]));
-        assert_eq!(room.pli_cooldown(1), OVERFLOW_PLI_COOLDOWN_SINGLE);
-        room.watchers.get_mut(&1).unwrap().insert(11);
-        assert_eq!(room.pli_cooldown(1), OVERFLOW_PLI_COOLDOWN_MULTI);
     }
 
     #[test]

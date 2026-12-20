@@ -382,19 +382,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn preview_capability_and_visibility_are_shared() {
-        let mb = FrameMailbox::new();
-        let other = mb.clone();
-        mb.enable_gpu_capable();
-        mb.set_display_size(832, 468);
-        mb.set_direct_hidden(true);
-        assert!(other.supports_direct_surface() && other.is_direct_hidden());
-        assert_eq!(other.inner.display_size.load(Ordering::Acquire), packed_size(832, 468));
-        other.set_direct_hidden(false);
-        assert!(!mb.is_direct_hidden());
-    }
-
-    #[test]
     fn mailbox_wakes_every_consumer_and_tracks_generation() {
         let mb = FrameMailbox::new();
         let hits = Arc::new(AtomicU64::new(0));

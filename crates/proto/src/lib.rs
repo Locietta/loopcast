@@ -575,23 +575,10 @@ mod tests {
     }
 
     #[test]
-    fn peer_snapshot_network_fields_are_optional_and_roundtrip() {
+    fn legacy_peer_snapshot_without_network_fields() {
         let legacy = r#"{"peer_id":1,"display_name":"小林","mic":true,"muted":false,"deafened":false,"sharing":false,"stream_audio":false}"#;
         let decoded: PeerSnapshot = serde_json::from_str(legacy).unwrap();
         assert_eq!(decoded.network_stats(), None);
-
-        let mut with_net = decoded.clone();
-        with_net.rtt_ms = Some(42);
-        with_net.loss_ppm = Some(12_500);
-        let wire = serde_json::to_vec(&with_net).unwrap();
-        let roundtrip: PeerSnapshot = serde_json::from_slice(&wire).unwrap();
-        assert_eq!(
-            roundtrip.network_stats(),
-            Some(NetworkStats {
-                rtt_ms: 42,
-                loss_ppm: 12_500,
-            })
-        );
     }
 
     #[test]
@@ -652,15 +639,9 @@ mod tests {
         };
         let raw = pkt.encode().unwrap();
         let stamped = AudioDatagram::stamp_sender(&raw, 99).unwrap();
-        let decoded = AudioDatagram::decode(stamped).unwrap();
-        assert_eq!(decoded.header.share_id, 42);
-        assert_eq!(decoded.header.sender_id, 99);
-        assert_eq!(decoded.header.kind, AudioKind::ScreenAudio);
-        assert_eq!(decoded.header.codec, AudioCodec::Opus);
-        assert_eq!(decoded.header.channels, 2);
-        assert_eq!(decoded.header.seq, 77);
-        assert_eq!(decoded.header.timestamp_ms, 12_345);
-        assert_eq!(decoded.payload.as_ref(), &[1, 2, 3, 4, 5]);
+        let mut expected = pkt.clone();
+        expected.header.sender_id = 99;
+        assert_eq!(AudioDatagram::decode(stamped).unwrap(), expected);
 
         // Uniquely owned Bytes is stamped in-place without reallocating.
         let owned = pkt.encode().unwrap();

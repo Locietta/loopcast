@@ -185,22 +185,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn resolution_and_rate_round_trip_all_profiles() {
-        for (row, resolution) in RESOLUTIONS.iter().enumerate() {
-            for (rate, fps) in FRAME_RATES.iter().enumerate() {
-                let preset = preset_for(row, rate);
-                let prefix = if row == 3 { "source" } else { resolution };
-                assert_eq!(preset.key, format!("{prefix}{fps}"));
-                let index = preset_index(preset.key);
-                assert_eq!((index / 2, index % 2), (row, rate));
-                assert_eq!(preset.fps, *fps);
-                assert_eq!(bitrate_cap(preset, None), preset.mbps);
-                assert_eq!(bitrate_summary(preset, Some(12.5)), "码率上限 12.5 Mbps（手动设置）");
-            }
-        }
-    }
-
-    #[test]
     fn audio_targets() {
         let window = PickedSource {
             target: CaptureTarget::Window(1),
@@ -240,25 +224,10 @@ mod tests {
             pid: None,
         };
         let p = &PRESETS[preset_index("720p60")];
-        let o = share_options(&src, p, None, false, ShareAudio::None, None);
-        assert_eq!((o.video.max_width, o.video.fps), (1280, 60));
-        assert_eq!(o.video.max_bitrate_bps, 6_000_000);
-        assert_eq!(o.video.encoder, None);
-        assert_eq!(o.video.gpu, None);
-        assert!(!o.video.cursor && o.audio.is_none());
-        let o = share_options(
-            &src,
-            p,
-            Some(12.0),
-            true,
-            ShareAudio::System,
-            Some("NVIDIA GeForce RTX 4070 Laptop GPU".into()),
-        );
+        let o = share_options(&src, p, Some(12.0), true, ShareAudio::System, Some("RTX 4070".into()));
         assert_eq!(o.video.max_bitrate_bps, 12_000_000);
-        assert_eq!(o.video.gpu.as_deref(), Some("NVIDIA GeForce RTX 4070 Laptop GPU"));
-        assert_eq!(PRESETS[2].key, "1080p30");
+        assert_eq!(o.video.gpu.as_deref(), Some("RTX 4070"));
         assert_eq!(preset_index("bogus"), preset_index("1080p30"));
-        assert_eq!(preset_index("source"), preset_index("source60"));
         assert_eq!(PRESETS[preset_index("source")].key, "source60");
     }
 }

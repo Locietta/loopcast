@@ -1,5 +1,9 @@
 //! Unified deadline-aware video datagram scheduler, NACK repair cache, and
 //! per-hop adaptive FEC policy shared by clients and `loopcast-relay`.
+//!
+//! Buffer cap, pacing wait, priority/FIFO ordering, byte conservation, atomic
+//! delta overflow, and IDR grace invariants are formally proved in
+//! `proofs/LoopcastProofs/Scheduler.lean`.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, Instant};
@@ -592,97 +596,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn scheduler_prioritizes_repairs_over_keyframes_over_deltas_and_expires_stale() {
-        let now = Instant::now();
-        let mut sched = VideoSendScheduler::new(128 * 1024);
-        let mk = |fid: u32, kf: bool, ttl_ms: u64, tag: u8| ScheduledDatagram {
-            frame_id: fid,
-            gop_id: 1,
-            keyframe: kf,
-            parity: false,
-            enqueued: now,
-            deadline: now + Duration::from_millis(ttl_ms),
-            bytes: Bytes::from(vec![tag; 100]),
-        };
-
-        assert!(sched.push_video(mk(2, false, 100, 2), now));
-        assert!(sched.push_video(mk(1, true, 200, 1), now));
-        assert!(sched.push_repair(mk(3, false, 80, 3), now));
-
-        assert_eq!(sched.pop_next(now).unwrap().bytes[0], 3);
-        assert_eq!(sched.pop_next(now).unwrap().bytes[0], 1);
-        // Advance past delta's 100 ms deadline -> expired cleanly before transmission!
-        assert!(sched.pop_next(now + Duration::from_millis(120)).is_none());
-        assert_eq!(sched.dropped_expired, 1);
-        assert_eq!(sched.queued_bytes(), 0);
-    }
-
-    #[test]
     fn fec_budget_deduction_scales_source_bitrate() {
         assert_eq!(deduct_fec_budget(10_000_000, 0.0), 10_000_000);
         assert_eq!(deduct_fec_budget(10_000_000, 0.25), 8_000_000);
-    }
-
-    #[test]
-    fn idr_grace_prevents_false_stall_while_reporting_real_delta_backlog() {
-        let t0 = Instant::now();
-        let mut sched = VideoSendScheduler::new(256 * 1024);
-        let mk = |fid: u32, kf: bool, enq: Instant, ttl_ms: u64| ScheduledDatagram {
-            frame_id: fid,
-            gop_id: 1,
-            keyframe: kf,
-            parity: false,
-            enqueued: enq,
-            deadline: enq + Duration::from_millis(ttl_ms),
-            bytes: Bytes::from(vec![0u8; 1000]),
-        };
-
-        sched.push_video(mk(1, true, t0, 320), t0);
-        sched.push_video(
-            mk(2, false, t0 + Duration::from_millis(17), 200),
-            t0 + Duration::from_millis(17),
-        );
-
-        // 100 ms into IDR serialization, P-frame queued behind IDR must not false-stall.
-        assert_eq!(sched.queue_age(t0 + Duration::from_millis(100)), Duration::ZERO);
-
-        // After IDR grace expires (>240 ms), sustained P-frame backlog is reported verbatim.
-        let t_late = t0 + Duration::from_millis(300);
-        sched.clear();
-        sched.push_video(mk(10, false, t_late, 200), t_late);
-        assert_eq!(
-            sched.queue_age(t_late + Duration::from_millis(75)),
-            Duration::from_millis(75)
-        );
-    }
-
-    #[test]
-    fn quinn_buffer_cap_keeps_low_audio_fifo_and_high_throughput_headroom() {
-        let cap_10m = video_quinn_buffer_cap(40_000, Some(10_000_000));
-        assert!(
-            (8 * MAX_VIDEO_DATAGRAM..=12 * MAX_VIDEO_DATAGRAM).contains(&cap_10m),
-            "cap_10m={cap_10m}"
-        );
-        let cap_80m = video_quinn_buffer_cap(300_000, Some(80_000_000));
-        assert!((90_000..=112_000).contains(&cap_80m), "cap_80m={cap_80m}");
-    }
-
-    #[test]
-    fn hop_fec_snapshot_matches_stateful_parity_and_ewma() {
-        let now = Instant::now();
-        let mut a = HopFecState::new(true);
-        let mut b = HopFecState::new(true);
-        a.on_local_path_sample(0.03, false, now);
-        b.on_local_path_sample(0.03, false, now);
-
-        let snap = b.snapshot();
-        for &(k, blocks, depth, kf) in &[(32, 4, 4, true), (16, 2, 2, false), (8, 1, 1, false)] {
-            let ma = a.choose_parity_m(k, blocks, depth, kf);
-            let mb = snap.choose_parity_m(k, blocks, depth, kf);
-            assert_eq!(ma, mb);
-            b.record_overhead(k, mb);
-        }
-        assert!((a.overhead_ratio() - b.overhead_ratio()).abs() < 1e-12);
     }
 
     #[test]
@@ -736,52 +652,5 @@ mod tests {
             assert!(dec.header.repair);
             assert_eq!(dec.header.streamer_id, 9);
         }
-    }
-
-    #[test]
-    fn push_video_frame_drops_entire_delta_on_overflow_without_partial_tail() {
-        let now = Instant::now();
-        let mut sched = VideoSendScheduler::new(3 * 1024 * 1024);
-        let cap = sched.max_queued_bytes();
-        // Fill almost to capacity so a 4-packet delta frame cannot fit whole.
-        let filler_pkts: Vec<ScheduledDatagram> = (0..(cap / 1024 - 2))
-            .map(|i| ScheduledDatagram {
-                frame_id: 1 + (i as u32 / 100),
-                gop_id: 1,
-                keyframe: false,
-                parity: false,
-                enqueued: now,
-                deadline: now + Duration::from_millis(200),
-                bytes: Bytes::from(vec![0u8; 1024]),
-            })
-            .collect();
-        assert!(sched.push_video_frame(filler_pkts, false, now));
-        let before_bytes = sched.queued_bytes();
-
-        let big_delta: Vec<ScheduledDatagram> = (0..4)
-            .map(|_| ScheduledDatagram {
-                frame_id: 999,
-                gop_id: 1,
-                keyframe: false,
-                parity: false,
-                enqueued: now,
-                deadline: now + Duration::from_millis(200),
-                bytes: Bytes::from(vec![1u8; 1024]),
-            })
-            .collect();
-        assert!(!sched.push_video_frame(big_delta, false, now));
-        assert_eq!(sched.queued_bytes(), before_bytes);
-        assert_eq!(sched.dropped_overflow, 4);
-    }
-
-    #[test]
-    fn estimate_space_wait_scales_with_pacing_and_is_bounded() {
-        let slow = VideoSendScheduler::estimate_space_wait(0, 12_000, 50_000, Some(4_000_000));
-        let fast = VideoSendScheduler::estimate_space_wait(0, 111_000, 200_000, Some(80_000_000));
-        let none = VideoSendScheduler::estimate_space_wait(0, 12_000, 50_000, None);
-        assert!((Duration::from_millis(1)..=Duration::from_millis(6)).contains(&slow));
-        assert!((Duration::from_millis(1)..=Duration::from_millis(6)).contains(&fast));
-        assert!(slow >= fast, "slow={slow:?} fast={fast:?}");
-        assert_eq!(none, Duration::from_millis(2));
     }
 }

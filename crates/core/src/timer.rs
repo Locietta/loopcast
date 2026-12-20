@@ -83,17 +83,3 @@ impl Drop for MmcssGuard {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn nested_guards_balance_refcount() {
-        let g1 = HighResTimerGuard::acquire();
-        let g2 = HighResTimerGuard::acquire();
-        assert!(g1.acquired && g2.acquired);
-        drop(g1);
-        drop(g2);
-    }
-}

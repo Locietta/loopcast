@@ -336,13 +336,8 @@ mod tests {
         assert!(xml.contains("<text>hello world !</text>"));
         assert!(xml.contains(r#"<text placement="attribution">房间&lt;1&gt;</text>"#));
         assert!(!xml.contains("silent=\"true\""));
-    }
 
-    #[test]
-    fn respects_silent_and_omits_empty_room() {
-        let xml = build_chat_toast_xml("", "你好", "", true);
-        assert!(xml.contains("<text>成员</text>"));
-        assert!(xml.contains("<text>你好</text>"));
+        let xml = build_chat_toast_xml("A", "你好", "", true);
         assert!(!xml.contains("attribution"));
         assert!(xml.contains(r#"<audio silent="true"/>"#));
     }

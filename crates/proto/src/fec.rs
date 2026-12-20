@@ -940,11 +940,7 @@ pub fn compute_adaptive_parity(input: AdaptiveFecInput) -> usize {
 mod tests {
     use super::*;
 
-    #[test]
-    fn cauchy_rs_recovers_any_erasure_pattern_up_to_m() {
-        let k = 16;
-        let m = 6;
-        let sym_len = 1100;
+    fn check_recovery(k: usize, m: usize, sym_len: usize, missing: &[usize], parity_indices: &[usize]) {
         let originals: Vec<Vec<u8>> = (0..k)
             .map(|j| {
                 (0..sym_len)
@@ -956,62 +952,27 @@ mod tests {
         let parities = encode_parity_block(&refs, m, sym_len).unwrap();
         assert_eq!(parities.len(), m);
 
-        // Pattern 1: lose first 6 source symbols, recover with all 6 parities.
-        let mut rx: Vec<Option<Vec<u8>>> = originals.iter().cloned().map(Some).collect();
-        for slot in &mut rx[0..6] {
-            *slot = None;
+        let mut rx: Vec<_> = originals.iter().cloned().map(Some).collect();
+        for &idx in missing {
+            rx[idx] = None;
         }
-        let p_refs: Vec<(usize, &[u8])> = parities.iter().enumerate().map(|(i, p)| (i, p.as_slice())).collect();
-        let recovered = recover_missing_sources(&mut rx, &p_refs, sym_len).unwrap();
-        assert_eq!(recovered, vec![0, 1, 2, 3, 4, 5]);
-        for j in 0..k {
-            assert_eq!(rx[j].as_ref().unwrap(), &originals[j]);
+        let available: Vec<_> = parity_indices.iter().map(|&i| (i, parities[i].as_slice())).collect();
+        assert_eq!(recover_missing_sources(&mut rx, &available, sym_len).unwrap(), missing);
+        for (actual, expected) in rx.iter().zip(&originals) {
+            assert_eq!(actual.as_ref(), Some(expected));
         }
+    }
 
-        // Pattern 2: lose scattered source symbols and only use odd/high parity indices.
-        let mut rx2: Vec<Option<Vec<u8>>> = originals.iter().cloned().map(Some).collect();
-        let missing = [1, 5, 11, 15];
-        for &idx in &missing {
-            rx2[idx] = None;
-        }
-        let subset_parities = vec![
-            (5, parities[5].as_slice()),
-            (2, parities[2].as_slice()),
-            (0, parities[0].as_slice()),
-            (4, parities[4].as_slice()),
-        ];
-        let recovered2 = recover_missing_sources(&mut rx2, &subset_parities, sym_len).unwrap();
-        assert_eq!(recovered2, missing);
-        for j in 0..k {
-            assert_eq!(rx2[j].as_ref().unwrap(), &originals[j]);
-        }
-
-        // Pattern 3: complete sources perform zero work.
-        let mut rx3: Vec<Option<Vec<u8>>> = originals.iter().cloned().map(Some).collect();
-        assert!(recover_missing_sources(&mut rx3, &[], sym_len).unwrap().is_empty());
+    #[test]
+    fn cauchy_rs_recovers_any_erasure_pattern_up_to_m() {
+        check_recovery(16, 6, 1100, &[0, 1, 2, 3, 4, 5], &[0, 1, 2, 3, 4, 5]);
+        check_recovery(16, 6, 1100, &[1, 5, 11, 15], &[5, 2, 0, 4]);
+        check_recovery(16, 6, 1100, &[], &[]);
     }
 
     #[test]
     fn max_block_k32_m12_recovers_full_12_symbol_burst() {
-        let k = 32;
-        let m = 12;
-        let sym_len = 256;
-        let originals: Vec<Vec<u8>> = (0..k)
-            .map(|j| (0..sym_len).map(|i| (((j * 71) ^ (i * 19)) & 0xff) as u8).collect())
-            .collect();
-        let refs: Vec<&[u8]> = originals.iter().map(Vec::as_slice).collect();
-        let parities = encode_parity_block(&refs, m, sym_len).unwrap();
-
-        let mut rx: Vec<Option<Vec<u8>>> = originals.iter().cloned().map(Some).collect();
-        for slot in &mut rx[10..22] {
-            *slot = None;
-        }
-        let p_refs: Vec<(usize, &[u8])> = parities.iter().enumerate().map(|(i, p)| (i, p.as_slice())).collect();
-        let recovered = recover_missing_sources(&mut rx, &p_refs, sym_len).unwrap();
-        assert_eq!(recovered.len(), 12);
-        for j in 0..k {
-            assert_eq!(rx[j].as_ref().unwrap(), &originals[j]);
-        }
+        check_recovery(32, 12, 256, &(10..22).collect::<Vec<_>>(), &(0..12).collect::<Vec<_>>());
     }
 
     #[test]
@@ -1037,46 +998,25 @@ mod tests {
 
     #[test]
     fn adaptive_parity_disables_on_clean_or_congested_and_scales_with_loss_and_burst() {
-        // Clean link -> m = 0.
-        assert_eq!(
-            compute_adaptive_parity(AdaptiveFecInput {
-                k: 32,
-                total_blocks: 2,
-                interleave_depth: 2,
-                loss_rate: 0.0,
-                avg_burst: 1.0,
+        for (k, blocks, loss, burst, congested, expected) in [
+            (32, 2, 0.0, 1.0, false, 0..=0),
+            (16, 1, 0.04, 2.0, true, 0..=0),
+            (32, 2, 0.03, 1.0, false, 4..=7),
+        ] {
+            let input = AdaptiveFecInput {
+                k,
+                total_blocks: blocks,
+                interleave_depth: blocks,
+                loss_rate: loss,
+                avg_burst: burst,
                 is_keyframe: false,
-                queueing_congested: false,
-            }),
-            0
-        );
-        // Shallow-buffer congestion (S6) -> P-frames strictly m = 0.
-        assert_eq!(
-            compute_adaptive_parity(AdaptiveFecInput {
-                k: 16,
-                total_blocks: 1,
-                interleave_depth: 1,
-                loss_rate: 0.04,
-                avg_burst: 2.0,
-                is_keyframe: false,
-                queueing_congested: true,
-            }),
-            0
-        );
-        // 3% independent loss (S3) -> modest parity (4-6 symbols on k=32).
-        let m_s3 = compute_adaptive_parity(AdaptiveFecInput {
-            k: 32,
-            total_blocks: 2,
-            interleave_depth: 2,
-            loss_rate: 0.03,
-            avg_burst: 1.0,
-            is_keyframe: false,
-            queueing_congested: false,
-        });
-        assert!((4..=7).contains(&m_s3), "expected S3 m in 4..=7, got {m_s3}");
+                queueing_congested: congested,
+            };
+            let m = compute_adaptive_parity(input);
+            assert!(expected.contains(&m), "{input:?}: got {m}");
+        }
 
-        // 5% GE burst with 4-block interleaving stays much tighter than un-interleaved.
-        let m_ge_d1 = compute_adaptive_parity(AdaptiveFecInput {
+        let burst = AdaptiveFecInput {
             k: 32,
             total_blocks: 4,
             interleave_depth: 1,
@@ -1084,15 +1024,11 @@ mod tests {
             avg_burst: 2.5,
             is_keyframe: true,
             queueing_congested: false,
-        });
+        };
+        let m_ge_d1 = compute_adaptive_parity(burst);
         let m_ge_d4 = compute_adaptive_parity(AdaptiveFecInput {
-            k: 32,
-            total_blocks: 4,
             interleave_depth: 4,
-            loss_rate: 0.05,
-            avg_burst: 2.5,
-            is_keyframe: true,
-            queueing_congested: false,
+            ..burst
         });
         assert!(
             m_ge_d4 < m_ge_d1,

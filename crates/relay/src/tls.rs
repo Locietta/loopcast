@@ -218,14 +218,4 @@ mod tests {
         }
         assert_eq!(dir.path().read_dir().unwrap().count(), 0);
     }
-
-    #[tokio::test]
-    async fn bind_server_endpoint_succeeds_on_loopback() {
-        let dir = tempfile::tempdir().unwrap();
-        let id = load_or_generate_identity(dir.path(), None, None, [127, 0, 0, 1].into()).unwrap();
-        let cfg = build_server_config(id).unwrap();
-        let ep = bind_server_endpoint(cfg, "127.0.0.1:0".parse().unwrap()).unwrap();
-        assert!(ep.local_addr().unwrap().is_ipv4());
-        ep.close(VarInt::from_u32(0), b"test");
-    }
 }

@@ -1967,71 +1967,33 @@ mod tests {
     }
 
     #[test]
-    fn critical_control_transitions_preserve_order_under_pressure() {
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        for id in 1..=256 {
-            send_reliable(
-                &tx,
-                ClientMsg::Watch {
-                    streamer_id: 1,
-                    share_id: id,
-                    subscribe: id % 2 == 0,
-                },
-            );
-        }
-        for id in 1..=256 {
-            assert_eq!(
-                rx.try_recv().unwrap(),
-                ClientMsg::Watch {
-                    streamer_id: 1,
-                    share_id: id,
-                    subscribe: id % 2 == 0
-                }
-            );
-        }
-    }
-
-    #[test]
-    fn sha256_normalization_strips_colons_and_lowercases() {
-        assert_eq!(tls::normalize_sha256("AA:BB:cc-01 23"), "aabbcc0123");
-    }
-
-    #[test]
     fn relay_endpoint_parses_hostnames_urls_and_ips() {
-        assert_eq!(
-            RelayEndpoint::parse("relay.wg.locietta.xyz").unwrap(),
-            RelayEndpoint {
-                host: "relay.wg.locietta.xyz".into(),
-                port: DEFAULT_RELAY_PORT,
-            }
-        );
-        assert_eq!(
-            normalize_relay_server("https://Relay.WG.Locietta.xyz:7885/").as_deref(),
-            Some("relay.wg.locietta.xyz")
-        );
-        assert_eq!(
-            normalize_relay_server("quic://relay.wg.locietta.xyz:8443").as_deref(),
-            Some("relay.wg.locietta.xyz:8443")
-        );
-        assert_eq!(normalize_relay_server("10.0.0.1:7885").as_deref(), Some("10.0.0.1"));
-        assert_eq!(normalize_relay_server("[::1]:7885").as_deref(), Some("[::1]"));
-        assert_eq!(normalize_relay_server("[::1]:9000").as_deref(), Some("[::1]:9000"));
-        assert!(RelayEndpoint::parse("中文中继服务器").is_err());
-        assert!(RelayEndpoint::parse("").is_err());
-        assert!(RelayEndpoint::parse("bad host").is_err());
-        assert!(RelayEndpoint::parse("relay.wg.locietta.xyz:0").is_err());
-        assert!(RelayEndpoint::parse("relay.wg.locietta.xyz/path").is_err());
-        // Underscores, FQDN dots and full-width IME separators are accepted.
-        assert_eq!(normalize_relay_server("relay_1.lan").as_deref(), Some("relay_1.lan"));
-        assert_eq!(
-            normalize_relay_server("Relay.Example.org.:8443").as_deref(),
-            Some("relay.example.org:8443")
-        );
-        assert_eq!(
-            normalize_relay_server("relay。example．org：8443").as_deref(),
-            Some("relay.example.org:8443")
-        );
-        for bad in ["-relay.lan", "relay..lan", ".", "relay.lan..", "1.2.3", "relay:7885:1"] {
+        for (input, expected) in [
+            ("relay.wg.locietta.xyz", "relay.wg.locietta.xyz"),
+            ("https://Relay.WG.Locietta.xyz:7885/", "relay.wg.locietta.xyz"),
+            ("quic://relay.wg.locietta.xyz:8443", "relay.wg.locietta.xyz:8443"),
+            ("10.0.0.1:7885", "10.0.0.1"),
+            ("[::1]:7885", "[::1]"),
+            ("[::1]:9000", "[::1]:9000"),
+            ("relay_1.lan", "relay_1.lan"),
+            ("Relay.Example.org.:8443", "relay.example.org:8443"),
+            ("relay。example．org：8443", "relay.example.org:8443"),
+        ] {
+            assert_eq!(normalize_relay_server(input).as_deref(), Some(expected), "{input}");
+        }
+        for bad in [
+            "中文中继服务器",
+            "",
+            "bad host",
+            "relay.wg.locietta.xyz:0",
+            "relay.wg.locietta.xyz/path",
+            "-relay.lan",
+            "relay..lan",
+            ".",
+            "relay.lan..",
+            "1.2.3",
+            "relay:7885:1",
+        ] {
             assert!(RelayEndpoint::parse(bad).is_err(), "{bad}");
         }
     }
@@ -2084,16 +2046,6 @@ mod tests {
         assert_eq!(frames.len(), 1);
         assert_eq!(frames[0].data.as_ref(), &[20]);
         assert_eq!(frames[0].gop_epoch, 3);
-    }
-
-    #[test]
-    fn outbound_video_queue_tracks_scheduler_age() {
-        let q = OutboundVideoQueue::new();
-        assert_eq!(q.age(), Duration::ZERO);
-        q.set_sched_age(Duration::from_millis(120));
-        assert!(q.age() >= Duration::from_millis(120));
-        q.set_sched_age(Duration::ZERO);
-        assert_eq!(q.age(), Duration::ZERO);
     }
 
     #[test]
@@ -2178,6 +2130,7 @@ mod tests {
         let server_ep = Endpoint::server(server_cfg, "127.0.0.1:0".parse().unwrap()).unwrap();
         let addr = server_ep.local_addr().unwrap();
 
+        let (done, finished) = tokio::sync::oneshot::channel();
         let srv = tokio::spawn(async move {
             let incoming = server_ep.accept().await.unwrap();
             let conn = incoming.await.unwrap();
@@ -2191,14 +2144,18 @@ mod tests {
                 relay_mode: true,
             };
             send.write_all(&encode_control(&welcome).unwrap()).await.unwrap();
-            tokio::time::sleep(Duration::from_millis(200)).await;
+            finished.await.unwrap();
         });
 
         let server = addr.to_string();
-        let mut session =
-            QuicSession::connect(&server, Some(&sha256), "r".into(), String::new(), "Tester".into(), None)
-                .await
-                .unwrap();
+        let pin = (0..sha256.len())
+            .step_by(2)
+            .map(|i| sha256[i..i + 2].to_ascii_uppercase())
+            .collect::<Vec<_>>()
+            .join(":");
+        let mut session = QuicSession::connect(&server, Some(&pin), "r".into(), String::new(), "Tester".into(), None)
+            .await
+            .unwrap();
 
         match tokio::time::timeout(Duration::from_secs(3), session.events.recv())
             .await
@@ -2219,7 +2176,7 @@ mod tests {
             }
             _ => panic!("expected Welcome"),
         }
-        drop(session);
-        let _ = srv.await;
+        done.send(()).unwrap();
+        srv.await.unwrap();
     }
 }
