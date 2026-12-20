@@ -163,19 +163,25 @@ impl Default for VolumeSettings {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CloseAction {
+    Ask,
+    Tray,
+    Quit,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UiSettings {
     pub chat_open: bool,
     pub join_muted: bool,
-    /// Closing the main window hides it to the tray while in a room.
-    pub close_to_tray: bool,
+    /// Main window close behavior while in a room.
+    pub close_action: CloseAction,
     pub notification_sounds: bool,
     /// Show a Windows toast notification for incoming room chat messages.
     pub chat_notifications: bool,
     pub auto_update: bool,
-    /// The one-time "still connected in the tray" explanation was shown.
-    pub tray_notice_shown: bool,
 }
 
 impl Default for UiSettings {
@@ -183,11 +189,10 @@ impl Default for UiSettings {
         Self {
             chat_open: false,
             join_muted: false,
-            close_to_tray: true,
+            close_action: CloseAction::Ask,
             notification_sounds: true,
             chat_notifications: true,
             auto_update: true,
-            tray_notice_shown: false,
         }
     }
 }
@@ -274,7 +279,15 @@ impl Settings {
         let section = if table.contains_key("audio") { "audio" } else { "voice" };
         let unknown_mode = drop_unknown::<VoiceMode>(&mut table, section, "mode");
         drop_unknown::<ShareAudio>(&mut table, "share", "audio");
+        // Seeing the old tray notice was not consent to skip future prompts.
+        let legacy_quit = table.get("ui").is_some_and(|ui| {
+            ui.get("close_action").is_none() && ui.get("close_to_tray").and_then(|v| v.as_bool()) == Some(false)
+        });
+        drop_unknown::<CloseAction>(&mut table, "ui", "close_action");
         let mut settings: Self = table.try_into()?;
+        if legacy_quit {
+            settings.ui.close_action = CloseAction::Quit;
+        }
         settings.ui.join_muted |= unknown_mode;
         Ok(settings)
     }
@@ -438,6 +451,24 @@ impl WriterInner {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn close_action_requires_an_explicit_preference() {
+        let old = Settings::parse("[ui]\nclose_to_tray = true\ntray_notice_shown = true").unwrap();
+        assert_eq!(old.ui.close_action, CloseAction::Ask);
+        let quit = Settings::parse("[ui]\nclose_to_tray = false").unwrap();
+        assert_eq!(quit.ui.close_action, CloseAction::Quit);
+        let unknown = Settings::parse("[ui]\nclose_action = 'other'\nchat_open = true").unwrap();
+        assert!(unknown.ui.chat_open);
+        assert_eq!(unknown.ui.close_action, CloseAction::Ask);
+        let mut settings = Settings::default();
+        assert_eq!(settings.ui.close_action, CloseAction::Ask);
+        for action in [CloseAction::Tray, CloseAction::Quit, CloseAction::Ask] {
+            settings.ui.close_action = action;
+            let saved = toml::to_string(&settings).unwrap();
+            assert_eq!(Settings::parse(&saved).unwrap().ui.close_action, action);
+        }
+    }
+
     #[test]
     fn legacy_hold_key_migrates_to_muted_voice_activity() {
         let old = r#"

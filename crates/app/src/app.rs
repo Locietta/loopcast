@@ -25,7 +25,9 @@ const POPOUT_ENDED_LINGER: Duration = Duration::from_secs(4);
 use crate::shell::links::{relay_invite, relay_server};
 use gpui_kit::component::ActiveTheme;
 use gpui_kit::component::WindowExt;
-use gpui_kit::component::button::ButtonVariant;
+use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants};
+use gpui_kit::component::checkbox::Checkbox;
+use gpui_kit::component::dialog::{DialogAction, DialogFooter};
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::slider::{SliderEvent, SliderState};
@@ -34,7 +36,7 @@ use gpui_kit::*;
 use log::{info, warn};
 use loopcast_core::quic::{DEFAULT_RELAY_SERVER, MAX_DISPLAY_NAME_BYTES, MAX_ROOM_BYTES, format_relay_invite};
 use loopcast_core::room::{ClientConfig, Command, Connection, Event, ParticipantInfo, RoomClient, RoomState, WatchEnd};
-use loopcast_core::settings::{HotkeySettings, Settings, SettingsWriter, VolumeSettings, dev_profile};
+use loopcast_core::settings::{CloseAction, HotkeySettings, Settings, SettingsWriter, VolumeSettings, dev_profile};
 use loopcast_core::share::ShareEnd;
 use loopcast_core::view::{FrameMailbox, RemoteVideo};
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -53,6 +55,16 @@ fn room_invite(state: &RoomState) -> Option<String> {
         .relay_server
         .as_deref()
         .map(|server| format_relay_invite(server, &state.room))
+}
+
+fn close_prompt_description(room: &str, sharing: bool) -> String {
+    let live = if sharing { "，直播也会继续" } else { "" };
+    let end = if sharing { "结束直播、" } else { "" };
+    format!(
+        "最小化到托盘后，你仍在「{room}」中，麦克风保持当前状态{live}。\n\
+         直接退出会{end}离开房间并关闭 loopcast。\n\
+         可在「设置 → 常规」中恢复每次询问。"
+    )
 }
 
 fn stage_presentation(
@@ -156,8 +168,8 @@ pub struct LoopcastApp {
     hwnd: Option<isize>,
     window_visible: bool,
     quitting: bool,
-    /// The one-time close-to-tray explanation is open.
-    tray_notice_open: bool,
+    settings_view: Option<WeakEntity<SettingsView>>,
+    close_prompt_open: bool,
     _tasks: Vec<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
@@ -401,7 +413,8 @@ impl LoopcastApp {
             hwnd,
             window_visible: window.is_visible(),
             quitting: false,
-            tray_notice_open: false,
+            settings_view: None,
+            close_prompt_open: false,
             _tasks: tasks,
             _subscriptions: subscriptions,
         };
@@ -999,7 +1012,7 @@ impl LoopcastApp {
             self.client.send(Command::StartShare(options));
         }
         match dev_env("LOOPCAST_DEV_DIALOG").as_deref() {
-            Some("tray") => self.show_tray_notice(window, cx),
+            Some("tray") => self.show_close_prompt(window, cx),
             Some("leave") => self.confirm_leave(window, cx),
             _ => {}
         }
@@ -1092,18 +1105,14 @@ impl LoopcastApp {
         // Hiding needs a tray icon to come back from.
         if !self.quitting
             && self.state.in_room()
-            && self.settings.ui.close_to_tray
+            && self.settings.ui.close_action != CloseAction::Quit
             && self.tray.is_some()
             && let Some(hwnd) = self.hwnd
         {
-            if self.settings.ui.tray_notice_shown {
-                // No toast here: nobody would see it on the hidden window.
-                self.window_visible = false;
-                self.update_video_sizes(cx);
-                set_window_visible(hwnd, false);
+            if self.settings.ui.close_action == CloseAction::Tray {
+                self.hide_to_tray(hwnd, cx);
             } else {
-                // First time: explain where the window goes (the mic stays live).
-                self.show_tray_notice(window, cx);
+                self.show_close_prompt(window, cx);
             }
             return false;
         }
@@ -1117,46 +1126,84 @@ impl LoopcastApp {
         true
     }
 
-    /// One-time explanation of close-to-tray, shown instead of hiding.
-    fn show_tray_notice(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn hide_to_tray(&mut self, hwnd: isize, cx: &mut Context<Self>) {
+        self.window_visible = false;
+        self.update_video_sizes(cx);
+        set_window_visible(hwnd, false);
+    }
+
+    fn remember_close_action(&mut self, action: CloseAction, cx: &mut Context<Self>) {
+        self.settings.ui.close_action = action;
+        // A settings dialog underneath this prompt may still emit its snapshot.
+        if let Some(view) = &self.settings_view {
+            let _ = view.update(cx, |view, cx| view.sync_close_action(action, cx));
+        }
+        self.save_settings(cx);
+    }
+
+    fn show_close_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Another dialog (e.g. Settings) may be open: this one goes on top.
-        if self.tray_notice_open {
+        if self.close_prompt_open {
             return;
         }
-        self.tray_notice_open = true;
+        self.close_prompt_open = true;
         let app = cx.entity().downgrade();
         // From the client: right after `Joined` our snapshot may lag behind.
-        let room = self.client.state().room.clone();
+        let state = self.client.state();
+        let remember = Rc::new(Cell::new(false));
+        let description = close_prompt_description(&state.room, !state.share.is_off());
         window.defer(cx, move |window, cx| {
             window.open_alert_dialog(cx, move |alert, _, _| {
                 let app = app.clone();
                 let closed = app.clone();
+                let quit = app.clone();
+                let checked = remember.clone();
+                let remember_quit = remember.clone();
+                let remember_tray = remember.clone();
                 alert
-                    .title("loopcast 将最小化到托盘")
-                    .description(format!(
-                        "关闭窗口后你仍在「{room}」的语音中，麦克风保持当前状态。\n\
-                         可以从任务栏托盘图标重新打开窗口、静音或离开房间。\n\
-                         不想这样？可在 设置 → 通用 中关闭“关闭窗口时最小化到托盘”。"
-                    ))
+                    .title("关闭 loopcast 窗口？")
+                    .description(description.clone())
                     .width(px(440.))
-                    .show_cancel(true)
-                    .ok_text("最小化到托盘")
-                    .cancel_text("取消")
+                    .close_button(true)
+                    .child(
+                        Checkbox::new("remember-close")
+                            .label("不再询问")
+                            .checked(remember.get())
+                            .on_click(move |value, window, _| {
+                                checked.set(*value);
+                                window.refresh();
+                            }),
+                    )
+                    // Escape and × must dismiss without saving either choice.
+                    .footer(
+                        DialogFooter::new()
+                            .child(Button::new("quit").label("直接退出").on_click(move |_, _, cx| {
+                                let _ = quit.update(cx, |this, cx| {
+                                    if remember_quit.get() {
+                                        this.remember_close_action(CloseAction::Quit, cx);
+                                    }
+                                    this.quit(cx);
+                                });
+                            }))
+                            .child(
+                                div().flex_none().child(
+                                    DialogAction::new().child(Button::new("tray").primary().label("最小化到托盘")),
+                                ),
+                            ),
+                    )
                     .on_ok(move |_, _, cx| {
                         let _ = app.update(cx, |this, cx| {
-                            this.tray_notice_open = false;
-                            this.settings.ui.tray_notice_shown = true;
-                            this.save_settings(cx);
                             if let Some(hwnd) = this.hwnd {
-                                this.window_visible = false;
-                                this.update_video_sizes(cx);
-                                set_window_visible(hwnd, false);
+                                if remember_tray.get() {
+                                    this.remember_close_action(CloseAction::Tray, cx);
+                                }
+                                this.hide_to_tray(hwnd, cx);
                             }
                         });
                         true
                     })
                     .on_close(move |_, _, cx| {
-                        let _ = closed.update(cx, |this, _| this.tray_notice_open = false);
+                        let _ = closed.update(cx, |this, _| this.close_prompt_open = false);
                     })
             });
         });
@@ -1467,6 +1514,7 @@ impl LoopcastApp {
                 cx,
             )
         });
+        self.settings_view = Some(view.downgrade());
         view.update(cx, |v, cx| v.select_tab(tab, cx));
         cx.subscribe_in(&view, window, |this, view, ev: &SettingsEvent, window, cx| {
             if let Some((kept, error)) = this.apply_settings(ev, window, cx) {
@@ -1725,7 +1773,7 @@ fn take_dialog_fields(to: &mut Settings, from: &Settings) {
     to.audio.clone_from(&from.audio);
     to.share.clone_from(&from.share);
     to.hotkeys.clone_from(&from.hotkeys);
-    to.ui.close_to_tray = from.ui.close_to_tray;
+    to.ui.close_action = from.ui.close_action;
     to.ui.notification_sounds = from.ui.notification_sounds;
     to.ui.chat_notifications = from.ui.chat_notifications;
     to.ui.auto_update = from.ui.auto_update;
@@ -1742,6 +1790,16 @@ mod tests {
     use loopcast_core::settings::Settings;
 
     #[test]
+    fn close_prompt_explains_what_happens_to_a_live_share() {
+        let live = super::close_prompt_description("测试房间", true);
+        assert!(live.contains("直播也会继续"));
+        assert!(live.contains("直接退出会结束直播"));
+        let voice = super::close_prompt_description("测试房间", false);
+        assert!(!voice.contains("直播"));
+        assert!(voice.contains("直接退出会离开房间并关闭 loopcast"));
+    }
+
+    #[test]
     fn settings_dialog_keeps_other_fields() {
         let mut app = Settings::default();
         // The dialog opened with this snapshot…
@@ -1749,7 +1807,6 @@ mod tests {
         // …then the app joined a room and the user opened the chat.
         app.ui.chat_open = true;
         app.ui.join_muted = true;
-        app.ui.tray_notice_shown = true;
         app.volumes.insert("小明".into(), Default::default());
         app.remember_relay_room("游戏");
         // Edits in the dialog.
@@ -1758,18 +1815,17 @@ mod tests {
         dialog.display_name = "新名字".into();
         dialog.audio.noise_suppression = false;
         dialog.hotkeys.toggle_mute = Some("Ctrl+M".into());
-        dialog.ui.close_to_tray = false;
+        dialog.ui.close_action = super::CloseAction::Quit;
         dialog.ui.chat_notifications = false;
         take_dialog_fields(&mut app, &dialog);
         assert_eq!(app.display_name, "新名字");
         assert!(!app.audio.noise_suppression);
         assert_eq!(app.hotkeys.toggle_mute.as_deref(), Some("Ctrl+M"));
-        assert!(!app.ui.close_to_tray);
+        assert_eq!(app.ui.close_action, super::CloseAction::Quit);
         assert!(!app.ui.chat_notifications);
         assert_eq!(app.recent_relay_rooms, ["游戏"]);
         assert_eq!(app.last_relay_room, "游戏");
         assert!(app.ui.chat_open && app.ui.join_muted);
-        assert!(app.ui.tray_notice_shown);
         assert!(app.volumes.contains_key("小明"));
         assert_eq!(app.share.audio, loopcast_core::settings::ShareAudio::None);
         assert_eq!(app.share.gpu.as_deref(), Some("NVIDIA GeForce RTX 4070 Laptop GPU"));

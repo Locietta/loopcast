@@ -17,7 +17,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use loopcast_core::gpu::{self, GpuAdapter};
 use loopcast_core::room::{Command, RoomClient};
-use loopcast_core::settings::{HotkeySettings, Settings, VoiceMode};
+use loopcast_core::settings::{CloseAction, HotkeySettings, Settings, VoiceMode};
 use loopcast_core::voice::{self, AudioDevice};
 
 use crate::presets::{AUDIO_CHOICES, PRESETS, audio_index, bitrate_summary, preset_index};
@@ -625,6 +625,11 @@ impl SettingsView {
         })
     }
 
+    pub fn sync_close_action(&mut self, action: CloseAction, cx: &mut Context<Self>) {
+        self.settings.ui.close_action = action;
+        cx.notify();
+    }
+
     pub fn select_tab(&mut self, tab: SettingsTab, cx: &mut Context<Self>) {
         if self.tab == SettingsTab::Voice && tab != SettingsTab::Voice {
             self.client.send(Command::SetMicTest(false));
@@ -1075,6 +1080,11 @@ impl SettingsView {
 
     fn render_general(&mut self, cx: &mut Context<Self>) -> Div {
         use crate::update::Status;
+        const ACTIONS: [(CloseAction, &str); 3] = [
+            (CloseAction::Ask, "每次询问"),
+            (CloseAction::Tray, "最小化到托盘"),
+            (CloseAction::Quit, "直接退出"),
+        ];
         let ui = self.settings.ui.clone();
         let status = self
             .updates
@@ -1164,14 +1174,20 @@ impl SettingsView {
             ))
             .child(Self::section("桌面偏好", "", cx))
             .child(Self::row(
-                "关闭窗口",
-                Self::switch(
-                    "tray",
-                    "在房间中时最小化到托盘",
-                    ui.close_to_tray,
-                    cx,
-                    |s, v| s.ui.close_to_tray = v,
-                ),
+                "在房间中关闭窗口",
+                TabBar::new("close-action")
+                    .segmented()
+                    .selected_index(
+                        ACTIONS
+                            .iter()
+                            .position(|(action, _)| *action == ui.close_action)
+                            .unwrap(),
+                    )
+                    .children(ACTIONS.iter().map(|(_, label)| Tab::new().label(*label)))
+                    .on_click(cx.listener(|this, ix: &usize, _, cx| {
+                        this.settings.ui.close_action = ACTIONS[*ix].0;
+                        this.changed(true, cx);
+                    })),
                 cx,
             ))
             .child(Self::row(
