@@ -27,7 +27,8 @@ pub(super) fn set_server(settings: &mut Settings, server: &str) {
 
 /// Initial join rejections are terminal. Other errors are redacted transport failures.
 pub(super) fn join_rejected(error: &str) -> bool {
-    error == "房间密钥不匹配"
+    error == "房间未设置密码"
+        || error == "房间密钥不匹配"
         || error.starts_with("不支持的协议版本")
         || error == "房间名或昵称无效"
         || error.contains("房间名过长")
@@ -35,6 +36,9 @@ pub(super) fn join_rejected(error: &str) -> bool {
 }
 
 pub(super) fn disconnect_message(pending: bool, error: String) -> SharedString {
+    if error == "房间未设置密码" {
+        return "该房间未设密码。留空加入，或换个房间名创建有密码的房间".into();
+    }
     if error == "房间密钥不匹配" {
         return "房间密码不正确".into();
     }
@@ -432,6 +436,7 @@ mod tests {
 
     #[test]
     fn retry_only_preserves_password_for_transport_errors() {
+        assert!(super::join_rejected("房间未设置密码"));
         for reason in ["房间密钥不匹配", "不支持的协议版本 3", "房间名或昵称无效", "昵称过长"]
         {
             assert!(super::join_rejected(reason));

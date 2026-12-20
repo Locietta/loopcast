@@ -137,6 +137,7 @@ impl Actor {
     pub(super) fn on_quic(&mut self, event: QuicEvent) {
         match event {
             QuicEvent::Welcome {
+                protected,
                 peer_id,
                 room,
                 peers,
@@ -151,6 +152,7 @@ impl Actor {
                 }
                 let id = peer_id_str(peer_id);
                 self.welcome_deadline = None;
+                self.protected = protected;
                 self.room_name = room.clone();
                 self.local_identity = id.clone();
                 self.quic_cert_sha256 = cert_sha256.or(self.quic_cert_sha256.take());

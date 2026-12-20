@@ -149,6 +149,16 @@ struct Room {
     video_routes: Arc<RwLock<VideoRouteSnapshot>>,
 }
 
+fn check_password(expected: &str, supplied: &str) -> Result<(), &'static str> {
+    if expected == supplied {
+        Ok(())
+    } else if expected.is_empty() {
+        Err("房间未设置密码")
+    } else {
+        Err("房间密钥不匹配")
+    }
+}
+
 impl Room {
     fn sync_media_routes(&self) {
         let peers: Arc<[(u32, AudioTarget)]> = self
@@ -709,8 +719,8 @@ async fn handle_connection(conn: Connection, state: Arc<RelayState>) -> Result<(
             secret: room_secret.clone(),
             ..Default::default()
         });
-        if !room.secret.is_empty() && room.secret != room_secret {
-            Err(())
+        if let Err(error) = check_password(&room.secret, &room_secret) {
+            Err(error)
         } else {
             let existing: Vec<PeerSnapshot> = room.peers.values().map(|p| p.snapshot.clone()).collect();
             for peer in room.peers.values() {
@@ -736,17 +746,20 @@ async fn handle_connection(conn: Connection, state: Arc<RelayState>) -> Result<(
             Ok((existing, audio_routes, video_routes))
         }
     };
-    let Ok((existing_peers, audio_routes, video_routes)) = join_result else {
-        video_handle.close();
-        video_sender_task.abort();
-        let _ = write_control_msg(
-            &mut ctrl_send,
-            &ServerMsg::Error {
-                message: "房间密钥不匹配".into(),
-            },
-        )
-        .await;
-        bail!("room secret mismatch for {room_name}");
+    let (existing_peers, audio_routes, video_routes) = match join_result {
+        Ok(data) => data,
+        Err(message) => {
+            video_handle.close();
+            video_sender_task.abort();
+            let _ = write_control_msg(
+                &mut ctrl_send,
+                &ServerMsg::Error {
+                    message: message.into(),
+                },
+            )
+            .await;
+            bail!("room secret mismatch for {room_name}");
+        }
     };
 
     struct Membership<'a>(u32, &'a str, &'a Arc<RelayState>, Arc<ViewerVideoHandle>);
@@ -768,6 +781,7 @@ async fn handle_connection(conn: Connection, state: Arc<RelayState>) -> Result<(
     write_control_msg(
         &mut ctrl_send,
         &ServerMsg::Welcome {
+            protected: Some(!room_secret.is_empty()),
             peer_id,
             room: room_name.clone(),
             peers: existing_peers,
@@ -1241,7 +1255,11 @@ mod tests {
         )
         .await;
         match recv_ctrl(&mut rx).await {
-            ServerMsg::Welcome { peer_id, .. } => (conn, tx, rx, peer_id),
+            ServerMsg::Welcome {
+                peer_id,
+                protected: Some(true),
+                ..
+            } => (conn, tx, rx, peer_id),
             other => panic!("{name}: unexpected {other:?}"),
         }
     }
@@ -1490,6 +1508,14 @@ mod tests {
                 .is_err()
         );
         server.close();
+    }
+
+    #[test]
+    fn password_must_match_even_for_open_rooms() {
+        assert!(check_password("", "").is_ok());
+        assert!(check_password("p", "p").is_ok());
+        assert_eq!(check_password("", "p"), Err("房间未设置密码"));
+        assert_eq!(check_password("p", ""), Err("房间密钥不匹配"));
     }
 
     #[test]

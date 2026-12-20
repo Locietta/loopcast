@@ -245,6 +245,8 @@ pub enum ClientMsg {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerMsg {
     Welcome {
+        #[serde(default)]
+        protected: Option<bool>,
         peer_id: u32,
         room: String,
         peers: Vec<PeerSnapshot>,

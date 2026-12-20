@@ -1492,7 +1492,14 @@ impl LoopcastApp {
             return;
         };
         cx.write_to_clipboard(ClipboardItem::new_string(url));
-        window.push_notification(Notification::success("邀请链接已复制"), cx);
+        window.push_notification(
+            Notification::success(match self.state.protected {
+                Some(true) => "邀请链接已复制，请另行发送房间密码",
+                Some(false) => "邀请链接已复制，当前房间无密码",
+                None => "邀请链接已复制，如有密码请另行发送",
+            }),
+            cx,
+        );
         let id = self.invite_copied.map_or(0, |n| n + 1);
         self.invite_copied = Some(id);
         cx.spawn(async move |this, cx| {
@@ -1624,7 +1631,28 @@ impl LoopcastApp {
     fn open_share_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let replacing = self.state.live_share_id;
         let share = self.settings.share.clone();
-        let picker = cx.new(|cx| SharePicker::new(share, replacing.is_some(), window, cx));
+        let pause = self
+            .state
+            .share_pause
+            .clone()
+            .filter(|_| matches!(self.share_target, Some(CaptureTarget::Monitor(_))));
+        let paused = pause.is_some();
+        let picker = cx.new(|cx| {
+            if let Some(flag) = pause {
+                flag.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                cx.on_release_in(window, move |_, window, _| {
+                    // Resume only after the dialog has left the rendered window.
+                    window.on_next_frame(move |w, _| {
+                        w.refresh();
+                        w.on_next_frame(move |_, _| {
+                            flag.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+                        })
+                    });
+                })
+                .detach();
+            }
+            SharePicker::new(share, replacing.is_some(), window, cx)
+        });
         cx.subscribe_in(&picker, window, move |this, _, ev: &PickerEvent, window, cx| match ev {
             PickerEvent::Start {
                 options,
@@ -1674,7 +1702,9 @@ impl LoopcastApp {
         window.open_dialog(cx, move |dialog, _, _| {
             let images = picker.clone();
             dialog
-                .title(if replacing.is_some() {
+                .title(if paused {
+                    "画面和设备声音已暂停 · 取消恢复，切换后需重新观看"
+                } else if replacing.is_some() {
                     "切换共享内容 · 确认后观众需重新观看"
                 } else {
                     "共享屏幕"

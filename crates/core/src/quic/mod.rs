@@ -211,6 +211,7 @@ fn percent_decode(input: &str) -> Option<String> {
 /// Events emitted from [`QuicSession`] to the room actor.
 pub enum QuicEvent {
     Welcome {
+        protected: Option<bool>,
         peer_id: u32,
         room: String,
         peers: Vec<PeerSnapshot>,
@@ -253,6 +254,7 @@ fn fec_enabled_from_env() -> bool {
 }
 
 struct ShareFeedbackState {
+    paused: Arc<AtomicU32>,
     watcher_count: AtomicU32,
     viewer_ids: Mutex<Vec<u32>>,
     /// `0` = none, otherwise `VideoCodec as u8`.
@@ -267,6 +269,7 @@ struct ShareFeedbackState {
 impl Default for ShareFeedbackState {
     fn default() -> Self {
         Self {
+            paused: Arc::default(),
             watcher_count: AtomicU32::new(0),
             viewer_ids: Mutex::default(),
             negotiated_codec: AtomicU32::new(0),
@@ -452,6 +455,7 @@ impl Publication {
 
 /// Active screen share publishing encoded video GOP streams + screen audio datagrams over QUIC.
 pub struct QuicShare {
+    pub(crate) paused: Arc<AtomicU32>,
     video: Option<VideoPipeline>,
     publication: Arc<Publication>,
     share_id: u64,
@@ -571,6 +575,10 @@ impl VideoSink for QuicVideoSink {
     }
 
     fn frame_codec(&mut self, frame: &EncodedFrame, timestamp_us: i64, width: u32, height: u32, codec: VideoCodec) {
+        if self.feedback.paused.load(Ordering::Acquire) != 0 {
+            self.feedback.keyframe_requested.store(true, Ordering::Release);
+            return;
+        }
         let need_idr = self.queue.push(OutboundFrame {
             codec,
             width,
@@ -587,6 +595,10 @@ impl VideoSink for QuicVideoSink {
     }
 
     fn frame_owned(&mut self, frame: EncodedFrame, timestamp_us: i64, width: u32, height: u32, codec: VideoCodec) {
+        if self.feedback.paused.load(Ordering::Acquire) != 0 {
+            self.feedback.keyframe_requested.store(true, Ordering::Release);
+            return;
+        }
         let need_idr = self.queue.push(OutboundFrame {
             codec,
             width,
@@ -607,7 +619,7 @@ impl VideoSink for QuicVideoSink {
     }
 
     fn idle(&self) -> bool {
-        self.feedback.watcher_count.load(Ordering::Relaxed) == 0
+        self.feedback.paused.load(Ordering::Acquire) != 0 || self.feedback.watcher_count.load(Ordering::Relaxed) == 0
     }
 
     fn target_bitrate(&mut self) -> Option<u32> {
@@ -961,11 +973,13 @@ impl QuicSession {
                         Ok(Some(msg)) => {
                             let ev = match msg {
                                 ServerMsg::Welcome {
+                                    protected,
                                     peer_id,
                                     room,
                                     peers,
                                     relay_mode,
                                 } => QuicEvent::Welcome {
+                                    protected,
                                     peer_id,
                                     room,
                                     peers,
@@ -1474,6 +1488,7 @@ impl QuicSession {
         let publication = self.publication.clone();
         self.clear_share();
         let share_id = publication.begin(feedback.clone(), outbound.clone(), fec.clone(), nack_tx);
+        let paused = feedback.paused.clone();
         let feedback_audio = feedback.clone();
         let session_epoch = self.session_epoch;
         let audio_tx = self.audio_tx.clone();
@@ -1534,10 +1549,15 @@ impl QuicSession {
                         .and_then(|mut opus_enc| {
                             AudioCapture::start_gated(
                                 target,
-                                move || active_watchers.watcher_count.load(Ordering::Relaxed) > 0,
+                                move || {
+                                    active_watchers.paused.load(Ordering::Acquire) == 0
+                                        && active_watchers.watcher_count.load(Ordering::Relaxed) > 0
+                                },
                                 move |chunk| {
                                     // Don't encode or upload screen audio when nobody is watching.
-                                    if feedback_audio.watcher_count.load(Ordering::Relaxed) == 0 {
+                                    if feedback_audio.paused.load(Ordering::Acquire) != 0
+                                        || feedback_audio.watcher_count.load(Ordering::Relaxed) == 0
+                                    {
                                         return Ok(());
                                     }
                                     let timestamp_ms = session_epoch.elapsed().as_millis() as u32;
@@ -1591,6 +1611,7 @@ impl QuicSession {
             ));
             guard.disarmed = true;
             Ok(QuicShare {
+                paused,
                 video: Some(video),
                 publication,
                 share_id,
@@ -2082,6 +2103,7 @@ mod tests {
                     if room == "test" && room_secret == "ephemeral" && display_name == "test-user"));
                 if attempt == 0 {
                     let welcome = ServerMsg::Welcome {
+                        protected: None,
                         peer_id: 1,
                         room: "test".into(),
                         peers: vec![],
@@ -2151,6 +2173,7 @@ mod tests {
             let hello: ClientMsg = read_control_msg(&mut recv).await.unwrap().unwrap();
             assert!(matches!(hello, ClientMsg::Hello { .. }));
             let welcome = ServerMsg::Welcome {
+                protected: None,
                 peer_id: 7,
                 room: "r".into(),
                 peers: vec![],

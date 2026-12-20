@@ -812,6 +812,13 @@ fn run<S: VideoSink>(
             idle = !idle;
             next_due = now;
             if !idle {
+                // A paused monitor preview can contain the private source picker.
+                // Never reuse its last texture for the first resumed keyframe.
+                if matches!(opts.target, crate::sources::CaptureTarget::Monitor(_)) {
+                    raw = None;
+                    last = None;
+                    drop(capture.slot.take_latest());
+                }
                 keyframes = KeyframeGate {
                     pending: true,
                     ..Default::default()

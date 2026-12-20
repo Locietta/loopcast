@@ -260,6 +260,8 @@ pub struct RoomState {
     pub watchers: u32,
     pub viewer_names: Vec<String>,
     pub live_share_id: Option<u64>,
+    pub share_pause: Option<Arc<std::sync::atomic::AtomicU32>>,
+    pub protected: Option<bool>,
     pub connection: Connection,
     pub room: String,
     pub local_identity: String,
@@ -493,6 +495,7 @@ struct Actor {
     connecting: Option<Connecting>,
     welcome_deadline: Option<Instant>,
     quic: Option<QuicSession>,
+    protected: Option<bool>,
     quic_cert_sha256: Option<String>,
     quic_pending_chats: HashMap<u64, (String, Instant)>,
     connection: Connection,
@@ -542,6 +545,7 @@ impl Actor {
             connecting: None,
             welcome_deadline: None,
             quic: None,
+            protected: None,
             quic_cert_sha256: None,
             quic_pending_chats: HashMap::new(),
             connection: Connection::Idle,
@@ -651,6 +655,11 @@ impl Actor {
         let state = RoomState {
             relay_server: self.target.as_ref().map(|t| t.server.clone()),
             live_share_id,
+            protected: self.protected,
+            share_pause: match &self.share {
+                Share::Live(s) => Some(s.paused.clone()),
+                _ => None,
+            },
             watchers,
             viewer_names,
             degraded: matches!(&share, ShareState::Live {stats, ..} if stats.degraded),
@@ -840,6 +849,7 @@ impl Actor {
         self.reset_transport();
         self.quic_pending_chats.clear();
         self.target = None;
+        self.protected = None;
         self.quic_cert_sha256 = None;
         self.connection = Connection::Idle;
         self.room_name.clear();

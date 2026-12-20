@@ -7,7 +7,6 @@
 //! on the maximize button and close goes through `WM_CLOSE` (our
 //! close-to-tray handler). The top ~8 px stay a resize border while restored.
 
-use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::{ActiveTheme, Icon, IconName, Sizable, h_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -15,7 +14,7 @@ use gpui_kit::*;
 use loopcast_core::room::{Connection, ShareState};
 
 use super::LoopcastApp;
-use super::widgets::{brand_mark, network_color, signal_bars, small_icon};
+use super::widgets::{brand_mark, network_color, signal_bars};
 
 /// Same as gpui-component's `TITLE_BAR_HEIGHT`, which notifications and
 /// dialogs already keep clear of.
@@ -161,7 +160,13 @@ impl LoopcastApp {
                                     .min_w_0()
                                     .gap_1p5()
                                     .items_center()
-                                    .child(small_icon(Lucide::Volume2, t.muted_foreground).xsmall())
+                                    .child(div().text_xs().flex_none().text_color(t.muted_foreground).child(
+                                        match s.protected {
+                                            Some(true) => "有密码",
+                                            Some(false) => "无密码",
+                                            None => "密码状态未知",
+                                        },
+                                    ))
                                     .child(
                                         div()
                                             .min_w_0()
