@@ -275,7 +275,9 @@ impl LoopcastApp {
                             .icon(Icon::new(IconName::Close).xsmall())
                             .tooltip(format!("从最近列表移除「{room} · {server}」"))
                             .disabled(connecting)
-                            .on_click(cx.listener(move |this, _, _, cx| this.forget_recent(&forget_room, cx))),
+                            .on_click(
+                                cx.listener(move |this, _, window, cx| this.forget_recent(&forget_room, window, cx)),
+                            ),
                     )
             }));
 

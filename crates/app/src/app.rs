@@ -86,6 +86,21 @@ fn stage_presentation(
     }
 }
 
+fn restore_recent(settings: &mut Settings, entry: RecentRoom, index: usize, restore_last: bool) {
+    if settings.recent_relay_rooms.contains(&entry) {
+        return;
+    }
+    if restore_last
+        && settings.last_relay_room.is_empty()
+        && relay_server(&settings.relay_addr).as_ref() == Some(&entry.server)
+    {
+        settings.last_relay_room.clone_from(&entry.room);
+    }
+    let rooms = &mut settings.recent_relay_rooms;
+    rooms.insert(index.min(rooms.len()), entry);
+    rooms.truncate(10);
+}
+
 fn chat_in_view(window_foreground: bool, chat_visible: bool, fullscreen_stage: bool) -> bool {
     window_foreground && chat_visible && !fullscreen_stage
 }
@@ -1450,8 +1465,25 @@ impl LoopcastApp {
         cx.notify();
     }
 
-    fn forget_recent(&mut self, entry: &RecentRoom, cx: &mut Context<Self>) {
+    fn forget_recent(&mut self, entry: &RecentRoom, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(index) = self.settings.recent_relay_rooms.iter().position(|r| r == entry) else {
+            return;
+        };
+        let last = self.settings.last_relay_room.clone();
         self.settings.forget_relay_room(entry);
+        let restore_last = last != self.settings.last_relay_room;
+        let entry = entry.clone();
+        let app = cx.entity().downgrade();
+        window.push_notification(
+            Notification::info(format!("已移除「{}」 · 点击撤销", entry.room)).on_click(move |_, _, cx| {
+                let _ = app.update(cx, |this, cx| {
+                    restore_recent(&mut this.settings, entry.clone(), index, restore_last);
+                    this.save_settings(cx);
+                    cx.notify();
+                });
+            }),
+            cx,
+        );
         self.save_settings(cx);
         cx.notify();
     }
@@ -1959,6 +1991,22 @@ mod tests {
             assert_eq!(stage_presentation(id, Some(id), false, false, false), Hidden);
             assert_eq!(stage_presentation(id, None, true, false, false), PoppedOut);
         }
+    }
+
+    #[test]
+    fn undo_removal_preserves_newer_joins() {
+        let mut settings = Settings::default();
+        settings.remember_relay_room(super::DEFAULT_RELAY_SERVER, "周末");
+        let entry = settings.recent_relay_rooms[0].clone();
+        settings.forget_relay_room(&entry);
+        super::restore_recent(&mut settings, entry.clone(), 0, true);
+        assert_eq!(settings.last_relay_room, "周末");
+        settings.forget_relay_room(&entry);
+        settings.remember_relay_room(super::DEFAULT_RELAY_SERVER, "游戏");
+        super::restore_recent(&mut settings, entry.clone(), 1, true);
+        super::restore_recent(&mut settings, entry, 1, true);
+        assert_eq!(settings.last_relay_room, "游戏");
+        assert_eq!(settings.recent_relay_rooms.len(), 2);
     }
 
     #[test]

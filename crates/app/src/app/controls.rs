@@ -453,11 +453,23 @@ impl LoopcastApp {
             })
             .on_click(cx.listener(|this, _, window, cx| this.copy_invite(window, cx)));
 
+        let failed = !chat_open && self.chat.read(cx).has_failed();
         let chat_button = Button::new("chat")
             .ghost()
             .selected(chat_open)
-            .icon(Lucide::MessageSquare)
-            .tooltip(if chat_open { "隐藏聊天" } else { "显示聊天" })
+            .when(failed, |b| b.danger())
+            .icon(if failed {
+                Lucide::TriangleAlert
+            } else {
+                Lucide::MessageSquare
+            })
+            .tooltip(if failed {
+                "有消息发送失败，打开聊天重试"
+            } else if chat_open {
+                "隐藏聊天"
+            } else {
+                "显示聊天"
+            })
             .on_click(cx.listener(move |this, _, window, cx| this.set_chat_open(!chat_open, window, cx)));
         let chat_button: AnyElement = if unread > 0 && !chat_open {
             Badge::new().count(unread).child(chat_button).into_any_element()

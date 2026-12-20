@@ -1181,6 +1181,10 @@ impl SettingsView {
                     .text_color(t.muted_foreground)
                     .child("切换到其他程序后仍可使用。"),
             )
+            .child(Self::section("窗口快捷键", "仅在 loopcast 内生效", cx))
+            .child(Self::row("F11", "聚焦画面时切换全屏", cx))
+            .child(Self::row("Esc", "退出全屏、取消聚焦或关闭对话框", cx))
+            .child(Self::row("Enter", "加入房间、发送消息或确认所选共享来源", cx))
     }
 
     fn render_general(&mut self, cx: &mut Context<Self>) -> Div {

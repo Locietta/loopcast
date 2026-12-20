@@ -159,6 +159,10 @@ impl ChatPanel {
         self.scroll.clone()
     }
 
+    pub fn has_failed(&self) -> bool {
+        self.pending.iter().any(|p| p.failed.is_some())
+    }
+
     fn at_latest(&self) -> bool {
         at_latest(self.scroll.offset().y, self.scroll.max_offset().y)
     }
@@ -172,8 +176,8 @@ impl ChatPanel {
                 let _ = panel.update(cx, |this, cx| {
                     if this.visible && this.unread == unread && this.at_latest() {
                         this.unread = 0;
-                        cx.notify();
                     }
+                    cx.notify();
                 });
             }
         });
@@ -538,15 +542,22 @@ impl Render for ChatPanel {
                     .border_b_1()
                     .border_color(theme.border)
                     .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("聊天"))
-                    .when(self.unread > 0, |header| {
-                        header.child(
-                            Button::new("chat-latest")
-                                .small()
-                                .primary()
-                                .label(format!("↓ {} 条新消息", self.unread))
-                                .on_click(cx.listener(|this, _, _, cx| this.jump_to_latest(cx))),
-                        )
-                    })
+                    .when(
+                        self.unread > 0 || self.scroll.max_offset().y + self.scroll.offset().y > px(80.),
+                        |header| {
+                            header.child(
+                                Button::new("chat-latest")
+                                    .small()
+                                    .primary()
+                                    .label(if self.unread == 0 {
+                                        "↓ 回到底部".to_string()
+                                    } else {
+                                        format!("↓ {} 条新消息", self.unread)
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| this.jump_to_latest(cx))),
+                            )
+                        },
+                    )
                     .child(
                         Button::new("chat-close")
                             .ghost()
@@ -563,9 +574,7 @@ impl Render for ChatPanel {
                     .min_h_0()
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll)
-                    .when(self.unread > 0, |list| {
-                        list.on_scroll(cx.listener(|this, _, window, cx| this.check_read_after_layout(window, cx)))
-                    })
+                    .on_scroll(cx.listener(|this, _, window, cx| this.check_read_after_layout(window, cx)))
                     .child(list),
             )
             .child(

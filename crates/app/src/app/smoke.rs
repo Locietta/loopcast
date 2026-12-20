@@ -326,6 +326,11 @@ fn run_simulated_window(join_only: bool) {
                     anyhow::ensure!(full, "fullscreen did not activate");
                     handle.update(cx, |_, w, cx| {
                         app.update(cx, |a, cx| {
+                            a.chat.update(cx, |chat, cx| {
+                                assert!(!chat.has_failed());
+                                chat.send_failed(7, "测试".into(), "未连接".into(), cx);
+                                assert!(chat.has_failed());
+                            });
                             a.share_target = Some(super::CaptureTarget::Monitor(1));
                             a.on_event(Event::Chat(message(41)), w, cx);
                             assert_eq!(a.chat.read(cx).unread, 1);
