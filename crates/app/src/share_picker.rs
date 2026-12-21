@@ -65,6 +65,8 @@ pub enum PickerEvent {
 
 impl EventEmitter<PickerEvent> for SharePicker {}
 
+const PAUSED: usize = usize::MAX;
+
 pub struct SharePicker {
     settings: ShareSettings,
     scan: Arc<ScanSources>,
@@ -142,10 +144,18 @@ impl SharePicker {
                 cx,
             )
         });
-        let subscriptions = [&resolution, &audio, &screen_audio]
+        let mut subscriptions: Vec<Subscription> = [&resolution, &audio, &screen_audio]
             .into_iter()
             .map(|select| cx.subscribe(select, |_, _, _: &SelectEvent<Vec<SharedString>>, cx| cx.notify()))
             .collect();
+        subscriptions.push(
+            cx.observe_window_visibility(window, |this: &mut Self, visibility, _, _| {
+                this.active_tab.store(
+                    if visibility.is_visible() { this.tab } else { PAUSED },
+                    Ordering::Relaxed,
+                );
+            }),
+        );
         // Closing the dialog by starting a share skips `Dialog::on_close`;
         // release the thumbnails whichever way the picker goes away.
         cx.on_release_in(window, |this: &mut Self, window, _| {
@@ -157,7 +167,7 @@ impl SharePicker {
         let mut picker = Self {
             settings,
             scan,
-            active_tab: Arc::default(),
+            active_tab: Arc::new(AtomicUsize::new(if window.is_visible() { 0 } else { PAUSED })),
             tab: 0,
             sources: Vec::new(),
             thumbs: HashMap::new(),
@@ -669,7 +679,11 @@ fn enumerate(generation: u64, mut tx: mpsc::Sender<Msg>, tab: Arc<AtomicUsize>, 
         }
     };
     preview_loop(generation, tx, tab, &targets, |target| {
-        thumbs.capture(target, THUMB_W, THUMB_H).ok()
+        let Some(target) = target else {
+            thumbs.clear_sessions();
+            return Ok(None);
+        };
+        thumbs.poll(target, THUMB_W, THUMB_H)
     });
 }
 
@@ -678,13 +692,24 @@ fn preview_loop(
     mut tx: mpsc::Sender<Msg>,
     tab: Arc<AtomicUsize>,
     targets: &[CaptureTarget],
-    mut capture: impl FnMut(CaptureTarget) -> Option<VideoFrame>,
+    mut capture: impl FnMut(Option<CaptureTarget>) -> anyhow::Result<Option<VideoFrame>>,
 ) {
-    // Bound GPU work to one capture at a time and never queue a backlog of images.
+    // Release the previous tab's frame pools even if the next tab is empty.
+    let mut previous = PAUSED;
     let mut first = true;
     while !tx.is_closed() {
         let started = Instant::now();
         let current = tab.load(Ordering::Relaxed);
+        if current != previous {
+            if previous != PAUSED {
+                let _ = capture(None);
+            }
+            previous = current;
+        }
+        if current == PAUSED {
+            std::thread::sleep(Duration::from_millis(40));
+            continue;
+        }
         for (index, &target) in targets.iter().enumerate() {
             if tx.is_closed() {
                 return;
@@ -695,7 +720,11 @@ fn preview_loop(
             if matches!(target, CaptureTarget::Monitor(_)) != (current == 1) {
                 continue;
             }
-            let frame = capture(target);
+            let frame = match capture(Some(target)) {
+                Ok(Some(frame)) => Some(frame),
+                Ok(None) => continue,
+                Err(_) => None,
+            };
             if block_on(tx.send(Msg::Thumb {
                 generation,
                 index,
@@ -730,19 +759,29 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(2);
         let tab = Arc::new(AtomicUsize::new(0));
         let active = tab.clone();
+        let (released, release) = std::sync::mpsc::channel();
         let worker = std::thread::spawn(move || {
             preview_loop(
                 1,
                 tx,
                 active,
                 &[CaptureTarget::Window(1), CaptureTarget::Monitor(2)],
-                |_| None,
+                |target| {
+                    if target.is_none() {
+                        released.send(()).unwrap();
+                        return Ok(None);
+                    }
+                    anyhow::bail!("mock unavailable image")
+                },
             )
         });
         let next = |rx: &mut mpsc::Receiver<Msg>| block_on(rx.next()).unwrap();
         assert!(matches!(next(&mut rx), Msg::Thumb { index: 0, .. }));
         assert!(matches!(next(&mut rx), Msg::Done { .. }));
         assert!(matches!(next(&mut rx), Msg::Thumb { index: 0, .. }));
+        tab.store(PAUSED, Ordering::Relaxed);
+        release.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(rx.try_recv().is_err());
         tab.store(1, Ordering::Relaxed);
         assert!(matches!(next(&mut rx), Msg::Thumb { index: 1, .. }));
         drop(rx);

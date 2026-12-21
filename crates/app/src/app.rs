@@ -1842,6 +1842,9 @@ impl LoopcastApp {
                 self.client.send(Command::ApplyAudio(b));
             }
         }
+        if old.share.preset != new.share.preset || old.share.bitrate_mbps != new.share.bitrate_mbps {
+            self.apply_share_quality();
+        }
         if old.share.gpu != new.share.gpu {
             self.client.send(Command::ApplyVideoGpu(new.share.gpu.clone()));
         }

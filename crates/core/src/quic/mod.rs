@@ -484,6 +484,10 @@ impl QuicShare {
         self.share_id
     }
 
+    pub(crate) fn set_quality(&self, profile: crate::video::Profile, max_bitrate_bps: u32) {
+        self.video.as_ref().unwrap().set_quality(profile, max_bitrate_bps);
+    }
+
     pub fn info(&self) -> &VideoInfo {
         &self.video.as_ref().unwrap().info
     }

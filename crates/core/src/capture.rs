@@ -194,6 +194,15 @@ fn is_hdr_monitor(target: CaptureTarget) -> windows::core::Result<bool> {
 
 impl Capture {
     pub fn start(gpu: &Gpu, target: CaptureTarget, cursor: bool, max_fps: u32) -> Result<Self> {
+        Self::start_session(gpu, target, Some(cursor), max_fps)
+    }
+
+    pub(crate) fn thumbnail(gpu: &Gpu, target: CaptureTarget) -> Result<Self> {
+        // Leave Windows cursor composition alone for short-lived preview sessions.
+        Self::start_session(gpu, target, None, 2)
+    }
+
+    fn start_session(gpu: &Gpu, target: CaptureTarget, cursor: Option<bool>, max_fps: u32) -> Result<Self> {
         let item = create_item(target)?;
         let dxgi: IDXGIDevice = gpu.device.cast()?;
         let inspectable: IInspectable = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi)? };
@@ -213,7 +222,9 @@ impl Capture {
             create(PIXEL_FORMAT)?
         };
         let session = pool.CreateCaptureSession(&item)?;
-        let _ = session.SetIsCursorCaptureEnabled(cursor);
+        if let Some(cursor) = cursor {
+            let _ = session.SetIsCursorCaptureEnabled(cursor);
+        }
         // Both are optional: borderless needs Windows 11, the interval 24H2.
         let _ = session.SetIsBorderRequired(false);
         let report_dirty = session

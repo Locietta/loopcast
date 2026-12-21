@@ -1,11 +1,13 @@
 //! In-room layout: status banners, sidebar / stage / chat, and the bottom
 //! control bar (self panel, voice controls, room actions).
 
+use crate::presets::{FRAME_RATES, PRESETS, RESOLUTIONS, bitrate_cap, preset_for, preset_index};
 use crate::settings_view::SettingsTab;
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::badge::Badge;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::popover::Popover;
+use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::{ActiveTheme, Disableable, Icon, IconName, Selectable, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -297,12 +299,38 @@ impl LoopcastApp {
             })
     }
 
+    pub(super) fn apply_share_quality(&self) {
+        let Some(share_id) = self.state.live_share_id else {
+            return;
+        };
+        let index = preset_index(&self.settings.share.preset);
+        let max = bitrate_cap(&PRESETS[index], self.settings.share.bitrate_mbps);
+        self.client.send(Command::SetShareQuality {
+            share_id,
+            profile: loopcast_core::video::Profile::ALL[index],
+            max_bitrate_bps: (max * 1_000_000.) as u32,
+        });
+    }
+
+    fn select_share_quality(&mut self, resolution: Option<usize>, fps: Option<usize>, cx: &mut Context<Self>) {
+        let index = preset_index(&self.settings.share.preset);
+        let preset = preset_for(
+            resolution.unwrap_or(index / FRAME_RATES.len()),
+            fps.unwrap_or(index % FRAME_RATES.len()),
+        );
+        self.settings.share.preset = preset.key.to_owned();
+        self.apply_share_quality();
+        self.save_settings(cx);
+        cx.notify();
+    }
+
     pub(super) fn share_status(&self, width: Pixels, cx: &mut Context<Self>) -> Popover {
         let app = cx.entity().downgrade();
         let source = self.share_source.as_deref().unwrap_or("共享画面");
         let (audio, _) = self.share_audio_labels();
         let viewers = viewer_label(&self.state);
-        let source_width = (width - px(670.)).clamp(px(90.), px(260.));
+        let show_quality = width >= px(1000.);
+        let source_width = (width - px(if show_quality { 720. } else { 670. })).clamp(px(90.), px(260.));
         Popover::new("share-status")
             .trigger(
                 Button::new("share-status-toggle")
@@ -324,9 +352,10 @@ impl LoopcastApp {
                             )
                             .child(div().flex_none().child(viewers))
                             .child(div().flex_none().text_color(cx.theme().muted_foreground).child(audio))
+                            .when(show_quality, |d| d.child("画质"))
                             .child(Icon::new(Lucide::ChevronDown).xsmall()),
                     )
-                    .tooltip(format!("{source} · 查看直播详情")),
+                    .tooltip(format!("{source} · 调整画质和查看直播详情")),
             )
             .on_open_change(cx.listener(|this, open: &bool, _, cx| {
                 if !open {
@@ -363,8 +392,11 @@ impl LoopcastApp {
                 let toggle = app.downgrade();
                 let settings = app.downgrade();
                 let switch = app.downgrade();
+                let resolution = app.downgrade();
+                let fps = app.downgrade();
+                let index = preset_index(&this.settings.share.preset);
                 let body = v_flex()
-                    .w(px(316.))
+                    .w(px(344.))
                     .gap_2()
                     .text_sm()
                     .child(
@@ -395,6 +427,33 @@ impl LoopcastApp {
                         )
                     })
                     .child(row("设备声音", audio.to_owned()))
+                    .child(row("当前目标", format!("{w}×{h} · {target} FPS")))
+                    .child(
+                        TabBar::new("live-resolution")
+                            .segmented()
+                            .selected_index(index / FRAME_RATES.len())
+                            .children(
+                                RESOLUTIONS
+                                    .into_iter()
+                                    .map(|label| Tab::new().aria_label(label).child(label)),
+                            )
+                            .on_click(move |ix: &usize, _, cx| {
+                                let _ =
+                                    resolution.update(cx, |this, cx| this.select_share_quality(Some(*ix), None, cx));
+                            }),
+                    )
+                    .child(
+                        TabBar::new("live-fps")
+                            .segmented()
+                            .selected_index(index % FRAME_RATES.len())
+                            .children(FRAME_RATES.into_iter().map(|rate| {
+                                let label = format!("{rate} FPS");
+                                Tab::new().aria_label(label.clone()).child(label)
+                            }))
+                            .on_click(move |ix: &usize, _, cx| {
+                                let _ = fps.update(cx, |this, cx| this.select_share_quality(None, Some(*ix), cx));
+                            }),
+                    )
                     .child(
                         Button::new("switch-share")
                             .small()
@@ -417,7 +476,6 @@ impl LoopcastApp {
                                 .child("已自动降低画质"),
                         )
                     })
-                    .child(row("当前目标", format!("{w}×{h} · {target} FPS")))
                     .when(state.watchers == 0, |d| {
                         d.child(row("发送状态", "等待观众，已暂停编码".into()))
                     })
@@ -488,7 +546,7 @@ impl LoopcastApp {
                         Button::new("next-share-settings")
                             .small()
                             .icon(IconName::Settings)
-                            .label("下次直播设置")
+                            .label("直播设置")
                             .on_click(cx.listener(move |popover, _, window, cx| {
                                 popover.dismiss(window, cx);
                                 let _ = settings

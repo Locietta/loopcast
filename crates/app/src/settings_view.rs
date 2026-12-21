@@ -1037,8 +1037,12 @@ impl SettingsView {
         let cursor = self.settings.share.cursor;
         v_flex()
             .gap_3()
-            .child(Self::section("直播画面", "下次直播或观看时生效", cx))
-            .child(Self::row("默认画质", Select::new(&self.preset_select), cx))
+            .child(Self::section(
+                "直播画面",
+                "画质和码率立即生效，其他设置下次直播或观看时生效",
+                cx,
+            ))
+            .child(Self::row("画质上限", Select::new(&self.preset_select), cx))
             .child(Self::row(
                 "",
                 h_flex()

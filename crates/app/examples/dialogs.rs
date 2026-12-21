@@ -246,6 +246,56 @@ impl Render for Gallery {
     }
 }
 
+// Optional hardware smoke test. Encode only this gallery and discard all payloads.
+fn check_live_quality(target: CaptureTarget) -> anyhow::Result<()> {
+    use loopcast_core::encoder::EncodedFrame;
+    use loopcast_core::video::{Profile, VideoOptions, VideoPipeline, VideoSink};
+    use std::sync::{atomic::Ordering, mpsc};
+    struct Sink(mpsc::Sender<(u32, u32)>);
+    impl VideoSink for Sink {
+        fn frame(&mut self, frame: &EncodedFrame, _: i64, w: u32, h: u32) {
+            if frame.keyframe {
+                let _ = self.0.send((w, h));
+            }
+        }
+    }
+    let (tx, rx) = mpsc::channel();
+    let pipeline = VideoPipeline::start(
+        VideoOptions {
+            target,
+            max_width: 640,
+            max_height: 360,
+            fps: 30,
+            max_bitrate_bps: 3_000_000,
+            min_bitrate_bps: 300_000,
+            cursor: true,
+            encoder: None,
+            gpu: None,
+        },
+        Sink(tx),
+    )?;
+    let timeout = Duration::from_secs(8);
+    let initial = rx.recv_timeout(timeout)?;
+    pipeline.set_quality(Profile::Source60, 8_000_000);
+    let larger = rx.recv_timeout(timeout)?;
+    anyhow::ensure!(
+        larger.0 > initial.0 && larger.1 > initial.1,
+        "expected larger keyframe: {initial:?} -> {larger:?}"
+    );
+    anyhow::ensure!(pipeline.stats.target_fps.load(Ordering::Relaxed) == 60);
+    pipeline.set_quality(Profile::Source30, 4_000_000);
+    for _ in 0..100 {
+        if pipeline.stats.target_fps.load(Ordering::Relaxed) == 30 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    anyhow::ensure!(pipeline.stats.target_fps.load(Ordering::Relaxed) == 30);
+    anyhow::ensure!(pipeline.stats.target_bps.load(Ordering::Relaxed) == 4_000_000);
+    eprintln!("gallery encoder {initial:?}@30 -> {larger:?}@60 -> {larger:?}@30");
+    pipeline.stop()
+}
+
 fn main() {
     assert_eq!(std::env::var("LOOPCAST_DEV_PROFILE").as_deref(), Ok("dialogs"));
     let scene = std::env::args().nth(1).unwrap_or_else(|| "voice".into());
@@ -281,7 +331,16 @@ fn main() {
                     .unwrap();
                 Some(
                     cx.background_spawn(async move {
-                        Thumbnailer::new().and_then(|mut t| t.capture(CaptureTarget::Window(hwnd), 320, 180))
+                        Thumbnailer::new().and_then(|mut t| {
+                            let target = CaptureTarget::Window(hwnd);
+                            let frame = t.poll(target, 320, 180)?.expect("first gallery thumbnail");
+                            let _ = t.poll(target, 320, 180)?;
+                            t.clear_sessions();
+                            if std::env::args().any(|arg| arg == "quality") {
+                                check_live_quality(target)?;
+                            }
+                            Ok(frame)
+                        })
                     })
                     .await
                     .expect("preview of gallery window"),

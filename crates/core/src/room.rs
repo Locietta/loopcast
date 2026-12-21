@@ -80,6 +80,11 @@ pub enum Command {
         share_id: u64,
         options: ShareOptions,
     },
+    SetShareQuality {
+        share_id: u64,
+        profile: crate::video::Profile,
+        max_bitrate_bps: u32,
+    },
     StopShare,
     /// Subscribe to a participant's screen share (video + its audio).
     Watch(String),
@@ -837,6 +842,17 @@ impl Actor {
             Command::ToggleDeafen => self.set_local(self.local.set_deafened(!self.local.deafened)),
             Command::StartShare(opts) => self.start_share(opts, None),
             Command::SwitchShare { share_id, options } => self.start_share(options, Some(share_id)),
+            Command::SetShareQuality {
+                share_id,
+                profile,
+                max_bitrate_bps,
+            } => {
+                if let Share::Live(share) = &self.share
+                    && share.share_id() == share_id
+                {
+                    share.set_quality(profile, max_bitrate_bps);
+                }
+            }
             Command::StopShare => self.stop_share(None),
             Command::FocusAudio(id) => self.focus_audio(id),
             Command::Watch(identity) => self.watch(&identity),

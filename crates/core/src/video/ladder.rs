@@ -124,6 +124,10 @@ impl QualityLadder {
         self.revert(current);
     }
 
+    pub(super) fn current(&self) -> QualityTier {
+        self.tiers[self.current]
+    }
+
     pub(super) fn current_index(&self) -> usize {
         self.current
     }

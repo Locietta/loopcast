@@ -218,7 +218,25 @@ pub struct VideoStats {
     pub degraded: AtomicBool,
 }
 
+struct QualityChange {
+    profile: Profile,
+    max_bitrate_bps: u32,
+}
+
+impl QualityChange {
+    fn ladder(&self, source: (u32, u32), codec: VideoCodec) -> QualityLadder {
+        let (w, h, fps, _) = self.profile.params();
+        QualityLadder::new_for_codec(
+            fit_size(source, (w, h)),
+            fps,
+            scale_bitrate_for_codec(self.max_bitrate_bps, codec),
+            codec,
+        )
+    }
+}
+
 pub struct VideoPipeline {
+    quality: mpsc::Sender<QualityChange>,
     pub info: VideoInfo,
     pub stats: Arc<VideoStats>,
     stop: Arc<AtomicBool>,
@@ -226,6 +244,14 @@ pub struct VideoPipeline {
 }
 
 impl VideoPipeline {
+    /// Update the active encoder in place, preserving the capture session and sink.
+    pub fn set_quality(&self, profile: Profile, max_bitrate_bps: u32) {
+        let _ = self.quality.send(QualityChange {
+            profile,
+            max_bitrate_bps: max_bitrate_bps.clamp(500_000, 50_000_000),
+        });
+    }
+
     /// Starts capturing and encoding; returns once the encoder is running.
     pub fn start(opts: VideoOptions, sink: impl VideoSink) -> Result<Self> {
         Self::start_observed(opts, None, PreviewControl::default(), move |_| sink, |_| {})
@@ -260,6 +286,7 @@ impl VideoPipeline {
         }
         let stop = Arc::new(AtomicBool::new(false));
         let stats = Arc::new(VideoStats::default());
+        let (quality, changes) = mpsc::channel();
         let (ready_tx, ready_rx) = mpsc::channel();
         let thread = {
             let stop = stop.clone();
@@ -277,6 +304,7 @@ impl VideoPipeline {
                         make_sink,
                         stop,
                         stats,
+                        changes,
                         ready_tx,
                         preview,
                         preview_control,
@@ -291,6 +319,7 @@ impl VideoPipeline {
         };
         match ready_rx.recv() {
             Ok(Ok(info)) => Ok(Self {
+                quality,
                 info,
                 stats,
                 stop,
@@ -505,6 +534,7 @@ fn run<S: VideoSink>(
     make_sink: impl FnOnce(&VideoInfo) -> S,
     stop: Arc<AtomicBool>,
     stats: Arc<VideoStats>,
+    changes: mpsc::Receiver<QualityChange>,
     ready: mpsc::Sender<Result<VideoInfo>>,
     preview: Option<FrameMailbox>,
     preview_control: PreviewControl,
@@ -670,6 +700,8 @@ fn run<S: VideoSink>(
     stats.degraded.store(false, Ordering::Relaxed);
     stats.bitrate_bps.store(encoder.bitrate() as u64, Ordering::Relaxed);
 
+    let mut max_bitrate_bps = opts.max_bitrate_bps;
+    let mut network_limit = u32::MAX;
     let mut target_bps = effective_max_bps;
     stats.target_bps.store(u64::from(target_bps), Ordering::Relaxed);
     let mut sink = make_sink(&info);
@@ -741,9 +773,9 @@ fn run<S: VideoSink>(
             && next_codec != active_codec
             && backoff.ready(next_codec, now)
         {
-            let next_max_bps = scale_bitrate_for_codec(opts.max_bitrate_bps, next_codec);
+            let next_max_bps = scale_bitrate_for_codec(max_bitrate_bps, next_codec);
             let next_min_bps = scale_bitrate_for_codec(opts.min_bitrate_bps, next_codec);
-            let next_bitrate = target_bps.min(next_max_bps).max(next_min_bps).max(1);
+            let next_bitrate = network_limit.min(next_max_bps).max(next_min_bps).max(1);
             let new_cfg = EncoderConfig {
                 width,
                 height,
@@ -771,7 +803,7 @@ fn run<S: VideoSink>(
                     enc_info = next_info;
                     effective_max_bps = next_max_bps;
                     effective_min_bps = next_min_bps;
-                    target_bps = target_bps.min(effective_max_bps);
+                    target_bps = network_limit.min(effective_max_bps);
                     ladder.switch_codec(effective_max_bps, active_codec);
                     interval = submission_interval(active_fps, target_bps, effective_min_bps);
                     stats.codec.store(active_codec as u32, Ordering::Relaxed);
@@ -795,6 +827,7 @@ fn run<S: VideoSink>(
             }
         }
         if let Some(target) = sink.target_bitrate() {
+            network_limit = target;
             let resumed = target_bps == 0 && target > 0;
             target_bps = target.min(effective_max_bps);
             stats.target_bps.store(u64::from(target_bps), Ordering::Relaxed);
@@ -826,14 +859,30 @@ fn run<S: VideoSink>(
             }
         }
         let prev_tier = ladder.current_index();
-        if let Some(tier) = ladder.evaluate(now, target_bps, idle) {
+        // Coalesce rapid UI edits. Commit the new ceiling only after the encoder
+        // accepts it, keeping the previous ladder available for recovery.
+        let change = changes.try_iter().last().map(|change| {
+            let size = capture.size();
+            let source = if size.0 >= 2 && size.1 >= 2 { size } else { base_size };
+            let next = change.ladder(source, active_codec);
+            (change, next)
+        });
+        let transition = match &change {
+            Some((_, next)) => Some(next.current()),
+            None => ladder.evaluate(now, target_bps, idle),
+        };
+        if let Some(tier) = transition {
+            let next_limit = change.as_ref().map_or(effective_max_bps, |(change, _)| {
+                scale_bitrate_for_codec(change.max_bitrate_bps, active_codec)
+            });
+            let next_target = network_limit.min(next_limit);
             let current_cfg = encoder.as_ref().unwrap().config;
             if needs_encoder_rebuild(current_cfg, tier.width, tier.height, tier.fps) {
                 let res_changed = tier.width != width || tier.height != height;
                 let old = encoder.take().unwrap();
                 let prev_cfg = old.config;
                 let prev_bitrate = old.bitrate();
-                let next_bitrate = target_bps.max(effective_min_bps).max(1);
+                let next_bitrate = next_target.max(effective_min_bps).max(1);
                 // Drop the old encoder first to stay within NVENC concurrent session limits.
                 drop(old);
                 out.clear();
@@ -864,20 +913,14 @@ fn run<S: VideoSink>(
                         );
                         width = tier.width;
                         height = tier.height;
-                        active_fps = tier.fps;
                         stats.width.store(width, Ordering::Relaxed);
                         stats.height.store(height, Ordering::Relaxed);
-                        stats.target_fps.store(active_fps, Ordering::Relaxed);
-                        stats.degraded.store(ladder.current_index() > 0, Ordering::Relaxed);
-                        stats.bitrate_bps.store(new_enc.bitrate() as u64, Ordering::Relaxed);
                         encoder = Some(new_enc);
-                        interval = submission_interval(active_fps, target_bps, effective_min_bps);
                         next_due = now;
                         keyframes = KeyframeGate {
                             pending: true,
                             ..Default::default()
                         };
-                        continue;
                     }
                     Err(e) => {
                         warn!(
@@ -892,7 +935,9 @@ fn run<S: VideoSink>(
                             Ok(restored) => {
                                 stats.bitrate_bps.store(restored.bitrate() as u64, Ordering::Relaxed);
                                 encoder = Some(restored);
-                                ladder.revert(prev_tier);
+                                if change.is_none() {
+                                    ladder.revert(prev_tier);
+                                }
                                 next_due = now;
                                 keyframes = KeyframeGate {
                                     pending: true,
@@ -909,17 +954,27 @@ fn run<S: VideoSink>(
                         }
                     }
                 }
-            } else if tier.fps != active_fps {
-                info!(
-                    "video: quality tier {}x{}@{} -> {}x{}@{} (fps only)",
-                    width, height, active_fps, width, height, tier.fps
-                );
-                active_fps = tier.fps;
-                stats.target_fps.store(active_fps, Ordering::Relaxed);
-                stats.degraded.store(ladder.current_index() > 0, Ordering::Relaxed);
-                interval = submission_interval(active_fps, target_bps, effective_min_bps);
-                next_due = next_due.min(now + interval);
+            } else if change.is_some() {
+                encoder
+                    .as_mut()
+                    .unwrap()
+                    .set_bitrate(next_target.max(effective_min_bps).max(1));
             }
+            if let Some((change, next)) = change {
+                ladder = next;
+                max_bitrate_bps = change.max_bitrate_bps;
+                effective_max_bps = next_limit;
+                target_bps = next_target;
+                stats.target_bps.store(u64::from(target_bps), Ordering::Relaxed);
+            }
+            active_fps = tier.fps;
+            stats.target_fps.store(active_fps, Ordering::Relaxed);
+            stats.degraded.store(ladder.current_index() > 0, Ordering::Relaxed);
+            stats
+                .bitrate_bps
+                .store(encoder.as_ref().unwrap().bitrate() as u64, Ordering::Relaxed);
+            interval = submission_interval(active_fps, target_bps, effective_min_bps);
+            next_due = next_due.min(now + interval);
         }
         if sink.keyframe_requested() && target_bps > 0 {
             keyframes.request(now);
@@ -1203,6 +1258,25 @@ mod tests {
             Duration::from_secs_f64(1.0 / 60.0)
         );
         assert_eq!(submission_interval(30, 1, 0), Duration::from_secs_f64(1.0 / 30.0));
+    }
+
+    #[test]
+    fn live_quality_uses_source_dimensions_without_upscaling() {
+        let tier = |profile, size| {
+            QualityChange {
+                profile,
+                max_bitrate_bps: 8_000_000,
+            }
+            .ladder(size, VideoCodec::H264)
+            .current()
+        };
+        let source = (3840, 2160);
+        let low = tier(Profile::P720_30, source);
+        assert_eq!((low.width, low.height, low.fps), (1280, 720, 30));
+        let high = tier(Profile::P1440_60, source);
+        assert_eq!((high.width, high.height, high.fps), (2560, 1440, 60));
+        let small = tier(Profile::Source60, (960, 540));
+        assert_eq!((small.width, small.height, small.fps), (960, 540, 60));
     }
 
     #[test]
