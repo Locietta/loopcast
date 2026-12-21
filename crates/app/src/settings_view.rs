@@ -1430,14 +1430,8 @@ impl Render for SettingsView {
             )
             .child(
                 div()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child("更改自动保存，文本按 Enter 或移开焦点确认"),
-            )
-            .child(
-                div()
                     .id(("settings-body", self.tab as usize))
-                    .max_h(px((f32::from(window.viewport_size().height) - 240.).clamp(160., 620.)))
+                    .max_h(px((f32::from(window.viewport_size().height) - 208.).clamp(160., 620.)))
                     .overflow_y_scroll()
                     .child(body.pb_1()),
             )
