@@ -12,6 +12,26 @@ use loopcast_core::view::VideoFrame;
 use std::sync::Arc;
 use std::time::Duration;
 
+/// Measure the actual label and avatar, excluding the edit affordance.
+pub(super) fn check_center(element: gpui_kit::Div, label: &'static str) -> gpui_kit::Div {
+    use gpui_kit::{ParentElement, Styled, canvas};
+    element.relative().child(
+        canvas(
+            move |bounds, window, _| {
+                let x = bounds.origin.x + bounds.size.width * 0.5;
+                let center = window.viewport_size().width * 0.5;
+                assert!(
+                    (f32::from(x - center)).abs() <= 1.,
+                    "{label} center {x:?} differs from {center:?}"
+                );
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .inset_0(),
+    )
+}
+
 #[test]
 #[ignore = "opens an interactive window and briefly enters fullscreen"]
 fn native_stage() {

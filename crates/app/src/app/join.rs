@@ -158,47 +158,67 @@ impl LoopcastApp {
                     })),
             );
         let name = self.settings.display_name.trim();
-        let identity = div().flex().justify_center().child(
-            v_flex()
-                .id("join-profile")
-                .items_center()
-                .gap_1()
-                .max_w_full()
-                .rounded_lg()
-                .px_3()
-                .when(!connecting, |d| {
-                    d.cursor_pointer()
-                        .hover(|d| d.bg(t.secondary))
-                        .tooltip(|w, cx| gpui_kit::component::tooltip::Tooltip::new("修改头像和昵称").build(w, cx))
-                        .on_click(cx.listener(|this, _, w, cx| {
-                            this.open_profile(w, cx);
-                        }))
-                })
-                .child(super::widgets::face(
-                    name,
-                    self.join_photo.as_ref(),
-                    px(if compact { 44. } else { 80. }),
-                ))
-                .child(
-                    h_flex()
-                        .items_center()
-                        .gap_1()
-                        .max_w_full()
-                        .border_b_1()
-                        .border_color(t.border)
-                        .pb_0p5()
-                        .child(
-                            div()
-                                .min_w_0()
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .text_ellipsis()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(if name.is_empty() { "设置昵称" } else { name }.to_owned()),
-                        )
-                        .child(small_icon(Lucide::Pencil, t.muted_foreground).xsmall()),
-                ),
+        let edit = |this: &mut Self, _: &ClickEvent, w: &mut Window, cx: &mut Context<Self>| {
+            this.open_profile(w, cx);
+        };
+        let avatar = super::widgets::face(name, self.join_photo.as_ref(), px(if compact { 44. } else { 80. }));
+        let nickname = div()
+            .min_w_0()
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .text_ellipsis()
+            .font_weight(FontWeight::SEMIBOLD)
+            .border_b_1()
+            .border_color(t.border)
+            .pb_0p5()
+            .group_hover("join-nickname", |d| d.border_color(t.foreground))
+            .child(if name.is_empty() { "设置昵称" } else { name }.to_owned());
+        #[cfg(test)]
+        let (avatar, nickname) = (
+            super::smoke::check_center(avatar, "avatar"),
+            super::smoke::check_center(nickname, "nickname"),
         );
+        let identity = v_flex()
+            .items_center()
+            .gap_1()
+            .child(
+                div()
+                    .id("join-avatar")
+                    .relative()
+                    .rounded_full()
+                    .child(avatar)
+                    .when(!connecting, |d| {
+                        d.group("join-avatar")
+                            .cursor_pointer()
+                            .child(super::widgets::edit_overlay("join-avatar".into(), cx))
+                            .on_click(cx.listener(edit))
+                    }),
+            )
+            .child(
+                // Symmetric padding keeps the name centered and the pencil clickable.
+                h_flex()
+                    .id("join-nickname")
+                    .relative()
+                    .max_w_full()
+                    .px(px(20.))
+                    .when(!connecting, |d| {
+                        d.group("join-nickname").cursor_pointer().on_click(cx.listener(edit))
+                    })
+                    .child(nickname)
+                    .when(!connecting, |d| {
+                        d.child(
+                            h_flex()
+                                .absolute()
+                                .right_0()
+                                .top_0()
+                                .bottom_0()
+                                .items_center()
+                                .opacity(0.6)
+                                .group_hover("join-nickname", |d| d.opacity(1.))
+                                .child(small_icon(Lucide::Pencil, t.foreground).xsmall()),
+                        )
+                    }),
+            );
 
         let recent = &self.settings.recent_relay_rooms;
         let current = self.room_input.read(cx).value();
