@@ -9,9 +9,10 @@ use gpui_kit::component::{ActiveTheme, Disableable, Icon, IconName, Sizable, h_f
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+#[cfg(test)]
+use super::profile::name_error;
 use super::widgets::{brand_mark, small_icon};
 use super::{LoopcastApp, relay_server};
-use crate::settings_view::name_error;
 
 /// Recent rooms shown as chips.
 const RECENT_CHIPS: usize = 6;
@@ -60,21 +61,6 @@ pub(super) fn disconnect_message(pending: bool, error: String) -> SharedString {
 }
 
 impl LoopcastApp {
-    pub(super) fn finish_name_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let name = self.name_input.read(cx).value();
-        if let Some(error) = name_error(&name) {
-            self.join_error = Some(error.into());
-            self.name_input.update(cx, |i, cx| i.focus(window, cx));
-        } else {
-            self.settings.display_name = name.trim().to_owned();
-            self.editing_name = false;
-            self.join_error = None;
-            self.save_settings(cx);
-            self.focus_join_field(window, cx);
-        }
-        cx.notify();
-    }
-
     pub(super) fn finish_server_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(server) = relay_server(&self.relay_input.read(cx).value()) {
             set_server(&mut self.settings, &server);
@@ -94,10 +80,6 @@ impl LoopcastApp {
             && let Some(previous) = self.relay_before_edit.take()
         {
             self.relay_input.update(cx, |i, cx| i.set_value(previous, window, cx));
-        } else if self.editing_name && self.name_input.read(cx).focus_handle(cx).is_focused(window) {
-            self.name_input
-                .update(cx, |i, cx| i.set_value(self.settings.display_name.clone(), window, cx));
-            self.editing_name = false;
         } else {
             return false;
         }
@@ -175,44 +157,48 @@ impl LoopcastApp {
                         cx.notify();
                     })),
             );
-        let editing_name = self.editing_name || self.settings.display_name.trim().is_empty();
-        let identity = h_flex()
-            .items_center()
-            .gap_2()
-            .h(px(32.))
-            .child(label("昵称").w(px(48.)).flex_none())
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .when(editing_name, |d| {
-                        d.child(Input::new(&self.name_input).disabled(connecting))
-                    })
-                    .when(!editing_name, |d| {
-                        d.overflow_hidden()
-                            .text_ellipsis()
-                            .whitespace_nowrap()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(self.settings.display_name.clone())
-                    }),
-            )
-            .child(
-                Button::new("edit-name")
-                    .ghost()
-                    .small()
-                    .label(if editing_name { "完成" } else { "编辑" })
-                    .disabled(connecting)
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        if editing_name {
-                            this.finish_name_edit(window, cx);
-                        } else {
-                            this.editing_name = true;
-                            this.name_input.update(cx, |i, cx| i.focus(window, cx));
-                            cx.notify();
-                        }
-                    })),
-            );
+        let name = self.settings.display_name.trim();
+        let identity = div().flex().justify_center().child(
+            v_flex()
+                .id("join-profile")
+                .items_center()
+                .gap_1()
+                .max_w_full()
+                .rounded_lg()
+                .px_3()
+                .when(!connecting, |d| {
+                    d.cursor_pointer()
+                        .hover(|d| d.bg(t.secondary))
+                        .tooltip(|w, cx| gpui_kit::component::tooltip::Tooltip::new("修改头像和昵称").build(w, cx))
+                        .on_click(cx.listener(|this, _, w, cx| {
+                            this.open_profile(w, cx);
+                        }))
+                })
+                .child(super::widgets::face(
+                    name,
+                    self.join_photo.as_ref(),
+                    px(if compact { 44. } else { 80. }),
+                ))
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_1()
+                        .max_w_full()
+                        .border_b_1()
+                        .border_color(t.border)
+                        .pb_0p5()
+                        .child(
+                            div()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(if name.is_empty() { "设置昵称" } else { name }.to_owned()),
+                        )
+                        .child(small_icon(Lucide::Pencil, t.muted_foreground).xsmall()),
+                ),
+        );
 
         let recent = &self.settings.recent_relay_rooms;
         let current = self.room_input.read(cx).value();
@@ -334,12 +320,21 @@ impl LoopcastApp {
                 )
         };
 
+        let error_banner = |message: &SharedString| {
+            h_flex()
+                .gap_2()
+                .items_center()
+                .text_sm()
+                .text_color(t.danger)
+                .child(small_icon(Lucide::TriangleAlert, t.danger))
+                .child(div().flex_1().min_w_0().child(message.clone()))
+        };
         let card = v_flex()
             .w(px(492.))
             .max_w_full()
             .gap_4()
             .p_6()
-            .when(compact, |card| card.gap_2().p_4())
+            .when(compact, |card| card.gap_1p5().p_3())
             .rounded_xl()
             .border_1()
             .border_color(t.border)
@@ -357,12 +352,14 @@ impl LoopcastApp {
                             .font_weight(FontWeight::SEMIBOLD)
                             .child("加入房间"),
                     )
-                    .child(
+                    .child(if compact && let Some(message) = &self.join_error {
+                        div().w(px(264.)).child(error_banner(message))
+                    } else {
                         div()
                             .text_xs()
                             .text_color(t.muted_foreground)
-                            .child("房间不存在时自动创建，首位成员设置密码"),
-                    )
+                            .child("房间不存在时自动创建，首位成员设置密码")
+                    })
                     .child(
                         Button::new("join-settings")
                             .ghost()
@@ -377,15 +374,9 @@ impl LoopcastApp {
             .child(identity)
             .child(field("房间", &self.room_input))
             .child(field("密码", &self.relay_secret))
-            .children(self.join_error.as_ref().map(|message| {
-                h_flex()
-                    .gap_2()
-                    .items_center()
-                    .text_sm()
-                    .text_color(t.danger)
-                    .child(small_icon(Lucide::TriangleAlert, t.danger))
-                    .child(div().flex_1().min_w_0().child(message.clone()))
-            }))
+            .when(!compact, |card| {
+                card.children(self.join_error.as_ref().map(error_banner))
+            })
             .child(join_row)
             .when(!recent.is_empty(), |d| {
                 d.child(v_flex().gap_1p5().child(label("最近的房间")).child(chips))

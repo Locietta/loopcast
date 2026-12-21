@@ -3,7 +3,7 @@ use super::{
     Connection, Event, FrameMailbox, LoopcastApp, ParticipantInfo, Preview, RoomClient, RoomState, Settings,
     SettingsWriter, dev_env,
 };
-use gpui_kit::component::{Theme, ThemeMode};
+use gpui_kit::component::{Theme, ThemeMode, WindowExt};
 use gpui_kit::{AppContext, Bounds, Focusable, TitlebarOptions, WindowBounds, WindowOptions, px, size};
 use loopcast_core::audio::AudioTarget;
 use loopcast_core::room::{ChatMessage, ShareState};
@@ -72,11 +72,12 @@ fn run_simulated_window(join_only: bool) {
                         handle.update(cx, |_, w, cx| {
                             app.update(cx, |a, cx| {
                                 assert!(a.join_scroll.max_offset().y <= px(1.), "compact join form overflowed");
-                                a.editing_name = true;
-                                a.name_input.update(cx, |i, cx| {
-                                    i.set_value("临时昵称", w, cx);
-                                    i.focus(w, cx);
-                                });
+                                let editor = a.open_profile(w, cx);
+                                editor
+                                    .read(cx)
+                                    .name
+                                    .clone()
+                                    .update(cx, |i, cx| i.set_value("临时昵称", w, cx));
                                 cx.notify();
                             })
                         })?;
@@ -92,9 +93,21 @@ fn run_simulated_window(join_only: bool) {
                             );
                         })?;
                         handle.update(cx, |_, w, cx| {
+                            assert_eq!(app.read(cx).settings.display_name, "小林");
+                            assert!(!w.has_active_dialog(cx));
+                        })?;
+                        let editor = handle.update(cx, |_, w, cx| app.update(cx, |a, cx| a.open_profile(w, cx)))?;
+                        cx.background_executor().timer(Duration::from_millis(180)).await;
+                        handle.update(cx, |_, w, cx| {
+                            let input = editor.read(cx).name.clone();
+                            input.update(cx, |i, cx| i.set_value("  ", w, cx));
+                            editor.update(cx, |e, cx| e.save(w, cx));
+                            assert!(w.has_active_dialog(cx));
+                            input.update(cx, |i, cx| i.set_value("  小周  ", w, cx));
+                            editor.update(cx, |e, cx| e.save(w, cx));
+                            assert!(!w.has_active_dialog(cx));
                             app.update(cx, |a, cx| {
-                                assert_eq!(a.name_input.read(cx).value().as_ref(), "小林");
-                                assert!(!a.editing_name);
+                                assert_eq!(a.settings.display_name, "小周");
                                 a.room_input.update(cx, |i, cx| i.replace_all(relay, w, cx));
                             })
                         })?;

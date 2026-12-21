@@ -67,7 +67,6 @@ mod settings_view {
                 window.on_next_frame(move |window, cx| {
                     edited.update(cx, |i, cx| i.replace_all("https://", window, cx));
                 });
-                v.name.update(cx, |i, cx| i.replace_all("", window, cx));
             }
         });
         if scene == "general" && std::env::args().any(|arg| arg == "check") {
@@ -76,7 +75,6 @@ mod settings_view {
                 edited.update(cx, |v, cx| {
                     v.server
                         .update(cx, |i, cx| i.replace_all("https://New.example.com:7885/", window, cx));
-                    v.name.update(cx, |i, cx| i.replace_all("小周", window, cx));
                     v.bitrate.update(cx, |i, cx| i.replace_all("4.75", window, cx));
                 });
             });
@@ -99,7 +97,7 @@ mod settings_view {
         let v = view.read(cx);
         if closed && scene == "general" {
             assert_eq!(v.settings.relay_addr, "new.example.com");
-            assert_eq!(v.settings.display_name, "小周");
+            assert_eq!(v.settings.display_name, "小林");
             assert_eq!(v.settings.share.bitrate_mbps, Some(4.75));
         } else {
             assert_eq!(v.settings.relay_addr, loopcast_core::quic::DEFAULT_RELAY_SERVER);
@@ -113,7 +111,6 @@ mod settings_view {
             assert_eq!(v.server.read(cx).value().as_ref(), "https://");
         }
         if closed {
-            assert_eq!(v.name.read(cx).value().as_ref(), v.settings.display_name);
             assert_eq!(v.server.read(cx).value().as_ref(), v.settings.relay_addr);
             if scene == "bitrate" {
                 assert!(v.bitrate.read(cx).value().is_empty());
@@ -122,19 +119,12 @@ mod settings_view {
     }
 
     pub(super) fn commit_general_fields(view: &Entity<SettingsView>, cx: &mut App) {
-        let name = view.read(cx).name.clone();
         let server = view.read(cx).server.clone();
-        name.update(cx, |_, cx| {
-            cx.emit(InputEvent::PressEnter {
-                secondary: false,
-                shift: false,
-            })
-        });
         server.update(cx, |_, cx| cx.emit(InputEvent::Blur));
         let edited = view.clone();
         cx.defer(move |cx| {
             let settings = &edited.read(cx).settings;
-            assert_eq!(settings.display_name, "小周");
+            assert_eq!(settings.display_name, "小林");
             assert_eq!(settings.relay_addr, "new.example.com");
             assert_eq!(settings.share.bitrate_mbps, None);
         });

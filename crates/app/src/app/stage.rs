@@ -188,12 +188,15 @@ impl LoopcastApp {
         }
         div()
             .id("my-stage-avatar")
+            .relative()
+            .group("stage-edit")
             .cursor_pointer()
             .child(face)
+            .child(super::widgets::edit_overlay("stage-edit".into(), cx))
             .tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new("修改头像和昵称").build(window, cx))
-            .on_click(
-                cx.listener(|this, _, window, cx| this.open_settings_tab(super::SettingsTab::General, window, cx)),
-            )
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.open_profile(window, cx);
+            }))
             .into_any_element()
     }
 

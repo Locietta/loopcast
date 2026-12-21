@@ -8,6 +8,7 @@ use gpui_kit::{AssetSource, Result, SharedString};
 gpui_kit::assets::icon_assets!(
     pub ExtraIcons,
     [
+        Pencil,
         MicOff,
         Headphones,
         HeadphoneOff,

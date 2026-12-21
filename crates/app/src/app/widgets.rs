@@ -40,10 +40,7 @@ pub fn brand_mark(size: f32) -> Div {
 }
 
 fn initial(name: &str) -> String {
-    name.chars()
-        .next()
-        .map(|c| c.to_uppercase().collect())
-        .unwrap_or_else(|| "?".into())
+    name.chars().next().map(|c| c.to_string()).unwrap_or_else(|| "?".into())
 }
 
 /// Stable per-name avatar color.
@@ -74,31 +71,41 @@ impl super::LoopcastApp {
             .border(ring_w)
             .border_color(ring)
             .p(px(1.))
-            .child(
-                div()
-                    .size_full()
-                    .rounded_full()
-                    .bg(avatar_color(&p.name))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_color(white())
-                    .text_size(size * 0.45)
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(if let Some(photo) = self.photos.get(&p.identity) {
-                        img(photo.clone()).size_full().rounded_full().into_any_element()
-                    } else {
-                        div()
-                            .child(
-                                crate::settings_view::AVATARS
-                                    .get(p.avatar as usize)
-                                    .filter(|_| p.avatar != 0)
-                                    .map_or_else(|| initial(&p.name), |icon| icon.to_string()),
-                            )
-                            .into_any_element()
-                    }),
-            )
+            .child(face(&p.name, self.photos.get(&p.identity), size))
     }
+}
+
+pub(super) fn face(name: &str, photo: Option<&std::sync::Arc<RenderImage>>, size: Pixels) -> Div {
+    div()
+        .size(size)
+        .flex_none()
+        .rounded_full()
+        .bg(avatar_color(name))
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_color(white())
+        .text_size(size * 0.45)
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(if let Some(photo) = photo {
+            img(photo.clone()).size_full().rounded_full().into_any_element()
+        } else {
+            div().child(initial(name)).into_any_element()
+        })
+}
+
+pub(super) fn edit_overlay(group: SharedString, cx: &App) -> Div {
+    div()
+        .absolute()
+        .inset_0()
+        .rounded_full()
+        .bg(cx.theme().sidebar.opacity(0.9))
+        .flex()
+        .items_center()
+        .justify_center()
+        .opacity(0.)
+        .group_hover(group, |d| d.opacity(1.))
+        .child(small_icon(Lucide::Pencil, cx.theme().foreground))
 }
 
 pub fn small_icon(name: impl Into<Icon>, color: Hsla) -> Icon {
@@ -207,5 +214,15 @@ pub fn with_hotkey(label: &str, key: Option<&String>) -> SharedString {
     match key.map(|k| k.trim()).filter(|k| !k.is_empty()) {
         Some(k) => format!("{label}（{k}）").into(),
         None => label.to_string().into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn avatar_keeps_first_character_as_typed() {
+        assert_eq!(super::initial("小林"), "小");
+        assert_eq!(super::initial("loopcast"), "l");
+        assert_eq!(super::initial(""), "?");
     }
 }

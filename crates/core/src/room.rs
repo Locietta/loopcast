@@ -35,7 +35,6 @@ const SLOW_TICKS: u32 = 10;
 #[derive(Debug, Clone)]
 pub struct ClientConfig {
     pub photo: Arc<str>,
-    pub avatar: u8,
     pub voice: VoiceConfig,
     pub input_gain: f32,
     /// Per-person volumes keyed by display name.
@@ -49,7 +48,6 @@ impl Default for ClientConfig {
     fn default() -> Self {
         Self {
             photo: Arc::default(),
-            avatar: 0,
             voice: VoiceConfig::default(),
             input_gain: 1.0,
             volumes: BTreeMap::new(),
@@ -72,7 +70,6 @@ pub enum Command {
     SetProfile {
         photo: Arc<str>,
         name: String,
-        avatar: u8,
     },
     SetMuted(bool),
     ToggleMute,
@@ -229,7 +226,6 @@ pub enum Connection {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ParticipantInfo {
     pub photo: Arc<str>,
-    pub avatar: u8,
     pub volume: VolumeSettings,
     pub duplicate_name: bool,
     pub identity: String,
@@ -828,9 +824,8 @@ impl Actor {
                     self.leave(None);
                 }
             }
-            Command::SetProfile { name, avatar, photo } => {
+            Command::SetProfile { name, photo } => {
                 self.config.photo = photo;
-                self.config.avatar = avatar;
                 if let Some(target) = &mut self.target {
                     Arc::make_mut(target).name = name;
                     self.sync_profile();

@@ -26,7 +26,6 @@ pub struct Settings {
     pub relay_cert_sha256: Option<String>,
     pub display_name: String,
     pub photo: String,
-    pub avatar: u8,
     pub last_relay_room: String,
     /// Most recent first, at most 10 (QUIC relay rooms).
     pub recent_relay_rooms: Vec<RecentRoom>,
@@ -45,7 +44,6 @@ impl Default for Settings {
             relay_addr: crate::quic::DEFAULT_RELAY_SERVER.into(),
             relay_cert_sha256: None,
             photo: String::new(),
-            avatar: 0,
             display_name: std::env::var("USERNAME").unwrap_or_default(),
             last_relay_room: String::new(),
             recent_relay_rooms: Vec::new(),

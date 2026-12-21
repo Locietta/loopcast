@@ -238,7 +238,11 @@ impl LoopcastApp {
                     .tooltip(move |window, cx| {
                         gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
                     })
+                    .group(key("rail-edit"))
                     .child(self.avatar(p, px(34.), cx))
+                    .when(p.is_local, |d| {
+                        d.child(super::widgets::edit_overlay(key("rail-edit"), cx))
+                    })
                     .when(p.streaming, |d| {
                         // Live: a red dot (the full badge does not fit).
                         d.child(
@@ -290,6 +294,7 @@ impl LoopcastApp {
                     .relative()
                     .flex_none()
                     .child(self.avatar(p, px(28.), cx))
+                    .when(p.is_local, |d| d.child(super::widgets::edit_overlay(group.clone(), cx)))
                     .when(!p.is_local, |face| {
                         face.child(
                             div()
@@ -337,9 +342,9 @@ impl LoopcastApp {
                 ListItem::new(key("participant")).py_1().px_1().rounded_md().child(row)
             };
             list = list.child(if p.is_local {
-                item.on_click(
-                    cx.listener(|this, _, window, cx| this.open_settings_tab(super::SettingsTab::General, window, cx)),
-                )
+                item.on_click(cx.listener(|this, _, window, cx| {
+                    this.open_profile(window, cx);
+                }))
                 .into_any_element()
             } else {
                 self.participant_popover(p, item, "sidebar", cx)

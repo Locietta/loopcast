@@ -139,6 +139,9 @@ impl LoopcastApp {
             .child(
                 h_flex()
                     .id("edit-profile")
+                    .group("self-edit")
+                    .rounded_lg()
+                    .hover(|d| d.bg(t.secondary))
                     .min_w_0()
                     .gap_2()
                     .items_center()
@@ -146,10 +149,16 @@ impl LoopcastApp {
                     .tooltip(|window, cx| {
                         gpui_kit::component::tooltip::Tooltip::new("修改头像和昵称").build(window, cx)
                     })
-                    .on_click(
-                        cx.listener(|this, _, window, cx| this.open_settings_tab(SettingsTab::General, window, cx)),
-                    )
-                    .children(me.as_ref().map(|p| self.avatar(p, px(28.), cx)))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_profile(window, cx);
+                    }))
+                    .children(me.as_ref().map(|p| {
+                        div()
+                            .relative()
+                            .flex_none()
+                            .child(self.avatar(p, px(28.), cx))
+                            .child(super::widgets::edit_overlay("self-edit".into(), cx))
+                    }))
                     .child(
                         v_flex()
                             .min_w_0()

@@ -24,7 +24,6 @@ fn now_ms() -> i64 {
 }
 
 fn apply_snapshot(target: &mut ParticipantInfo, snap: &PeerSnapshot) {
-    target.avatar = snap.avatar;
     target.name = snap.display_name.clone();
     target.has_mic = snap.mic;
     target.mic_muted = !snap.mic || snap.muted;
@@ -49,7 +48,6 @@ impl Actor {
             return;
         };
         me.photo = self.config.photo.clone();
-        me.avatar = self.config.avatar;
         if self.profiles
             && let Some(q) = &self.quic
         {
@@ -57,7 +55,7 @@ impl Actor {
             q.send(ClientMsg::Profile {
                 photo: me.photo.to_string(),
                 display_name: me.name.clone(),
-                avatar: me.avatar,
+                avatar: 0, // Reserved for compatibility with earlier profile relays.
             });
             let name = me.name.clone();
             self.mark_duplicates(&name);

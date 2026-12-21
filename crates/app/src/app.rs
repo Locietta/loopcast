@@ -6,6 +6,7 @@
 
 mod controls;
 mod join;
+mod profile;
 mod sidebar;
 #[cfg(test)]
 mod smoke;
@@ -175,9 +176,8 @@ pub struct LoopcastApp {
     relay_input: Entity<InputState>,
     room_input: Entity<InputState>,
     relay_secret: Entity<InputState>,
-    name_input: Entity<InputState>,
+    join_photo: Option<Arc<RenderImage>>,
     join_scroll: ScrollHandle,
-    editing_name: bool,
     relay_before_edit: Option<SharedString>,
     join_error: Option<SharedString>,
     /// Server requested at join time, retained until Joined or Left even if Settings changes.
@@ -234,7 +234,6 @@ pub struct LoopcastApp {
 pub fn client_config(settings: &Settings) -> ClientConfig {
     ClientConfig {
         photo: settings.photo.as_str().into(),
-        avatar: settings.avatar,
         voice: settings.audio.to_config(),
         input_gain: settings.audio.input_gain,
         volumes: settings.volumes.clone(),
@@ -286,11 +285,11 @@ impl LoopcastApp {
         let relay_input = input(&settings.relay_addr, DEFAULT_RELAY_SERVER, window, cx);
         let room_input = input(&settings.last_relay_room, "输入房间名或粘贴邀请链接", window, cx);
         let relay_secret = cx.new(|cx| InputState::new(window, cx).masked(true).placeholder("选填"));
-        let name_input = input(&settings.display_name, "朋友们看到的名字", window, cx);
+        let join_photo = profile::photo_image(&settings.photo);
         let chat = cx.new(|cx| ChatPanel::new(client.clone(), settings.ui.chat_open, window, cx));
 
         let mut subscriptions = Vec::new();
-        for input in [&relay_input, &name_input, &room_input, &relay_secret] {
+        for input in [&relay_input, &room_input, &relay_secret] {
             subscriptions.push(cx.subscribe_in(input, window, Self::on_join_input));
         }
         subscriptions.push(
@@ -441,9 +440,8 @@ impl LoopcastApp {
             relay_input,
             room_input,
             relay_secret,
-            name_input,
+            join_photo,
             join_scroll: ScrollHandle::new(),
-            editing_name: false,
             relay_before_edit: None,
             join_error: None,
             pending_join: None,
@@ -813,7 +811,7 @@ impl LoopcastApp {
                 for p in &self.state.participants {
                     if !p.photo.is_empty()
                         && !self.photos.contains_key(&p.identity)
-                        && let Some(img) = crate::settings_view::photo_image(&p.photo)
+                        && let Some(img) = profile::photo_image(&p.photo)
                     {
                         self.photos.insert(p.identity.clone(), img);
                     }
@@ -1361,7 +1359,6 @@ impl LoopcastApp {
     ) {
         match ev {
             InputEvent::PressEnter { .. } if *input == self.relay_input => self.finish_server_edit(window, cx),
-            InputEvent::PressEnter { .. } if *input == self.name_input => self.finish_name_edit(window, cx),
             InputEvent::PressEnter { .. } => self.join(window, cx),
             InputEvent::Change => {
                 self.join_error = None;
@@ -1396,9 +1393,7 @@ impl LoopcastApp {
     }
 
     fn focus_join_field(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let field = if self.name_input.read(cx).value().trim().is_empty() {
-            &self.name_input
-        } else if relay_server(&self.relay_input.read(cx).value()).is_none() {
+        let field = if relay_server(&self.relay_input.read(cx).value()).is_none() {
             &self.relay_input
         } else {
             &self.room_input
@@ -1414,13 +1409,14 @@ impl LoopcastApp {
         if self.is_joining() || self.state.connection != Connection::Idle {
             return;
         }
-        let name = self.name_input.read(cx).value().trim().to_owned();
+        let name = self.settings.display_name.trim().to_owned();
         let room = self.room_input.read(cx).value().trim().to_owned();
         let server = relay_server(&self.relay_input.read(cx).value());
-        let error = if let Some(error) = crate::settings_view::name_error(&name) {
-            self.editing_name = true;
-            Some((error, &self.name_input))
-        } else if server.is_none() {
+        if profile::name_error(&name).is_some() {
+            self.open_profile(window, cx);
+            return;
+        }
+        let error = if server.is_none() {
             Some(("请输入有效的服务器地址", &self.relay_input))
         } else if room.is_empty() {
             Some(("请填写房间名", &self.room_input))
@@ -1438,7 +1434,6 @@ impl LoopcastApp {
             return;
         }
         self.settings.display_name.clone_from(&name);
-        self.editing_name = false;
         self.relay_before_edit = None;
         let server = server.expect("validated relay server");
         self.pending_join = Some(server.clone());
@@ -1868,18 +1863,6 @@ impl LoopcastApp {
                 .update(cx, |i, cx| i.set_value(new.relay_addr.clone(), window, cx));
             self.relay_secret.update(cx, |i, cx| i.set_value("", window, cx));
         }
-        if old.display_name != new.display_name || old.avatar != new.avatar || old.photo != new.photo {
-            self.client.send(Command::SetProfile {
-                name: new.display_name.clone(),
-                photo: new.photo.as_str().into(),
-                avatar: new.avatar,
-            });
-        }
-        if old.display_name != new.display_name {
-            self.editing_name = false;
-            let name = new.display_name.clone();
-            self.name_input.update(cx, |i, cx| i.set_value(name, window, cx));
-        }
         if *persist {
             self.save_settings(cx);
         }
@@ -2054,9 +2037,6 @@ fn take_dialog_fields(to: &mut Settings, from: &Settings) {
     if to.relay_addr != from.relay_addr {
         join::set_server(to, &from.relay_addr);
     }
-    to.photo.clone_from(&from.photo);
-    to.avatar = from.avatar;
-    to.display_name.clone_from(&from.display_name);
     to.audio.clone_from(&from.audio);
     to.share.clone_from(&from.share);
     to.hotkeys.clone_from(&from.hotkeys);
@@ -2100,7 +2080,7 @@ mod tests {
         // Edits in the dialog.
         dialog.share.audio = loopcast_core::settings::ShareAudio::None;
         dialog.share.gpu = Some("NVIDIA GeForce RTX 4070 Laptop GPU".into());
-        dialog.display_name = "新名字".into();
+        app.display_name = "新名字".into();
         dialog.audio.noise_suppression = false;
         dialog.hotkeys.toggle_mute = Some("Ctrl+M".into());
         assert!(dialog.ui.confirm_live_exit);
