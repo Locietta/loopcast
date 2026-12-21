@@ -113,7 +113,7 @@ pwsh -NoProfile -File scripts/dev.ps1 net-test app native_window_follows_mailbox
 
 1. 更新工作区版本、`Cargo.lock` 和 `release-notes/v版本号.md`，提交到 `main`。
    便携包为平铺 `.7z` 压缩包（LZMA2 + BCJ2），必须含 `loopcast.exe`，不能含子目录、`config`、`logs`、`profiles`、Scoop 清单或以 `.loopcast` 开头的文件。
-2. 可选试打包 `gh workflow run release.yml --ref main -f tag=v0.5.0`。工作流检查格式、Clippy、全目标构建和测试，并构建 Windows 发布版、解压核对文件和 CLI 版本。手动运行不会发布。
+2. 可选试打包 `gh workflow run release.yml --ref main -f tag=v0.6.0`。工作流检查格式、Clippy、全目标构建和测试，并构建 Windows 发布版、解压核对文件和 CLI 版本。手动运行不会发布。
 3. 推送版本标签。若 `main` 上同一提交最近一次成功试打包的对应产物仍在保留期内（14 天），发布任务复用该 `.7z` 压缩包。否则在标签工作流内执行全套检查和打包。核对 SHA-256 后仅发布 `.7z` 压缩包。
 4. 正式版发布成功后，工作流用仅有 `Locietta/sniffer` 写入权限的部署密钥（Actions 机密 `SNIFFER_DEPLOY_KEY`）更新 `bucket/loopcast.json`；EasyTier 内网镜像会定时从 GitHub Releases 自动拉取并校验 SHA-256。带预发布后缀的标签不会更新稳定版下载入口、内网镜像或 Scoop。
 
